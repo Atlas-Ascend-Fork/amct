@@ -24,8 +24,7 @@ from ...amct_pytorch.utils.log import LOGGER
 class ReplaceAntiQuantPass(BaseFusionPass):
     """
     Function: Do "Convolution" layer and "BatchNorm" layer fusion operation
-    APIs: match_pattern, do_pass, get_np_array_from_conv,
-          get_np_array_from_bn, write_fused_weights_bias_back
+    APIs: match_pattern, do_pass
     """
 
     def __init__(self, records):
