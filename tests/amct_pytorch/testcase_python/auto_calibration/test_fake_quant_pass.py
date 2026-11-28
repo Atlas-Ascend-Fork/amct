@@ -57,8 +57,7 @@ class TestAutoCaliFakeQuantPass(unittest.TestCase):
         QUANTIZABLE_TYPES.extend(['ConvTranspose2d', 'AvgPool2d'])
         QUANTIZABLE_ONNX_TYPES.extend(['AveragePool', 'ConvTranspose'])
         cls.temp_folder = os.path.join(CUR_DIR, 'test_mnist')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        os.makedirs(cls.temp_folder, exist_ok=True)
 
         cls.model = mnist_main.Net()
         cls.args_shape = [(16, 1, 28, 28)]
