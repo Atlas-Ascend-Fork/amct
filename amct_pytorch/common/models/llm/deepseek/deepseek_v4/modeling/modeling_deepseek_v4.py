@@ -302,7 +302,8 @@ class Compressor(nn.Module):
         self.norm = RMSNorm(self.head_dim, args.norm_eps)
         self.kv_cache: torch.Tensor = None  # assigned lazily from Attention.kv_cache
         # State buffers for decode-phase incremental compression.
-        # With overlap: state[:, :ratio] = overlapping window, state[:, ratio:] = current window.
+        # With overlap enabled, the leading ratio slots (dim 1) of state hold
+        # the overlapping window and the remaining slots hold the current window.
         self.register_buffer(
             "kv_state",
             torch.zeros(
