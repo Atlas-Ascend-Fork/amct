@@ -44,8 +44,7 @@ class TestBcp(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp_folder = os.path.join(CUR_DIR, 'test_bcp')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        os.makedirs(cls.temp_folder, exist_ok=True)
 
     @classmethod
     def tearDownClass(cls):
