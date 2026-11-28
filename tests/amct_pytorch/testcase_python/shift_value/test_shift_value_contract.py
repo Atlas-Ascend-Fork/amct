@@ -84,7 +84,8 @@ class TestConvTransposeOverPaddingFallback(unittest.TestCase):
             x = torch.randn(1, 4, 8, 8)
             with torch.no_grad():
                 wrapper(x)  # must not raise
-            record_text = open(record).read()
+            with open(record) as f:
+                record_text = f.read()
             match = re.search(
                 r'key: "ct_over_pad".*?fixed_shift_value: (\d+)', record_text, re.S
             )
@@ -106,7 +107,8 @@ class TestConvTransposeOverPaddingFallback(unittest.TestCase):
             )
             with torch.no_grad():
                 wrapper(torch.randn(1, 4, 8, 8))
-            record_text = open(record).read()
+            with open(record) as f:
+                record_text = f.read()
             value = int(
                 re.search(
                     r'key: "ct_ok_pad".*?fixed_shift_value: (\d+)', record_text, re.S
