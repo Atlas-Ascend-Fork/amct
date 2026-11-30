@@ -178,6 +178,104 @@ def test_int_forward_shape_dtype_preserved(is_act, shape):
     assert y.dtype == x.dtype
 
 
+@pytest.fixture
+def int_npu_ops(monkeypatch):
+    def dynamic_quant(inputs, dst_type):
+        maximum = 127 if dst_type == torch.int8 else 7
+        inputs = inputs.float()
+        scale = inputs.abs().amax(dim=-1).clamp_min(1e-5) / maximum
+        return torch.round(inputs / scale.unsqueeze(-1)).clamp(-maximum, maximum), scale
+
+    def anti_quant(quantized, scale, dst_dtype, src_dtype):
+        return (quantized.float() * scale).to(dst_dtype)
+
+    module = types.ModuleType("torch_npu")
+    module.npu_dynamic_quant = MagicMock(side_effect=dynamic_quant)
+    module.npu_anti_quant = MagicMock(side_effect=anti_quant)
+    monkeypatch.setitem(sys.modules, "torch_npu", module)
+    return module
+
+
+@pytest.mark.parametrize("bits, quant_type", [(4, torch.quint4x2), (8, torch.int8)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("is_act, shape", [(False, (2, 16)), (True, (2, 3, 16))])
+def test_int_npu_true_quant_roundtrip(
+    bits, quant_type, dtype, is_act, shape, int_npu_ops
+):
+    quantizer = QuantDequantInt(bits=bits, is_act=is_act)
+    inputs = torch.linspace(-1, 1, 16).repeat(6 if is_act else 2, 1).to(dtype)
+    inputs[-1] *= 4
+    inputs = inputs.reshape(shape)
+    with (
+        patch(
+            "amct_pytorch.quantization.dtypes.int.quant_format_supported",
+            return_value=True,
+        ),
+        torch.no_grad(),
+    ):
+        result = quantizer(inputs)
+
+    int_npu_ops.npu_dynamic_quant.assert_called_once()
+    args, kwargs = int_npu_ops.npu_dynamic_quant.call_args
+    assert args[0].dtype == (torch.float16 if dtype == torch.float32 else dtype)
+    assert args[0].shape == (inputs.numel() // shape[-1], shape[-1])
+    assert kwargs["dst_type"] == quant_type
+    int_npu_ops.npu_anti_quant.assert_called_once()
+    assert int_npu_ops.npu_anti_quant.call_args.kwargs == {
+        "dst_dtype": torch.float16,
+        "src_dtype": quant_type,
+    }
+    atol = 0.3 if bits == 4 else 0.025
+    torch.testing.assert_close(result, inputs, rtol=0, atol=atol)
+    reference = quantizer.fake_quant(inputs)
+    row_max = inputs.float().abs().amax(dim=-1, keepdim=True)
+    # After normalizing each row, one quantization step is 1 / qmax.
+    step = 1 / (2 ** (bits - 1) - 1)
+    torch.testing.assert_close(
+        result.float() / row_max,
+        reference.float() / row_max,
+        rtol=0,
+        atol=step + torch.finfo(dtype).eps,
+    )
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("supported, grad_enabled", [(False, False), (True, True)])
+def test_int_npu_true_quant_fallback(bits, supported, grad_enabled, int_npu_ops):
+    quantizer = QuantDequantInt(bits=bits)
+    inputs = torch.randn(6, 16)
+    with (
+        patch(
+            "amct_pytorch.quantization.dtypes.int.quant_format_supported",
+            return_value=supported,
+        ),
+        torch.set_grad_enabled(grad_enabled),
+    ):
+        result = quantizer(inputs)
+
+    torch.testing.assert_close(result, quantizer.fake_quant(inputs))
+    int_npu_ops.npu_dynamic_quant.assert_not_called()
+    int_npu_ops.npu_anti_quant.assert_not_called()
+
+
+def test_int_npu_true_quant_fallback_with_nonzero_v(int_npu_ops):
+    quantizer = QuantDequantInt(bits=4)
+    inputs = torch.randn(6, 16)
+    v = torch.ones_like(inputs)
+    with (
+        patch(
+            "amct_pytorch.quantization.dtypes.int.quant_format_supported",
+            return_value=True,
+        ),
+        torch.no_grad(),
+    ):
+        result = quantizer(inputs, v=v)
+
+    torch.testing.assert_close(result, quantizer.fake_quant(inputs, v=v))
+    int_npu_ops.npu_dynamic_quant.assert_not_called()
+    int_npu_ops.npu_anti_quant.assert_not_called()
+
+
 def test_int_weight_quant_error_smaller_for_higher_bits():
     x = torch.randn(8, 64, dtype=torch.float32)
     err_8 = (QuantDequantInt(bits=8)(x) - x).abs().mean()

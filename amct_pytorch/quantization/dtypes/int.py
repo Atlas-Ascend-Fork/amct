@@ -24,6 +24,11 @@ from amct_pytorch.quantization.dtypes.int_impl import (
     weight_quant,
     dynamic_per_token_quant,
 )
+from amct_pytorch.common.utils.quant_util import (
+    INT_4,
+    INT_8,
+    quant_format_supported,
+)
 
 
 @DTYPE_REGISTRY.register(name="int", description="quant dequant for int")
@@ -45,6 +50,37 @@ class QuantDequantInt(torch.nn.Module):
     def forward(self, x: Tensor, v: Tensor = 0.0) -> Tensor:
         if self.is_observe or self.bits == 16:
             return x
+        quant_type = INT_4 if self.bits == 4 else INT_8
+        if (
+            x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and (self.bits != 4 or x.shape[-1] % 8 == 0)
+            and quant_format_supported(quant_type, x.device)
+            and not torch.is_grad_enabled()
+            and torch.count_nonzero(torch.as_tensor(v)).item() == 0
+        ):
+            import torch_npu
+
+            ori_dtype = x.dtype
+            ori_shape = x.shape
+            x = x.reshape(-1, x.shape[-1])
+            if ori_dtype == torch.float32:
+                x = x.to(torch.float16)
+            x_int8, x_pertoken_scale = torch_npu.npu_dynamic_quant(
+                x, dst_type=quant_type
+            )
+            unit_scale = torch.ones(1, dtype=torch.float32, device=x.device)
+            x_unpacked_raw = torch_npu.npu_anti_quant(
+                x_int8,
+                unit_scale,
+                dst_dtype=torch.float16,
+                src_dtype=quant_type,
+            )
+
+            x_dequant = x_unpacked_raw.to(torch.float32) * x_pertoken_scale.unsqueeze(
+                -1
+            )
+            return x_dequant.reshape(ori_shape).to(ori_dtype)
+
         return self.fake_quant(x, v=v)
 
     def export_deploy(self, x: Tensor, v: Tensor | float = 0.0):
