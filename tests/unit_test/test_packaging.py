@@ -191,11 +191,12 @@ def test_deploy_json_configs_are_packaged():
         path.relative_to(package_root).as_posix() for path in package_root.glob(pattern)
     }
     expected = {
-        f"{DEPLOY_CONFIG_REL_DIR}/hyv3/hy_v3/hy_v3_w8a8_int.json",
-        f"{DEPLOY_CONFIG_REL_DIR}/hyv3/hy_v3/hy_v3_w8a8_mxfp8.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/hy/hy_v3/hy_v3_w8a8_int.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/hy/hy_v3/hy_v3_w8a8_mxfp.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/hy/hy_v4/hy_v4_w8a8_int.json",
     }
     assert expected <= matched, (
-        "deployment package_data pattern did not match the expected HY3 configs: "
+        "deployment package_data pattern did not match the expected HY3/HY4 configs: "
         f"{sorted(expected - matched)}"
     )
 

@@ -1,0 +1,33 @@
+{
+  "quant_layers": [
+    {
+      "pattern": "model.layers.*.mlp.experts.*.gate_proj",
+      "quant_dtype": "int",
+      "w_bits": 8,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.layers.*.mlp.experts.*.up_proj",
+      "quant_dtype": "int",
+      "w_bits": 8,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.layers.*.mlp.experts.*.down_proj",
+      "quant_dtype": "int",
+      "w_bits": 8,
+      "a_bits": 8
+    }
+  ],
+  "ignore_layers": [
+    "model.mtp_layers.*",
+    "model.embed_tokens",
+    "model.norm",
+    "lm_head",
+    "model.hc_head",
+    "model.layers.*.hc_*",
+    "model.layers.*.input_layernorm",
+    "model.layers.*.post_attention_layernorm",
+    "model.layers.*.mlp.gate"
+  ]
+}
