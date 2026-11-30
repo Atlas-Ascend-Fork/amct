@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+import math
+
 import torch
 
 from amct_pytorch.classic.quantize_op.utils import (
@@ -79,37 +81,42 @@ def search_scale(inputs, layers, block, quant_config, kwargs=None):
         if isinstance(ori_out, tuple):
             ori_out = ori_out[0]
 
-    min_loss = torch.tensor(float('inf'))
+    min_loss = float('inf')
     best_scale = None
-    inputs_mean = inputs.abs().contiguous().view(-1, inputs.shape[-1]).mean(0)  # (cin)
     grids_num = algo_params.get('awq').get('grids_num')
+    if not isinstance(grids_num, int) or grids_num <= 0:
+        raise ValueError(f"Run AWQ error! Invalid AWQ grids_num: {grids_num}")
     ori_state = {
-        name: tensor.detach().cpu() for name, tensor in block.state_dict().items()
+        name: tensor.detach().cpu().clone()
+        for name, tensor in block.state_dict().items()
     }
-    for grid in range(grids_num):
-        ratio = grid / grids_num
-        scale_awq = (
-            inputs_mean.pow(ratio).clamp(min=1e-4).to(torch.float64).view(1, -1)
-        )  # (1, cin)
-        scale_awq = scale_awq / (scale_awq.max() * scale_awq.min()).sqrt()
-        scale_awq = torch.clamp(
-            scale_awq.to(inputs.dtype), 1e-4, torch.finfo(inputs.dtype).max
-        )
-        scale_awq = scale_awq.to(next(block.parameters()).device)
-        process_weights_for_layers(layers, scale_awq, quant_config)
+    with torch.no_grad():
+        inputs_mean = inputs.abs().contiguous().view(-1, inputs.shape[-1]).mean(0)
+        for grid in range(grids_num):
+            ratio = grid / grids_num
+            scale_awq = (
+                inputs_mean.pow(ratio).clamp(min=1e-4).to(torch.float64).view(1, -1)
+            )
+            scale_awq = scale_awq / (scale_awq.max() * scale_awq.min()).sqrt()
+            scale_awq = torch.clamp(
+                scale_awq.to(inputs.dtype), 1e-4, torch.finfo(inputs.dtype).max
+            )
+            scale_awq = scale_awq.to(next(block.parameters()).device)
+            process_weights_for_layers(layers, scale_awq, quant_config)
 
-        quant_out = block(inputs, **kwargs)
-        if isinstance(quant_out, tuple):
-            quant_out = quant_out[0]
+            quant_out = block(inputs, **kwargs)
+            if isinstance(quant_out, tuple):
+                quant_out = quant_out[0]
 
-        loss = (ori_out - quant_out).float().pow(4).mean()
-        if not torch.isnan(loss) and loss < min_loss:
-            min_loss = loss
-            best_scale = scale_awq
+            loss = (ori_out - quant_out).float().pow(4).mean()
+            loss_val = loss.item()
+            if not math.isnan(loss_val) and loss_val < min_loss:
+                min_loss = loss_val
+                best_scale = scale_awq
 
-        block.load_state_dict(ori_state)
+            block.load_state_dict(ori_state)
 
-    if best_scale is None or torch.isinf(min_loss):
+    if best_scale is None or min_loss == float('inf'):
         raise RuntimeError("Run AWQ error! Got invalid loss.")
 
     return best_scale

@@ -188,6 +188,21 @@ def test_search_scale_rejects_nan_weight():
         search_scale(inputs, [layer], block, {"algorithm": {}, "weights_cfg": {}})
 
 
+def test_search_scale_rejects_invalid_grids_num():
+    inputs = torch.ones(1, 2)
+    layer = nn.Module()
+    layer.weight = nn.Parameter(torch.ones(1, 2))
+    block = nn.Module()
+    block.forward = lambda x, **kwargs: x
+    with pytest.raises(ValueError, match="Run AWQ error! Invalid AWQ grids_num"):
+        search_scale(
+            inputs,
+            [layer],
+            block,
+            {"algorithm": {"awq": {"grids_num": 0}}, "weights_cfg": {}},
+        )
+
+
 def test_search_scale_handles_tuple_block_output(monkeypatch):
     weight = nn.Parameter(torch.ones(4, 8))
     inputs = torch.randn(2, 4, 8)
