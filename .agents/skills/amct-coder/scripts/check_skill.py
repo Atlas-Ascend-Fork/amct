@@ -354,7 +354,7 @@ def _apply_filters(lines: list[str], filters: list[str]) -> list[str]:
             continue
         try:
             rx = re.compile(body[0])
-            hit = lambda ln: rx.search(ln) is not None  # noqa: E731
+            hit = lambda ln, rx=rx: rx.search(ln) is not None  # noqa: E731
         except re.error:
             hit = lambda ln, s=body[0]: s in ln  # noqa: E731
         out = [ln for ln in out if hit(ln) is not negate]
