@@ -234,7 +234,7 @@ class TestDefaultGuardBatchAdapter(unittest.TestCase):
                 prune(reference, cfg, data=[ids], report=direct_report)
                 calls = []
 
-                def adapter(batch):
+                def adapter(batch, calls=calls, keyword=keyword):
                     calls.append(batch)
                     return (
                         ((), {"input_ids": batch.features})
