@@ -17,7 +17,7 @@
 
 set -e
 
-BASEPATH=$(cd "$(dirname "$0")" && pwd) || { echo "Error: cannot determine BASEPATH." >&2; exit 1; }
+BASEPATH=$(cd -- "$(dirname -- "$0")" && pwd) || { echo "Error: cannot determine BASEPATH." >&2; exit 1; }
 case "${BASEPATH}" in
   /*) ;;
   *) echo "Error: invalid BASEPATH '${BASEPATH}'." >&2; exit 1 ;;
@@ -51,6 +51,135 @@ usage() {
   echo ""
 }
 
+# validate positive integer option value (1..2147483647)
+validate_positive_int() {
+  local opt="$1"
+  local val="$2"
+  case "${val}" in
+    '' | *[!0-9]*)
+      echo "Error: Invalid value '${val}' for option ${opt} (expected a positive integer)" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  local stripped="${val}"
+  while [ "${#stripped}" -gt 1 ] && [ "${stripped#0}" != "${stripped}" ]; do
+    stripped="${stripped#0}"
+  done
+  local overflow=0
+  if [ "${#stripped}" -gt 10 ]; then
+    overflow=1
+  elif [ "${#stripped}" -eq 10 ]; then
+    local head="${stripped%?}"
+    local tail="${stripped#${head}}"
+    if [ "${head}" -gt 214748364 ] || { [ "${head}" -eq 214748364 ] && [ "${tail}" -gt 7 ]; }; then
+      overflow=1
+    fi
+  fi
+  if [ "${stripped}" = "0" ] || [ "${overflow}" -ne 0 ]; then
+    echo "Error: Invalid value '${val}' for option ${opt} (expected integer in 1..2147483647)" >&2
+    usage >&2
+    exit 1
+  fi
+  PARSED_POSITIVE_INT="${stripped}"
+}
+
+# validate non-empty path option and resolve safely
+resolve_option_path() {
+  local opt="$1"
+  local raw="$2"
+  local allow_missing="${3:-true}"
+  local reject_spaces="${4:-false}"
+  if [ -z "${raw}" ]; then
+    echo "Error: Option ${opt} requires a non-empty path" >&2
+    usage >&2
+    exit 1
+  fi
+  local resolved=""
+  if [ "${allow_missing}" = "true" ]; then
+    if realpath -m -- / >/dev/null 2>&1; then
+      resolved="$(realpath -m -- "${raw}")" || { echo "Error: Failed to resolve path '${raw}' for ${opt}" >&2; exit 1; }
+    else
+      resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${raw}")" || { echo "Error: Failed to resolve path '${raw}' for ${opt}" >&2; exit 1; }
+    fi
+    if { [ -e "${resolved}" ] || [ -L "${resolved}" ]; } && [ ! -d "${resolved}" ]; then
+      echo "Error: Path '${raw}' for ${opt} exists and is not a directory" >&2
+      usage >&2
+      exit 1
+    fi
+  else
+    if [ ! -d "${raw}" ]; then
+      echo "Error: Path '${raw}' for ${opt} does not exist or is not a directory" >&2
+      exit 1
+    fi
+    resolved="$(realpath -- "${raw}" 2>/dev/null)" || { echo "Error: Path '${raw}' for ${opt} cannot be resolved" >&2; exit 1; }
+  fi
+  if [ "${reject_spaces}" = "true" ]; then
+    case "${resolved}" in
+      *[[:space:]]*)
+        echo "Error: Invalid ${opt} '${resolved}': spaces are not supported." >&2
+        exit 1
+        ;;
+    esac
+  fi
+  printf '%s\n' "${resolved}"
+}
+
+# reject unsafe --output_path targets (/, repository root, or its ancestors)
+validate_output_path() {
+  local opt="$1"
+  local raw="$2"
+  local resolved
+  resolved="$(resolve_option_path "${opt}" "${raw}" "true" "false")" || exit 1
+  local base_real
+  base_real="$(realpath -- "${BASEPATH}" 2>/dev/null || printf '%s\n' "${BASEPATH}")"
+  if [ "${resolved}" = "/" ] || [ "${resolved}" = "${base_real}" ] || [ "${resolved}" = "${BASEPATH}" ]; then
+    echo "Error: Invalid ${opt} '${raw}' (resolves to unsafe directory '${resolved}')" >&2
+    usage >&2
+    exit 1
+  fi
+  case "${base_real}" in
+    "${resolved}/"*)
+      echo "Error: Invalid ${opt} '${raw}' (resolves to ancestor directory '${resolved}' of repository root)" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  local workdir
+  for workdir in build dist tmp amctgraph .git; do
+    if [ "${resolved}" = "${base_real}/${workdir}" ]; then
+      echo "Error: Invalid ${opt} '${raw}' (conflicts with internal working directory '${resolved}')" >&2
+      usage >&2
+      exit 1
+    fi
+    case "${resolved}" in
+      "${base_real}/${workdir}/"*)
+        echo "Error: Invalid ${opt} '${raw}' (conflicts with internal working directory '${resolved}')" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
+  done
+  printf '%s\n' "${resolved}"
+}
+
+# clean only dedicated build_out directory or AMCT-owned artifacts inside custom output_path
+prepare_output_dir() {
+  local default_out
+  default_out="$(realpath -m -- "${BASEPATH}/build_out" 2>/dev/null || printf '%s\n' "${BASEPATH}/build_out")"
+  local current_out
+  current_out="$(realpath -m -- "${OUTPUT_PATH}" 2>/dev/null || printf '%s\n' "${OUTPUT_PATH}")"
+  if [ "${current_out}" = "${default_out}" ] && [ -d "${OUTPUT_PATH}" ]; then
+    echo "${OUTPUT_PATH} exist, delete old path"
+    rm -rf -- "${OUTPUT_PATH:?}"
+  elif [ -d "${OUTPUT_PATH}" ]; then
+    rm -rf -- "${OUTPUT_PATH:?}/amct_package"
+    rm -f -- "${OUTPUT_PATH:?}"/cann-amct_*.tar.gz "${OUTPUT_PATH:?}"/amct_pytorch-*.tar.gz
+  fi
+  echo "create path ${OUTPUT_PATH}"
+  mkdir -p -- "${OUTPUT_PATH}"
+}
+
 # parse and set options
 checkopts() {
   VERBOSE=""
@@ -75,7 +204,8 @@ checkopts() {
         exit 0
         ;;
       -j)
-        THREAD_NUM="$2"
+        validate_positive_int "-j" "$2"
+        THREAD_NUM="${PARSED_POSITIVE_INT}"
         shift 2
         ;;
       -v | --verbose)
@@ -83,11 +213,7 @@ checkopts() {
         shift
         ;;
       --cann_3rd_lib_path)
-        if [ -d "$2" ]; then
-          CANN_3RD_LIB_PATH="$(realpath $2)"
-        else
-          echo "Warning: Third lib path '$2' does not exist or is not a directory"
-        fi
+        CANN_3RD_LIB_PATH="$(resolve_option_path "$1" "$2" "false" "true")" || exit 1
         shift 2
         ;;
       --pkg)
@@ -103,15 +229,19 @@ checkopts() {
         shift
         ;;
       --output_path)
-        if [ -d "$2" ]; then
-          OUTPUT_PATH="$(realpath "$2")"
-        else
-          echo "Warning: Output path '$2' does not exist or is not a directory"
-        fi
+        OUTPUT_PATH="$(validate_output_path "$1" "$2")" || exit 1
         shift 2
         ;;
       --build-type)
-        BUILD_TYPE=$2
+        case "$2" in
+          Release | Debug) ;;
+          *)
+            echo "Error: Invalid value '$2' for option '--build-type' (expected Release or Debug)" >&2
+            usage >&2
+            exit 1
+            ;;
+        esac
+        BUILD_TYPE="$2"
         shift 2
         ;;
       -u | --utest)
@@ -179,14 +309,9 @@ build() {
     return 0
   fi
 
-  if [ -d "${OUTPUT_PATH}" ];then
-    echo "${OUTPUT_PATH} exist, delete old path"
-    rm -rf "${OUTPUT_PATH:?}"
-  fi
-  echo "create path ${OUTPUT_PATH}"
-  mkdir "${OUTPUT_PATH}"
-  mkdir "${OUTPUT_PATH}/amct_package"
-  mkdir "${OUTPUT_PATH}/amct_package/amct_pytorch"
+  prepare_output_dir
+  mkdir -p -- "${OUTPUT_PATH}/amct_package"
+  mkdir -p -- "${OUTPUT_PATH}/amct_package/amct_pytorch"
   cp ${BASEPATH}/dist/*.tar.gz "${OUTPUT_PATH}/amct_package/amct_pytorch/"
   cp -r ${BASEPATH}/amctgraph/* "${OUTPUT_PATH}/amct_package/"
 
@@ -272,12 +397,7 @@ build_pytorch_package() {
   echo "--------------- build amct_pytorch package start ---------------"
   rm -rf "${BASEPATH:?}/dist"
   build || { echo "Build failed."; exit 1; }
-  if [ -d "${OUTPUT_PATH}" ];then
-    echo "${OUTPUT_PATH} exist, delete old path"
-    rm -rf "${OUTPUT_PATH:?}"
-  fi
-  echo "create path ${OUTPUT_PATH}"
-  mkdir "${OUTPUT_PATH}"
+  prepare_output_dir
   cp ${BASEPATH}/dist/*.tar.gz "${OUTPUT_PATH}/"
 
   if ls "${OUTPUT_PATH}"/*.tar.gz >/dev/null 2>&1; then
