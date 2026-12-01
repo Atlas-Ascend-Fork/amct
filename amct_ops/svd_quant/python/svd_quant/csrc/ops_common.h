@@ -427,7 +427,8 @@ inline void ExecNpuCmd(const char *aclnn_api_name, const char *aclnn_get_workspa
         workspace_tensor = at::empty({static_cast<int64_t>(workspace_size)}, options.dtype(at::kByte));
         workspace_addr = const_cast<void *>(workspace_tensor.storage().data());
     }
-    auto acl_call = [converted_params, workspace_addr, workspace_size, acl_stream, executor, aclnn_api_name]() -> int {
+    auto acl_call = [converted_params, workspace_tensor, workspace_addr, workspace_size, acl_stream, executor,
+                        aclnn_api_name]() -> int {
         OpApiFunc opApiFunc = reinterpret_cast<OpApiFunc>(opApiFuncAddr);
         auto api_ret = opApiFunc(workspace_addr, workspace_size, executor, acl_stream);
         TORCH_CHECK(api_ret == 0, "call ", aclnn_api_name, " failed");
