@@ -41,6 +41,7 @@ add_custom_target(amct_pytorch_utest
     COMMENT "run amct_pytorch python unit tests"
 )
 add_dependencies(amct_pytorch_utest amct_pytorch_proto_compile)
+add_dependencies(amct_pytorch_utest tensor_decompose_install_pytorch)
 
 add_custom_target(amct_utest
     DEPENDS amct_pytorch_utest

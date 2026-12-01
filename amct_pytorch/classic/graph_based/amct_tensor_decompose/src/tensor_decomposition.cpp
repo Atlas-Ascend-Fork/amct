@@ -84,6 +84,9 @@ TdError TensorDecomposition::Sigma2(
     if (sizeL < 1 || sizeM < 1 || vecS.GetLength() < 1) { // check size 1
         return TdError::TD_BAD_PARAMETERS_ERR;
     }
+    if (!(sigma2 > 0.0)) { // sigma2 must be positive and not NaN to avoid division by zero
+        return TdError::TD_BAD_PARAMETERS_ERR;
+    }
     double alpha = static_cast<double>(sizeL) / static_cast<double>(sizeM);
     double paramX = 2.5129;
     double tauubar = paramX * sqrt(alpha);
@@ -331,14 +334,23 @@ TdError TensorDecomposition::EVBMF(unsigned int &resultOut, int sizeL, int sizeM
     double ss1Sum;
     TD_FUNC_CHECK(sHpower2.Sum(ss1Sum));
 
-    double upperBound = (ss1Sum + residual) / static_cast<double>(sizeL * sizeM);
+    double upperBound = (ss1Sum + residual) / (static_cast<double>(sizeL) * static_cast<double>(sizeM));
+
+    // Degenerate spectrum (e.g. all-zero weights): keep the legacy rank 0 + clamp fallback in EstimateRanks,
+    // instead of bubbling the ArgMin parameter error up to originRank. Only truly invalid intervals
+    // (overflow / inf) should fall back through the error chain.
+    if (upperBound <= 0) {
+        resultOut = 0;
+        return TdError::TD_SUCCESS;
+    }
 
     // lowerBound = max([vecS[eHub + 1] ** 2 / (sizeM * xubar), mean(vecS[eHub + 1:] ** 2) / sizeM])
+    int tailStart = max(eHub + 1, 0); // guard against eHub == -1 wrapping to a huge unsigned index
     double sHVal;
-    TD_FUNC_CHECK(sSliceH.GetValue(sHVal, eHub + 1)); // slice vector 1
+    TD_FUNC_CHECK(sSliceH.GetValue(sHVal, static_cast<unsigned int>(tailStart))); // slice vector 1
 
     Vector sHSliceEnd;
-    TD_FUNC_CHECK(sSliceH.Slice(sHSliceEnd, eHub, sSliceH.GetLength()));
+    TD_FUNC_CHECK(sSliceH.Slice(sHSliceEnd, static_cast<unsigned int>(tailStart), sSliceH.GetLength()));
 
     Vector sHEndPower2;
     TD_FUNC_CHECK(sHSliceEnd.Mul(sHEndPower2, sHSliceEnd));
@@ -349,7 +361,7 @@ TdError TensorDecomposition::EVBMF(unsigned int &resultOut, int sizeL, int sizeM
     double lowerBound = max(sHVal * sHVal / (static_cast<double>(sizeM) * xubar), sHMean / static_cast<double>(sizeM));
 
     double sigma2 = (lowerBound + upperBound) / 2; // mean of lower and upper bound 2
-    TensorDecomposition::ArgMin(sigma2, lowerBound, upperBound, sizeL, sizeM, vecS);
+    TD_FUNC_CHECK(TensorDecomposition::ArgMin(sigma2, lowerBound, upperBound, sizeL, sizeM, vecS));
 
     double threshold = sqrt(static_cast<double>(sizeM) * sigma2 * (1 + tauubar) * (1 + alpha / tauubar)); // 1 thr
 
