@@ -78,7 +78,7 @@ class SmokeCaseSelectionTest(unittest.TestCase):
 
 @unittest.skipUnless(BASH, "Bash is required")
 class SmokeShellCaseSelectionTest(unittest.TestCase):
-    def run_wrapper(self, cases):
+    def run_wrapper_args(self, *args):
         env = os.environ.copy()
         with tempfile.TemporaryDirectory(
             dir=os.getenv("AMCT_SMOKE_TEST_TMPDIR")
@@ -102,16 +102,7 @@ class SmokeShellCaseSelectionTest(unittest.TestCase):
                 }
             )
             result = subprocess.run(
-                [
-                    BASH,
-                    script.as_posix(),
-                    "--model_dir",
-                    (root / "cache").as_posix(),
-                    "--device",
-                    "cpu",
-                    "--cases",
-                    cases,
-                ],
+                [BASH, script.as_posix(), *args],
                 env=env,
                 capture_output=True,
                 encoding="utf-8",
@@ -119,6 +110,19 @@ class SmokeShellCaseSelectionTest(unittest.TestCase):
                 check=False,
             )
             return result, calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    def run_wrapper(self, cases):
+        with tempfile.TemporaryDirectory(
+            dir=os.getenv("AMCT_SMOKE_TEST_TMPDIR")
+        ) as directory:
+            return self.run_wrapper_args(
+                "--model_dir",
+                (Path(directory) / "cache").as_posix(),
+                "--device",
+                "cpu",
+                "--cases",
+                cases,
+            )
 
     def assert_empty_selection_rejected(self, cases):
         result, calls = self.run_wrapper(cases)
@@ -133,6 +137,40 @@ class SmokeShellCaseSelectionTest(unittest.TestCase):
 
     def test_separators_rejected_before_python(self):
         self.assert_empty_selection_rejected(", ,")
+
+    def test_missing_option_value_rejected_before_python(self):
+        for opt in (
+            "--model",
+            "--model_dir",
+            "--device",
+            "--cases",
+            "--model_source",
+            "--hf_endpoint",
+        ):
+            with self.subTest(opt=opt):
+                result, calls = self.run_wrapper_args(opt)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(calls, "")
+                self.assertIn("缺少参数值", result.stderr)
+
+    def test_empty_option_value_rejected_before_python(self):
+        for opt in ("--model", "--cases"):
+            with self.subTest(opt=opt):
+                result, calls = self.run_wrapper_args(opt, "")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(calls, "")
+                self.assertIn("缺少参数值", result.stderr)
+
+    def test_option_swallowing_rejected_before_python(self):
+        for args in (
+            ("--model", "--device", "npu:0"),
+            ("--cases", "--device", "npu:0"),
+        ):
+            with self.subTest(args=args):
+                result, calls = self.run_wrapper_args(*args)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(calls, "")
+                self.assertIn("不能是以 '-' 开头的选项: --device", result.stderr)
 
     def test_valid_selection_is_forwarded(self):
         result, calls = self.run_wrapper("minmax")

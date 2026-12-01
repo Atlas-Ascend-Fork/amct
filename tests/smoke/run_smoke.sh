@@ -28,6 +28,7 @@
 #                         显式传入时至少选择一个用例，空列表将返回非零状态
 #   --model_source        模型下载来源：huggingface（默认）或 modelscope
 #   --hf_endpoint         HuggingFace 镜像地址（可选，如 https://hf-mirror.com）
+#   说明:                 以上带值选项均不接受空值或以 '-' 开头的参数值
 #
 # 示例:
 #   # 默认下载 Qwen3-0.6B 并运行全部用例
@@ -54,29 +55,49 @@ CASES="cast,minmax,smoothquant,awq"
 HF_ENDPOINT=""
 MODEL_SOURCE="huggingface"
 
+require_option_value() {
+    local opt="$1"
+    local argc="$2"
+    local val="${3:-}"
+    if [[ "${argc}" -lt 2 || -z "${val}" ]]; then
+        echo "错误: ${opt} 缺少参数值" >&2
+        exit 1
+    fi
+    if [[ "${val}" == -* ]]; then
+        echo "错误: ${opt} 的参数值不能是以 '-' 开头的选项: ${val}" >&2
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model)
+            require_option_value "$1" "$#" "${2:-}"
             MODEL_NAME_OR_PATH="$2"
             shift 2
             ;;
         --model_dir)
+            require_option_value "$1" "$#" "${2:-}"
             MODEL_DIR="$2"
             shift 2
             ;;
         --device)
+            require_option_value "$1" "$#" "${2:-}"
             DEVICE="$2"
             shift 2
             ;;
         --cases)
+            require_option_value "$1" "$#" "${2:-}"
             CASES="$2"
             shift 2
             ;;
         --model_source)
+            require_option_value "$1" "$#" "${2:-}"
             MODEL_SOURCE="$2"
             shift 2
             ;;
         --hf_endpoint)
+            require_option_value "$1" "$#" "${2:-}"
             HF_ENDPOINT="$2"
             shift 2
             ;;
