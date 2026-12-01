@@ -404,12 +404,13 @@ python3 src/run_qwen3_6_35b_a3b_pruning_activation_count_budget.py \
 
 The script loads the complete model on the CPU and performs structured pruning, then runs one forward-pass check on the pruned model. The pruned config, tokenizer, and safetensors weights are written to the output directory only when `--save_model_dir` is provided. If the argument is omitted, only the JSON report remains after the process exits.
 Parameter Description:
+
 | Argument | Default | Required | Description |
 | --- | --- | --- | --- |
 | `--model_path` | none | Yes | Local model directory |
 | `--size_budget` | none | Yes | Target parameter budget; one of 0.9 / 0.8 / 0.5 |
 | `--seq_len` | 4096 | No | Calibration sequence length |
-| `--calibration_samples` | 4 | Number of calibration samples |
+| `--calibration_samples` | 4 | No | Number of calibration samples |
 | `--pileval_source` | `huggingface` | No | Pileval data source: `huggingface` or `modelscope` |
 | `--ratio_grid` | `0.1,0.2,0.3` | No | Candidate expert pruning ratios tried by AMCT, comma-separated, each between 0 and 1 |
 | `--report_dir` | none | Yes | Directory for the JSON pruning report |
