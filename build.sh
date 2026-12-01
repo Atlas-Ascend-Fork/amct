@@ -17,7 +17,11 @@
 
 set -e
 
-BASEPATH=$(cd "$(dirname $0)"; pwd)
+BASEPATH=$(cd "$(dirname "$0")" && pwd) || { echo "Error: cannot determine BASEPATH." >&2; exit 1; }
+case "${BASEPATH}" in
+  /*) ;;
+  *) echo "Error: invalid BASEPATH '${BASEPATH}'." >&2; exit 1 ;;
+esac
 BUILD_PATH="${BASEPATH}/build/"
 UT_TARGETS=("amct_utest")
 TMP_PATH="${BASEPATH}/tmp/"
@@ -148,7 +152,7 @@ build() {
     || [ "${cached_exp}" != "${ENABLE_EXPERIMENTAL:-}" ] \
     || [ "${cached_asan}" != "${ENABLE_ASAN:-}" ]; then
       echo "Build config changed, cleaning build cache..."
-      rm -rf "${BUILD_PATH}"
+      rm -rf "${BUILD_PATH:?}"
     fi
   fi
   mkdir -p ${BUILD_PATH}
@@ -177,7 +181,7 @@ build() {
 
   if [ -d "${OUTPUT_PATH}" ];then
     echo "${OUTPUT_PATH} exist, delete old path"
-    rm -rf "${OUTPUT_PATH}"
+    rm -rf "${OUTPUT_PATH:?}"
   fi
   echo "create path ${OUTPUT_PATH}"
   mkdir "${OUTPUT_PATH}"
@@ -202,10 +206,10 @@ build() {
     return 1
   fi
 
-  rm -rf ${BASEPATH}/dist
-  rm -rf ${BASEPATH}/amct_pytorch/*.egg-info
+  rm -rf "${BASEPATH:?}/dist"
+  rm -rf "${BASEPATH:?}"/amct_pytorch/*.egg-info
   [ -n "${TARGET_DIR}" ] && rm -rf "${TARGET_DIR}"
-  rm -rf ${BASEPATH}/amctgraph
+  rm -rf "${BASEPATH:?}/amctgraph"
 }
 
 assemble_cmake_args() {
@@ -242,23 +246,23 @@ assemble_cmake_args() {
 
 clean_build() {
   if [ -d "${BUILD_PATH}" ]; then
-    rm -rf ${BUILD_PATH}/*
+    rm -rf "${BUILD_PATH:?}"/*
   fi
   if [ -d "${TMP_PATH}" ]; then
-    rm -rf ${TMP_PATH}/*
+    rm -rf "${TMP_PATH:?}"/*
   fi
 }
 
 clean_build_out() {
   if [ -d "${OUTPUT_PATH}" ]; then
-    rm -rf "${OUTPUT_PATH}"/*
+    rm -rf "${OUTPUT_PATH:?}"/*
   fi
 }
 
 build_package() {
   echo "--------------- build package start ---------------"
   # 清理 dist/ 避免残留旧构建产物导致重复文件
-  rm -rf "${BASEPATH}/dist"
+  rm -rf "${BASEPATH:?}/dist"
   bash install_graph.sh --cann_3rd_lib_path=${CANN_3RD_LIB_PATH}
   build || { echo "Build failed."; exit 1; }
   echo "--------------- build package end ---------------"
@@ -266,11 +270,11 @@ build_package() {
 
 build_pytorch_package() {
   echo "--------------- build amct_pytorch package start ---------------"
-  rm -rf "${BASEPATH}/dist"
+  rm -rf "${BASEPATH:?}/dist"
   build || { echo "Build failed."; exit 1; }
   if [ -d "${OUTPUT_PATH}" ];then
     echo "${OUTPUT_PATH} exist, delete old path"
-    rm -rf "${OUTPUT_PATH}"
+    rm -rf "${OUTPUT_PATH:?}"
   fi
   echo "create path ${OUTPUT_PATH}"
   mkdir "${OUTPUT_PATH}"
@@ -283,8 +287,8 @@ build_pytorch_package() {
     return 1
   fi
 
-  rm -rf ${BASEPATH}/dist
-  rm -rf ${BASEPATH}/amct_pytorch/*.egg-info
+  rm -rf "${BASEPATH:?}/dist"
+  rm -rf "${BASEPATH:?}"/amct_pytorch/*.egg-info
   echo "--------------- build amct_pytorch package end ---------------"
 }
 
@@ -305,9 +309,9 @@ build_ut() {
   export TORCH_DEVICE_BACKEND_AUTOLOAD=0
   cd "${BUILD_PATH}" && cmake ${CMAKE_ARGS} ..
   cmake --build . --target ${UT_TARGETS[@]} -- ${VERBOSE} -j $THREAD_NUM
-  find "${BASEPATH}/" -name __pycache__ -exec rm -rf {} +
-  rm -rf ${BASEPATH}/tmp/
-  rm -rf ${BASEPATH}/tests/amct_pytorch/amct_log/
+  find "${BASEPATH:?}/" -name __pycache__ -exec rm -rf {} +
+  rm -rf "${BASEPATH:?}/tmp/"
+  rm -rf "${BASEPATH:?}/tests/amct_pytorch/amct_log/"
   if [[ ${ENABLE_COVERAGE} == "TRUE" ]]; then
     echo "Coverage XML written to ${BUILD_PATH}/coverage.xml"
   fi
