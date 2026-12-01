@@ -115,8 +115,7 @@ class TestAutoChannelPruneSearchTorch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp_folder = os.path.join(CUR_DIR, 'test_auto_channel_prune_search')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        os.makedirs(cls.temp_folder, exist_ok=True)
         config_defination = os.path.join(CUR_DIR, 'utils/sample.cfg')
         cls.output_cofig = os.path.join(cls.temp_folder, 'output.cfg')
 
