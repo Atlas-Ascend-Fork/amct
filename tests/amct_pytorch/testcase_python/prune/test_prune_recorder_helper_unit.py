@@ -108,6 +108,95 @@ class TestPruneRecordHelperStatic(unittest.TestCase):
         _set_attrs(prod, prune_group=3)
         self.assertFalse(PRH.set_prune_group(pr, 2))
 
+    def test_set_prune_group_multi_producer_no_conflict(self):
+        _, pr = _new_prune_record()
+        p0 = pr.producer.add()
+        p0.name = 'branch_a'
+        p1 = pr.producer.add()
+        p1.name = 'branch_b'
+        self.assertTrue(PRH.set_prune_group(pr, 2))
+        self.assertEqual(PRH.get_prune_group(pr), 2)
+        for prod in (p0, p1):
+            helper = AttrProtoHelper(prod)
+            self.assertTrue(helper.has_attr(prh.PRUNE_GROUP))
+            self.assertEqual(helper.get_attr_value(prh.PRUNE_GROUP), 2)
+
+    def test_set_prune_group_multi_producer_conflict_leaves_no_dirty_state(self):
+        # producer[0] has no attr while producer[1] holds an incompatible
+        # group: must return False and modify neither producer
+        _, pr = _new_prune_record()
+        p0 = pr.producer.add()
+        p0.name = 'branch_a'
+        p1 = pr.producer.add()
+        p1.name = 'branch_b'
+        _set_attrs(p1, prune_group=3)
+        self.assertFalse(PRH.set_prune_group(pr, 2))
+        self.assertFalse(AttrProtoHelper(p0).has_attr(prh.PRUNE_GROUP))
+        self.assertEqual(AttrProtoHelper(p1).get_attr_value(prh.PRUNE_GROUP), 3)
+
+    def test_set_prune_group_multi_producer_upgrade(self):
+        # both producers hold 2, new group 4 upgrades every producer to 4
+        _, pr = _new_prune_record()
+        p0 = pr.producer.add()
+        p0.name = 'branch_a'
+        p1 = pr.producer.add()
+        p1.name = 'branch_b'
+        _set_attrs(p0, prune_group=2)
+        _set_attrs(p1, prune_group=2)
+        self.assertTrue(PRH.set_prune_group(pr, 4))
+        for prod in (p0, p1):
+            self.assertEqual(AttrProtoHelper(prod).get_attr_value(prh.PRUNE_GROUP), 4)
+
+    def test_set_prune_group_multi_producer_keep_stronger_group(self):
+        # cur(6) is a multiple of new(2): both producers end at 6, the
+        # stronger constraint is kept, matching merge_record's union
+        _, pr = _new_prune_record()
+        p0 = pr.producer.add()
+        p0.name = 'branch_a'
+        p1 = pr.producer.add()
+        p1.name = 'branch_b'
+        _set_attrs(p0, prune_group=6)
+        _set_attrs(p1, prune_group=2)
+        self.assertTrue(PRH.set_prune_group(pr, 2))
+        for prod in (p0, p1):
+            self.assertEqual(AttrProtoHelper(prod).get_attr_value(prh.PRUNE_GROUP), 6)
+
+    def test_set_prune_group_multi_producer_mixed_conflict(self):
+        # both 4 and 6 divide the requested group 2, but 4 and 6 do not
+        # divide each other: the accumulated candidate must be the check
+        # base, so this returns False and leaves both producers untouched
+        _, pr = _new_prune_record()
+        p0 = pr.producer.add()
+        p0.name = 'branch_a'
+        p1 = pr.producer.add()
+        p1.name = 'branch_b'
+        _set_attrs(p0, prune_group=4)
+        _set_attrs(p1, prune_group=6)
+        self.assertFalse(PRH.set_prune_group(pr, 2))
+        self.assertEqual(AttrProtoHelper(p0).get_attr_value(prh.PRUNE_GROUP), 4)
+        self.assertEqual(AttrProtoHelper(p1).get_attr_value(prh.PRUNE_GROUP), 6)
+
+    def test_set_prune_group_multi_producer_ladder_upgrade(self):
+        # ordered multiples 2, 4, 8 all divide each other: the candidate
+        # climbs to 8 and every producer ends at 8
+        _, pr = _new_prune_record()
+        p0 = pr.producer.add()
+        p0.name = 'branch_a'
+        p1 = pr.producer.add()
+        p1.name = 'branch_b'
+        p2 = pr.producer.add()
+        p2.name = 'branch_c'
+        _set_attrs(p0, prune_group=2)
+        _set_attrs(p1, prune_group=4)
+        _set_attrs(p2, prune_group=8)
+        self.assertTrue(PRH.set_prune_group(pr, 2))
+        for prod in (p0, p1, p2):
+            self.assertEqual(AttrProtoHelper(prod).get_attr_value(prh.PRUNE_GROUP), 8)
+
+    def test_set_prune_group_empty_producer(self):
+        _, pr = _new_prune_record()
+        self.assertFalse(PRH.set_prune_group(pr, 2))
+
     def test_get_prune_axis_none(self):
         _, pr = _new_prune_record()
         pr.producer.add().name = 'conv1'

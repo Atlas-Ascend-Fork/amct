@@ -86,24 +86,43 @@ class PruneRecordHelper:
     @staticmethod
     def set_prune_group(record, prune_group):
         """
-        Function: set the prune group info to record
+        Function: set the prune group info to all producers of the record
         Param: record
             prune_group, a number
         Return: a bool, success or not
         """
+        if not record.producer:
+            return False
+
+        # First pass: read-only check, no attr is modified here so a conflict
+        # leaves no half-updated state. Producers without PRUNE_GROUP are
+        # unconstrained; each existing group must be divisible by the current
+        # candidate group or divide it, otherwise the record cannot carry the
+        # group. The candidate starts at the requested group and only grows,
+        # so every check and the final write share one base value.
+        new_prune_group = prune_group
         for producer in record.producer:
             attr_helper = AttrProtoHelper(producer)
             if not attr_helper.has_attr(PRUNE_GROUP):
-                attr_helper.set_attr_value(PRUNE_GROUP, 'INT', prune_group)
-                return True
+                continue
 
             cur_prune_group = attr_helper.get_attr_value(PRUNE_GROUP)
-            if cur_prune_group % prune_group == 0:
-                return True
-            if prune_group % cur_prune_group == 0:
-                attr_helper.set_attr_value(PRUNE_GROUP, 'INT', prune_group)
-                return True
+            if cur_prune_group % new_prune_group == 0:
+                # cur is a multiple of the candidate group, keep the stronger one
+                new_prune_group = cur_prune_group
+                continue
+            if new_prune_group % cur_prune_group == 0:
+                # cur divides the candidate group, upgrade to the candidate group
+                continue
             return False
+
+        # Second pass: write the group value to every producer, aligned with
+        # the union semantics of merge_record
+        for producer in record.producer:
+            AttrProtoHelper(producer).set_attr_value(
+                PRUNE_GROUP, 'INT', new_prune_group
+            )
+        return True
 
     @staticmethod
     def get_prune_axis(record):
@@ -211,8 +230,8 @@ class PruneRecordHelper:
                     remain_channels
                 )
 
-        # remain channels may be splitted by begin and end index
-        # here the splitted records need to be merged
+        # remain channels may be split by begin and end index
+        # here the split records need to be merged
         active_remain_channels = _merge_channels_by_begin_end(
             active_remain_channels_raw
         )
@@ -456,10 +475,10 @@ class PruneRecordHelper:
 def _merge_channels_by_begin_end(remain_channels_raw):
     '''Function: concatnate all remain channels for each layer'''
     remain_channels = {}
-    for layer, chanels in remain_channels_raw.items():
+    for layer, channels in remain_channels_raw.items():
         # sort dict items by begin value
         remain_channel = []
-        sorted_remain_channels = sorted(chanels.items(), key=lambda x: x[0][0])
+        sorted_remain_channels = sorted(channels.items(), key=lambda x: x[0][0])
 
         # concatenate all remain channels
         for sorted_remain_channel in sorted_remain_channels:
