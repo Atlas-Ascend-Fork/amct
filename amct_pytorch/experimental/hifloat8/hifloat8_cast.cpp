@@ -42,31 +42,31 @@ constexpr int FP16 = 1;
 constexpr int BF16 = 2;
 
 const std::map<uint8_t, std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, uint8_t>> HIF8_DOT_MAP = {
-  // mask, /*dot value,*/ exp mask, frac bits, exp sign shift, exp bits, frac mask
-  // dml: dotbits | expbits | fracbits
-  // dml:    4    |    0    |    3
+    // mask, /*dot value,*/ exp mask, frac bits, exp sign shift, exp bits, frac mask
+    // dml: dotbits | expbits | fracbits
+    // dml:    4    |    0    |    3
     {0b0000, /*0x0,*/ std::make_tuple(0x00, 0x3, 0x0, 0x0, 0x7)},
- // d0: dotbits | expbits | fracbits
-  // d0:    4    |    0    |    3
+    // d0: dotbits | expbits | fracbits
+    // d0:    4    |    0    |    3
     {0b0001, /*0x0,*/ std::make_tuple(0x00, 0x3, 0x1, 0x0, 0x7)},
- //  d1: dotbits | expbits | fracbits
-  //  d1:    3    |    1    |    3
+    //  d1: dotbits | expbits | fracbits
+    //  d1:    3    |    1    |    3
     {0b0010, /*0x1,*/ std::make_tuple(0x08, 0x3, 0x3, 0x1, 0x7)},
     {0b0011,          std::make_tuple(0x08, 0x3, 0x3, 0x1, 0x7)},
- //  d2: dotbits | expbits | fracbits
-  //  d2:    2    |    2    |    3
+    //  d2: dotbits | expbits | fracbits
+    //  d2:    2    |    2    |    3
     {0b0100, /*0x2,*/ std::make_tuple(0x18, 0x3, 0x4, 0x2, 0x7)},
     {0b0101,          std::make_tuple(0x18, 0x3, 0x4, 0x2, 0x7)},
     {0b0110,          std::make_tuple(0x18, 0x3, 0x4, 0x2, 0x7)},
     {0b0111,          std::make_tuple(0x18, 0x3, 0x4, 0x2, 0x7)},
- // d3: dotbits | expbits | fracbits
-  // d3:    2    |    3    |    2
+    // d3: dotbits | expbits | fracbits
+    // d3:    2    |    3    |    2
     {0b1000, /*0x3,*/ std::make_tuple(0x1c, 0x2, 0x4, 0x3, 0x3)},
     {0b1001,          std::make_tuple(0x1c, 0x2, 0x4, 0x3, 0x3)},
     {0b1010,          std::make_tuple(0x1c, 0x2, 0x4, 0x3, 0x3)},
     {0b1011,          std::make_tuple(0x1c, 0x2, 0x4, 0x3, 0x3)},
- // d4: dotbits | expbits | fracbits
-  // d4:    2    |    4    |    1
+    // d4: dotbits | expbits | fracbits
+    // d4:    2    |    4    |    1
     {0b1100, /*0x4,*/ std::make_tuple(0x1e, 0x1, 0x4, 0x4, 0x1)},
     {0b1101,          std::make_tuple(0x1e, 0x1, 0x4, 0x4, 0x1)},
     {0b1110,          std::make_tuple(0x1e, 0x1, 0x4, 0x4, 0x1)},
@@ -138,18 +138,39 @@ T HiF8CastByDot(uint8_t inData, uint32_t expBits, uint32_t fracBits) {
     int32_t expNoBias = 0;
     uint32_t expFpN = 0;
     uint32_t fracFpN = inData & fracMask;
+    uint32_t sign = inData >> HIF8_SIGN_SHIFT;
+    int32_t expBias = static_cast<int32_t>((1u << (expBits - 1)) - 1);
     if (expSignShift == 0) {
-        expNoBias = -(HIF8_DENORMAL_EXP_BIAS - (inData & fracMask));
-        expFpN = expNoBias + ((1 << (expBits - 1)) - 1);
+        expNoBias = -(HIF8_DENORMAL_EXP_BIAS - static_cast<int32_t>(fracFpN));
+        int32_t biasedExp = expNoBias + expBias;
+        if (biasedExp <= 0) {
+            // The value falls into the subnormal range of the target format (e.g. FP16):
+            // the implicit-one mantissa bit sits at 2^expNoBias, shift it into place.
+            int32_t shift = biasedExp - 1 + static_cast<int32_t>(fracBits);
+            uint32_t mantissa = (shift >= 0) ? (1u << static_cast<uint32_t>(shift)) : 0u;
+            return static_cast<T>((sign << (expBits + fracBits)) | mantissa);
+        }
+        expFpN = static_cast<uint32_t>(biasedExp);
         fracFpN = 0;
     } else if (expSignShift == 1) {
-        expFpN = ((1 << (expBits - 1)) - 1);
+        expFpN = static_cast<uint32_t>(expBias);
     } else {
-        expNoBias = (expHiF8 | (1 << (expHiF8Bits - 1))) * (signExp == 1 ? -1 : 1);
-        expFpN = expNoBias + ((1 << (expBits - 1)) - 1);
+        expNoBias = static_cast<int32_t>((expHiF8 | (1u << (expHiF8Bits - 1))) * (signExp == 1 ? -1 : 1));
+        int32_t biasedExp = expNoBias + expBias;
+        if (biasedExp <= 0) {
+            // Normal HiFloat8 value below the min normal exponent of the target format
+            // (e.g. 2^-15 for FP16): the implicit one plus frac bits become the leading
+            // mantissa bits of the subnormal encoding.
+            int32_t shift = biasedExp - 1 + static_cast<int32_t>(fracBits) - static_cast<int32_t>(fracHiF8Bits);
+            uint32_t mantissa = (1u << fracHiF8Bits) | fracFpN;
+            mantissa =
+                (shift >= 0) ? (mantissa << static_cast<uint32_t>(shift)) : (mantissa >> static_cast<uint32_t>(-shift));
+            return static_cast<T>((sign << (expBits + fracBits)) | mantissa);
+        }
+        expFpN = static_cast<uint32_t>(biasedExp);
     }
-    uint32_t sign = inData >> HIF8_SIGN_SHIFT;
-    T outData = sign << (expBits + fracBits) | (expFpN << fracBits) | (fracFpN << (fracBits - fracHiF8Bits));
+    T outData =
+        static_cast<T>((sign << (expBits + fracBits)) | (expFpN << fracBits) | (fracFpN << (fracBits - fracHiF8Bits)));
     return outData;
 }
 
@@ -160,12 +181,12 @@ T HiF8ToFpN(uint8_t inData, uint32_t expBits, uint32_t fracBits) {
     T outData = 0;
     if (inData == 0) {
         outData = 0;
-    } else if (inData == 0x80) {                          // nan 10000000
-        outData = (1 << (expBits + fracBits)) - 1;
-    } else if (inData == 0x6F) {                          // +inf exp all 1
-        outData = ((1 << expBits) - 1) << fracBits;
-    } else if (inData == 0xEF) {                          //-inf
-        outData = ((1 << (expBits + 1)) - 1) << fracBits; // s 1 exp expBits*1 frac 0
+    } else if (inData == 0x80) { // nan 10000000
+        outData = static_cast<T>((1u << (expBits + fracBits)) - 1);
+    } else if (inData == 0x6F) { // +inf exp all 1
+        outData = static_cast<T>(((1u << expBits) - 1) << fracBits);
+    } else if (inData == 0xEF) {                                           //-inf
+        outData = static_cast<T>(((1u << (expBits + 1)) - 1) << fracBits); // s 1 exp expBits*1 frac 0
     } else {
         outData = HiF8CastByDot<T>(inData, expBits, fracBits);
     }
@@ -191,7 +212,7 @@ template <typename T>
 uint8_t FpNToHiF8(T inData, uint32_t expBits, uint32_t fracBits) {
     uint8_t outData = 0;
     uint32_t sign = inData >> (expBits + fracBits);
-    uint32_t expFpN = (inData & ((1 << (expBits + fracBits)) - 1)) >> fracBits;
+    uint32_t expFpN = (inData & ((1u << (expBits + fracBits)) - 1)) >> fracBits;
     uint32_t fracFpN = inData & ((1 << fracBits) - 1);
     uint32_t fracHiF8 = 0;
     int32_t expNoBias = 0;
@@ -201,7 +222,7 @@ uint8_t FpNToHiF8(T inData, uint32_t expBits, uint32_t fracBits) {
         return 0x00;
     }
     if (expFpN == ((1U << expBits) - 1) && fracFpN > 0) {
-        outData = 0x80;                             // nan 0b10000000
+        outData = 0x80; // nan 0b10000000
     } else if (expFpN == ((1U << expBits) - 1) && fracFpN == 0) {
         outData = (sign << HIF8_SIGN_SHIFT) | 0x6F; // inf S1101111
     } else {
@@ -266,10 +287,10 @@ std::pair<uint32_t, uint32_t> GetExpFracBits(int dataType) {
 
 template <typename T>
 struct HiF8CastToFpNFunctor {
-    void operator()(const uint8_t *in, T *out, int length, int dstType) const {
+    void operator()(const uint8_t *in, T *out, int64_t length, int dstType) const {
         auto expManBits = GetExpFracBits(dstType);
 #pragma omp parallel for
-        for (auto i = 0; i < length; i++) {
+        for (int64_t i = 0; i < length; i++) {
             out[i] = HiF8ToFpN<T>(in[i], expManBits.first, expManBits.second);
         }
     }
@@ -277,10 +298,10 @@ struct HiF8CastToFpNFunctor {
 
 template <typename T>
 struct DataCastToHiF8Functor {
-    void operator()(const T *in, uint8_t *out, int length, int srcType) const {
+    void operator()(const T *in, uint8_t *out, int64_t length, int srcType) const {
         auto expManBits = GetExpFracBits(srcType);
 #pragma omp parallel for
-        for (auto i = 0; i < length; i++) {
+        for (int64_t i = 0; i < length; i++) {
             out[i] = FpNToHiF8<T>(in[i], expManBits.first, expManBits.second);
         }
     }
@@ -291,7 +312,20 @@ template struct DataCastToHiF8Functor<uint16_t>;
 template struct HiF8CastToFpNFunctor<uint32_t>;
 template struct HiF8CastToFpNFunctor<uint16_t>;
 
+// The cast kernels dereference data_ptr() as raw CPU pointers, so every exported
+// API must reject non-CPU tensors and unexpected dtypes up front.
+static void CheckCastInput(const torch::Tensor &input, const char *apiName, bool requireUInt8) {
+    TORCH_CHECK(input.is_cpu(), apiName, " requires a CPU tensor, but got ", input.device());
+    if (requireUInt8) {
+        TORCH_CHECK(input.dtype() == torch::kUInt8, apiName, " requires uint8 input, but got ", input.dtype());
+    }
+}
+
 torch::Tensor FloatToHifloat8(torch::Tensor &input) {
+    CheckCastInput(input, "float_to_hifloat8", false);
+    TORCH_CHECK(
+        input.dtype() == torch::kFloat32 || input.dtype() == torch::kFloat16 || input.dtype() == torch::kBFloat16,
+        "float_to_hifloat8 requires float32/float16/bfloat16 input, but got ", input.dtype());
     input = input.contiguous();
     torch::Tensor output = torch::zeros_like(input).to(torch::kUInt8);
     auto outputPtr = reinterpret_cast<uint8_t *>(output.data_ptr());
@@ -307,6 +341,7 @@ torch::Tensor FloatToHifloat8(torch::Tensor &input) {
 }
 
 torch::Tensor Hifloat8ToFloat32(torch::Tensor &input) {
+    CheckCastInput(input, "hifloat8_to_float32", true);
     input = input.contiguous();
     auto inputPtr = reinterpret_cast<uint8_t *>(input.data_ptr());
     torch::Tensor output = torch::zeros_like(input.to(torch::kFloat32));
@@ -317,6 +352,7 @@ torch::Tensor Hifloat8ToFloat32(torch::Tensor &input) {
 }
 
 torch::Tensor Hifloat8ToFloat16(torch::Tensor &input) {
+    CheckCastInput(input, "hifloat8_to_float16", true);
     input = input.contiguous();
     auto inputPtr = reinterpret_cast<uint8_t *>(input.data_ptr());
     torch::Tensor output = torch::zeros_like(input.to(torch::kFloat16));
@@ -327,6 +363,7 @@ torch::Tensor Hifloat8ToFloat16(torch::Tensor &input) {
 }
 
 torch::Tensor Hifloat8ToBFloat16(torch::Tensor &input) {
+    CheckCastInput(input, "hifloat8_to_bfloat16", true);
     input = input.contiguous();
     auto inputPtr = reinterpret_cast<uint8_t *>(input.data_ptr());
     torch::Tensor output = torch::zeros_like(input.to(torch::kBFloat16));
