@@ -154,6 +154,7 @@ class GPTQ(QuantAlgorithmBase):
             return quant_obj(weight)
 
         columns = self.columns
+        orig_dtype = weight.dtype
         weight = weight.clone().float()
         hessian = self.hessian.to(weight.device).clone()
 
@@ -196,8 +197,9 @@ class GPTQ(QuantAlgorithmBase):
                     d = hessian_inverse_block[i, i]
                     w_q = self._cal_quant_weight(w, scale_w, offset_w)
                     err = (w - w_q) / d
-                    weight_block[:, i:] -= err.unsqueeze(1).matmul(
-                        hessian_inverse_block[i, i:].unsqueeze(0)
+                    weight_block[:, i] = w_q
+                    weight_block[:, i + 1 :] -= err.unsqueeze(1).matmul(
+                        hessian_inverse_block[i, i + 1 :].unsqueeze(0)
                     )
                     err_block[:, i] = err
 
@@ -205,7 +207,7 @@ class GPTQ(QuantAlgorithmBase):
                 hessian_inverse[i1:i2, i2:]
             )
 
-        return weight_column_sorted[:, invperm].to(weight.dtype)
+        return weight_column_sorted[:, invperm].to(orig_dtype)
 
     def _cal_quant_weight(self, w, scale_w, offset_w):
         return quant_dequant_tensor(

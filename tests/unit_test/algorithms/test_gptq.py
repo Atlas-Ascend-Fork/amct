@@ -54,6 +54,33 @@ def _single_group_expected(gptq, weight):
     return hifloat4_fake_quant(w[:, perm], qdim=-1)[:, invperm].to(weight.dtype)
 
 
+def _observe_disjoint_unit_columns(gptq):
+    """Feed tokens hitting one feature column at a time: the accumulated Hessian is
+    exactly 200*I (positive diagonal, exactly-zero off-diagonal), so the Cholesky-derived
+    inverse is diagonal and cross-column error compensation vanishes -- every column of
+    quantize()'s output reduces to an independent quantize of the original weight."""
+    tokens = torch.tensor([[1.0, 0.0]] * 100 + [[0.0, 1.0]] * 100)
+    _observe(gptq, tokens)
+
+
+def _diagonal_hessian_int_expected(gptq, weight):
+    """Closed-form expected INT output under the diagonal Hessian: each column is
+    quantized independently (per-channel static scale/offset, no cross-column error
+    propagation), so the expected result is just the per-column quantize of the
+    dead-zeroed original weight."""
+    diag = torch.diag(gptq.hessian)
+    w = weight.detach().clone().float()
+    w[:, diag == 0] = 0
+    scale_w, offset_w = gptq._cal_scale_offset_static(w)
+    return torch.cat(
+        [
+            gptq._cal_quant_weight(w[:, i], scale_w, offset_w).unsqueeze(1)
+            for i in range(w.shape[1])
+        ],
+        dim=1,
+    )
+
+
 # ---- registration / dispatch ---------------------------------------------------
 
 
@@ -234,6 +261,47 @@ def test_quantize_optimizes_weight_for_int8():
     optimized = gptq.quantize(weight, quant_obj=None)
     assert optimized.shape == weight.shape
     assert not torch.equal(optimized, weight)
+
+
+def test_quantize_preserves_input_dtype():
+    # quantize() used to rebind the `weight` name to a float32 clone, so the final
+    # `.to(weight.dtype)` always returned float32 -- losing bfloat16/float16 inputs and
+    # breaking dtype-matched matmuls downstream.
+    torch.manual_seed(0)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        gptq = _make(quant_dtype="int", w_bits=8, in_features=2, out_features=6)
+        _observe_disjoint_unit_columns(gptq)
+        weight = torch.randn(6, 2).to(dtype)
+
+        out = gptq.quantize(weight, quant_obj=None)
+
+        assert out.dtype == dtype
+        assert torch.equal(out, _diagonal_hessian_int_expected(gptq, weight).to(dtype))
+
+
+def test_int_quantize_writes_back_exact_grid_points():
+    # The INT branch used to skip the explicit `weight_block[:, i] = w_q` write-back and
+    # rely on `w - ((w - w_q) / d) * d` landing back on the grid. For |w| >= scale the
+    # drift is absorbed by the subtraction's rounding, but every row here is [big, small]
+    # with small < scale/2 (per-row scale = big/127), so the small column quantizes to
+    # exactly 0.0 and the missing write-back leaves a 1-ulp-scale residue behind. The
+    # small values are picked so (x / d) * d != x in float32 for d = 1/sqrt(202).
+    gptq = _make(quant_dtype="int", w_bits=8, in_features=2, out_features=6)
+    _observe_disjoint_unit_columns(gptq)
+    weight = torch.tensor(
+        [
+            [1.0, 0.0021987557411193848],
+            [1.3, 0.0043975114822387695],
+            [1.7, 0.0043975114822387695],
+            [2.1, 0.0043975114822387695],
+            [2.6, 0.008795022964477539],
+            [3.3, 0.008795022964477539],
+        ]
+    )
+
+    out = gptq.quantize(weight, quant_obj=None)
+
+    assert torch.equal(out, _diagonal_hessian_int_expected(gptq, weight))
 
 
 # ---- export_ptq_params / load_ptq_params ----------------------------------------
