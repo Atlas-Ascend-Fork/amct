@@ -210,7 +210,7 @@ def calibrate_forward(model, block_name, block, quant_modules, block_inputs, **k
             loss_val = float(loss)
             candidates.append((param, loss_val))
             if verbose:
-                LOGGER.logi(
+                LOGGER.logd(
                     f"forward [{idx}/{len(param_grid)}] param={param} loss={loss_val:.8f}",
                     'BlockCalibrator',
                 )

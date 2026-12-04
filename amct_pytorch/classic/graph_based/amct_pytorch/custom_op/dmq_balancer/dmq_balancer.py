@@ -85,7 +85,7 @@ class DMQBalancer(nn.Module):
         )
 
         LOGGER.logi(
-            "Do layer {} dmq_balancer calibration succeeded!".format(self.layers_name),
+            "Layer {} dmq_balancer calibration succeeded.".format(self.layers_name),
             'DMQBalancer',
         )
 

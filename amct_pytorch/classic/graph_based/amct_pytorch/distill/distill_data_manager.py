@@ -82,7 +82,10 @@ class DistillDataManager:
         norm_diff = ((data_t - data_s) ** 2).mean()
 
         if norm_diff > min(norm_t, norm_s) * 0.5:
-            LOGGER.logd('data diff is larger than threshold', 'DistillDataManager')
+            LOGGER.logd(
+                f'data diff {norm_diff:.8f} is larger than threshold {min(norm_t, norm_s) * 0.5:.8f}',
+                'DistillDataManager',
+            )
             return data_t
         else:
             return data_s

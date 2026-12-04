@@ -82,6 +82,19 @@ def _reconstruct_conv_consumer(
     return w.t().reshape(consumer.out_channels, len(x_keep[0]), k[0], k[1])
 
 
+def _reconstruction_row_counts(consumer: nn.Conv2d, x_keep: torch.Tensor):
+    """Return the available and required row counts of the least-squares system."""
+    inputs, padding = _conv_input_and_padding(consumer, x_keep.float())
+    cols = F.unfold(
+        inputs,
+        kernel_size=consumer.kernel_size,
+        padding=padding,
+        stride=consumer.stride,
+        dilation=consumer.dilation,
+    )
+    return cols.shape[2] * cols.shape[0], cols.shape[1]
+
+
 @torch.no_grad()
 def _conv_bias_fold_delta(consumer, x_full, keep, total):
     """Mean-fold the removed input channels' average output contribution into the consumer bias; None if not Conv2d."""
@@ -103,13 +116,22 @@ def _conv_bias_fold_delta(consumer, x_full, keep, total):
     return y_pruned.mean(dim=(0, 2, 3))
 
 
-def _finalize_report(done, recovery, target, domain, method_name, total, keep, report):
+def _finalize_report(
+    done,
+    recovery,
+    target,
+    domain,
+    method_name,
+    total,
+    keep,
+    report,
+    skip_reason,
+):
     """Finalize after reconstruction: warn loudly when compensation was skipped, then record."""
     if not done:
         msg = (
             f"[cnn.reconstruct] target '{target.producer_path}': recovery={recovery} not applied"
-            f" (underdetermined: calibration rows < keep*k*k, or consumer is not Conv2d), fall back "
-            f"to naive slicing. Increase calibration to enable."
+            f" ({skip_reason}), fall back to naive slicing."
         )
         LOGGER.logw(msg, "amct_prune")
         report.add_warning(msg)
@@ -188,16 +210,37 @@ def _prune_and_reconstruct(
     domain.apply_keep_indices(model, target, keep)
     new_consumer = get_submodule(model, target.consumer_path)
     done = recovery == "none"
+    skip_reason = ""
     if recovery == "ls" and isinstance(new_consumer, nn.Conv2d):
         x_keep = x_full[:, torch.as_tensor(keep)]
         new_w = _reconstruct_conv_consumer(new_consumer, x_keep, y, ridge)
         if new_w is not None and tuple(new_w.shape) == tuple(new_consumer.weight.shape):
             new_consumer.weight.data = new_w.to(new_consumer.weight.dtype)
             done = True
+        else:
+            calibration_rows, required_rows = _reconstruction_row_counts(
+                new_consumer, x_keep
+            )
+            skip_reason = (
+                f"calibration rows={calibration_rows} < required rows={required_rows}; "
+                f"increase calibration to enable"
+            )
     elif recovery == "bias" and delta_bias is not None:
         _add_bias_delta(new_consumer, delta_bias)
         done = True
-    _finalize_report(done, recovery, target, domain, method_name, total, keep, report)
+    else:
+        skip_reason = f"consumer is not Conv2d but {type(new_consumer).__name__}"
+    _finalize_report(
+        done,
+        recovery,
+        target,
+        domain,
+        method_name,
+        total,
+        keep,
+        report,
+        skip_reason,
+    )
     return True
 
 

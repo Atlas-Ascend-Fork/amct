@@ -35,6 +35,7 @@ from onnx import onnx_pb
 from amct_pytorch.classic.graph_based.amct_pytorch.configuration.check import (
     GraphChecker,
     GraphQuerier,
+    _check_group,
 )
 from amct_pytorch.classic.graph_based.amct_pytorch.custom_op.ifmr.ifmr import IFMR
 from amct_pytorch.classic.graph_based.amct_pytorch.custom_op.recorder.recorder import (
@@ -1046,3 +1047,32 @@ class TestIsInt4WeightPackAxisEven(unittest.TestCase):
                         self._graph_with(node), node_type.lower()
                     )
                 )
+
+
+class TestCheckGroup(unittest.TestCase):
+    """The group check must report both the actual and the expected group."""
+
+    def test_group_mismatch_is_rejected(self):
+        attr = mock.MagicMock()
+        attr.get_attr_value.return_value = 2
+        node = mock.MagicMock()
+        node.name = 'conv1'
+        with mock.patch(
+            'amct_pytorch.classic.graph_based.amct_pytorch.configuration.'
+            'check.AttributeProtoHelper',
+            return_value=attr,
+        ):
+            self.assertFalse(_check_group(node, 1))
+            attr.get_attr_value.assert_called_once_with('group')
+
+    def test_matching_group_is_accepted(self):
+        attr = mock.MagicMock()
+        attr.get_attr_value.return_value = 1
+        node = mock.MagicMock()
+        node.name = 'conv1'
+        with mock.patch(
+            'amct_pytorch.classic.graph_based.amct_pytorch.configuration.'
+            'check.AttributeProtoHelper',
+            return_value=attr,
+        ):
+            self.assertTrue(_check_group(node, 1))

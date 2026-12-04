@@ -476,7 +476,7 @@ class GraphChecker:
         ]:
             if mod.padding_mode != 'zeros':
                 LOGGER.logd(
-                    f"Layer {mod_name}'s padding_mode is {mod.padding_mode}.",
+                    f"Layer {mod_name}'s padding_mode is {mod.padding_mode}, expected 'zeros'.",
                     module_name="Configuration",
                 )
                 return False
@@ -491,7 +491,8 @@ class GraphChecker:
             if isinstance(mod.dilation, (list, tuple)):
                 if len(mod.dilation) != 3 or mod.dilation[0] != 1:
                     LOGGER.logd(
-                        f"Layer {mod_name}'s dilation is {mod.dilation}.",
+                        f"Layer {mod_name}'s dilation is {mod.dilation}, expected a length of 3 with "
+                        f"dilation[0] == 1.",
                         module_name="Configuration",
                     )
                     return False
@@ -522,7 +523,9 @@ class GraphChecker:
             return True
         if mod.num_layers != 1:
             LOGGER.logd(
-                "Layer {} cannot be quantized for num_layers isn't 1.".format(mod_name)
+                "Layer {} cannot be quantized for num_layers is {}, expected 1.".format(
+                    mod_name, mod.num_layers
+                )
             )
             return False
         if mod.bidirectional:
@@ -534,12 +537,16 @@ class GraphChecker:
             return False
         if mod.dropout != 0:
             LOGGER.logd(
-                "Layer {} cannot be quantized for dropout isn't 0.".format(mod_name)
+                "Layer {} cannot be quantized for dropout is {}, expected 0.".format(
+                    mod_name, mod.dropout
+                )
             )
             return False
         if hasattr(mod, 'proj_size') and mod.proj_size != 0:
             LOGGER.logd(
-                "Layer {} cannot be quantized for proj_size isn't 0.".format(mod_name)
+                "Layer {} cannot be quantized for proj_size is {}, expected 0.".format(
+                    mod_name, mod.proj_size
+                )
             )
             return False
         return True
@@ -814,7 +821,8 @@ def check_kernel_shape(node, kernel_shape_range):
     kernel_shape = AttributeProtoHelper(node.proto).get_attr_value('kernel_shape')
     if len(kernel_shape) not in kernel_shape_range:
         LOGGER.logd(
-            f"Layer {node.name}'s kernel_shape is {kernel_shape}.",
+            f"Layer {node.name}'s kernel_shape is {kernel_shape} with len {len(kernel_shape)}, "
+            f"expected len in {kernel_shape_range}.",
             module_name="Configuration",
         )
         return False
@@ -838,8 +846,8 @@ def _check_matmul(node):
     shape = weight_tensor.dims
     if len(shape) != 2:
         LOGGER.logd(
-            'Not support quantization for "MatMul" layer "{}" with weight '
-            'dim({}) not 2.'.format(node.name, len(shape)),
+            'Quantization is not supported for "MatMul" layer "{}" because weight dim({}) '
+            'is not 2.'.format(node.name, len(shape)),
             "Configuration",
         )
         return False
@@ -855,7 +863,9 @@ def _check_group(node, group_range):
     except RuntimeError:
         group = 1
     if group != group_range:
-        LOGGER.logd("Layer %s's group is %s." % (node.name, group))
+        LOGGER.logd(
+            "Layer %s's group is %s, expected %s." % (node.name, group, group_range)
+        )
         return False
     return True
 
@@ -867,7 +877,8 @@ def _check_dilation(node, dilation_range):
     dilation = AttributeProtoHelper(node.proto).get_attr_value('dilations')
     if dilation not in dilation_range:
         LOGGER.logd(
-            "Layer %s's dilation is %s." % (node.name, dilation),
+            "Layer %s's dilation is %s, expected in %s."
+            % (node.name, dilation, dilation_range),
             module_name="Configuration",
         )
         return False
@@ -911,9 +922,8 @@ def _check_lstm_input_limit(node):
 
     if node_input_anchors[RNN_H_INDEX].get_peer_output_anchor() is None:
         LOGGER.logd(
-            'Node {} cannot be quantized for it has no initial_h input'.format(
-                node.name
-            )
+            'Node {} cannot be quantized for it has no initial_h input '
+            'in the LSTM input check.'.format(node.name)
         )
         return False
 
@@ -921,7 +931,9 @@ def _check_lstm_input_limit(node):
     if not _check_node_linked_to_outside_input(initial_h):
         LOGGER.logd(
             'Node {} cannot be quantized '
-            'for its initial_h is not linked to graph input'.format(node.name)
+            'for its initial_h is not linked to graph input in the LSTM input check.'.format(
+                node.name
+            )
         )
         return False
 
@@ -939,8 +951,8 @@ def _check_output_num_limit(node, output_num):
     node_output_anchors = node.output_anchors
     if len(node_output_anchors) < output_num:
         LOGGER.logd(
-            'Node {} cannot be quantized for its output is less than {}.'.format(
-                node.name, output_num
+            'Node {} cannot be quantized for its output count is {}, less than the required {}.'.format(
+                node.name, len(node_output_anchors), output_num
             )
         )
         return False
@@ -962,8 +974,9 @@ def _check_rnn_weight_limit(node):
     weight_shape = weight_tensor.dims
     if weight_shape[0] != 1:
         LOGGER.logd(
-            'Node {} cannot be quantized '
-            'for its weight num_directions is not equal to 1'.format(node.name)
+            'Node {} cannot be quantized for its weight num_directions is {}, expected 1.'.format(
+                node.name, weight_shape[0]
+            )
         )
         return False
 
@@ -972,10 +985,8 @@ def _check_rnn_weight_limit(node):
     recurrence_weight_shape = recurrence_weight_tensor.dims
     if recurrence_weight_shape[0] != 1:
         LOGGER.logd(
-            'Node {} cannot be quantized '
-            'for its recurrence_weight num_directions is not equal to 1'.format(
-                node.name
-            )
+            'Node {} cannot be quantized for its recurrence_weight num_directions is {}, '
+            'expected 1.'.format(node.name, recurrence_weight_shape[0])
         )
         return False
     return True
@@ -1036,9 +1047,8 @@ def _check_gru_input_limit(node):
         or node_input_anchors[RNN_H_INDEX].get_peer_output_anchor() is None
     ):
         LOGGER.logd(
-            'Node {} cannot be quantized for it has no initial_h input'.format(
-                node.name
-            )
+            'Node {} cannot be quantized for it has no initial_h input '
+            'in the GRU input check.'.format(node.name)
         )
         return False
 
@@ -1046,7 +1056,9 @@ def _check_gru_input_limit(node):
     if not _check_node_linked_to_outside_input(initial_h):
         LOGGER.logd(
             'Node {} cannot be quantized '
-            'for its initial_h is not linked to graph input'.format(node.name)
+            'for its initial_h is not linked to graph input in the GRU input check.'.format(
+                node.name
+            )
         )
         return False
     return True

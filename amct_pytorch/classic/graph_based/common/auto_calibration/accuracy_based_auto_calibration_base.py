@@ -337,13 +337,13 @@ class AccuracyBasedAutoCalibrationBase:  # pylint: disable=R0902
                 if anonymous_node_config is None:
                     anonymous_node_config = original_quant_config.get(key)
                 if anonymous_node_config is None:
-                    LOGGER.logi(
+                    LOGGER.logd(
                         "Node {} is an anonymous node, no quant config found, use empty "
                         "config".format(key)
                     )
                     quant_config[key] = {}
                 else:
-                    LOGGER.logi(
+                    LOGGER.logd(
                         "Node {} is an anonymous node, its quant config is copied".format(
                             key
                         )
@@ -378,8 +378,10 @@ class AccuracyBasedAutoCalibrationBase:  # pylint: disable=R0902
         )
         if not is_satisfied:
             LOGGER.loge(
-                "The comparison between original_accuracy and original_accuracy does not satisfy the accuracy "
-                "requirement. Please check the metric_eval() function."
+                "The self-check comparison of original_accuracy ({}) does not satisfy the accuracy requirement. "
+                "Please check the metric_eval() function.".format(
+                    self.original_accuracy
+                )
             )
             raise ValueError(
                 "Compare between original_accuracy and original_accuracy can not satisfy the acc requirement, please "

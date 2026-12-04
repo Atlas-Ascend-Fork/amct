@@ -168,7 +168,7 @@ class MultQuantOptimizerPass(BaseFusionPass):
         )
         if len(fusion_quant_nodes) != 1:
             LOGGER.logd(
-                'Node {} with different output activation quantize parameters.'.format(
+                'Node {} with different output activation quantization parameters.'.format(
                     node.name
                 )
             )
