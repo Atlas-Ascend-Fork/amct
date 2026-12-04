@@ -380,11 +380,6 @@ class LlmDeployWorkflow:
         self._output_tensor_bytes = 0
         self._quantized_modules = set()
         log_mtp_selection(plan.mtp, module_bits=plan.module_bits)
-        if plan.unmatched_ignore_patterns:
-            logger.warning(
-                "ignore_layers patterns matched no modules: {}",
-                sorted(plan.unmatched_ignore_patterns),
-            )
         self._copy_support_files()
         original_weight_map = dict(original_index.get("weight_map", {}))
         weights_by_file = defaultdict(list)

@@ -136,7 +136,7 @@ class InsertBiasQuantPass(BaseFusionPass):
             graph.add_edge(new_bias_node, 0, object_node, bias_index)
         LOGGER.logd(
             "Bias '{}' is shared by multiple nodes, split a dedicated copy "
-            "'{}' for layer '{}' before quantize.".format(
+            "'{}' for layer '{}' before quantization.".format(
                 bias_node.name, new_bias_node.name, object_node.name
             ),
             'BiasQuantPass',

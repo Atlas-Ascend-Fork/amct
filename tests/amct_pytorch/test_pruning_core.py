@@ -333,6 +333,17 @@ class TestDomainPruning(unittest.TestCase):
             out = model(torch.randint(0, 1000, (2, 20)))
         self.assertEqual(out.shape, (2, 20, config.vocab_size))
 
+    def test_moe_empty_calibration_reports_skip_reason(self):
+        model, _ = create_mini_moe()
+        model.eval()
+        report = PruneReport()
+        params_before = sum(p.numel() for p in model.parameters())
+        prune(model, MOE_MASSVAR_PRUNE_CFG, data=[], report=report)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), params_before)
+        warnings = " ".join(report.warnings)
+        self.assertIn("mass_variance", warnings)
+        self.assertIn("calibration dataset is empty", warnings)
+
 
 class _FusedMlp(torch.nn.Module):
     """Phi-3/GLM-4 style fused FFN: gate_up_proj output is gate (first half) + up (second half)."""

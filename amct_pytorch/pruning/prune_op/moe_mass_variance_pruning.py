@@ -247,7 +247,7 @@ class MassVarianceMoEPruningMethod(BasePruningMethod):
                 h.remove()
 
         if num_batches == 0:
-            msg = "Empty dataset. Skipped."
+            msg = f"[{self.name}] MoE mass variance pruning skipped: calibration dataset is empty."
             LOGGER.logw(msg, "amct_prune")
             report.add_warning(msg)
             return

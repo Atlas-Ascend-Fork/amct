@@ -194,27 +194,23 @@ class LlmPtqWorkflow:
                 f"{self.pipeline.num_layers}; clamped to {end_block_idx}"
             )
         for layer_idx in range(self.args.start_block_idx, end_block_idx):
-            logger.info("PTQ block {}", layer_idx)
+            logger.debug("PTQ block {}", layer_idx)
             block = self.pipeline.build_quant_block(layer_idx)
             units = list(self.pipeline.iter_ptq_units(layer_idx, block))
             if not units:
                 logger.warning("No PTQ units found for layer {}", layer_idx)
                 continue
-            logger.info("Layer {} has {} PTQ unit(s).", layer_idx, len(units))
 
             layer_results = {}
+            skipped_units = []
             for unit in units:
-                if self._unit_result_path(unit) and os.path.exists(
-                    self._unit_result_path(unit)
-                ):
-                    logger.info(
-                        f"Skip PTQ unit '{unit.name}' in layer {layer_idx}: "
-                        f"params already exist at {self._unit_result_path(unit)}"
-                    )
+                unit_result_path = self._unit_result_path(unit)
+                if unit_result_path and os.path.exists(unit_result_path):
+                    skipped_units.append((unit.name, unit_result_path))
                     continue
                 unit_batch = self._prepare_unit_batch(unit)
                 solver = self._build_block_solver(solver_cls, layer_idx, unit.module)
-                logger.info(
+                logger.debug(
                     f"PTQ unit '{unit.name}' ({unit.kind}) in layer {layer_idx}"
                 )
                 solver.solve(unit_batch.data_loader, forward_kwargs=unit_batch.kwargs)
@@ -222,10 +218,22 @@ class LlmPtqWorkflow:
                 unit_result = solver.finalize()
                 layer_results[unit.name] = unit_result
                 self._save_unit_result(unit, unit_result)
-
                 unit.module.to("cpu")
                 del unit_batch, solver, unit_result
                 torch.npu.empty_cache()
+
+            logger.info(
+                "Layer {} has {} PTQ unit(s): {} solved, {} skipped with existing params.",
+                layer_idx,
+                len(units),
+                len(layer_results),
+                len(skipped_units),
+            )
+            for skipped_name, skipped_path in skipped_units:
+                logger.debug(
+                    f"Skip PTQ unit '{skipped_name}' in layer {layer_idx}: "
+                    f"params already exist at {skipped_path}"
+                )
 
             results[layer_idx] = layer_results
         return results

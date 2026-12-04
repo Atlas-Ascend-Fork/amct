@@ -52,7 +52,10 @@ class ApplyScalingFusionPass(BaseModuleFusionPass):
             ModuleHelper.replace_module_by_name(
                 model, object_name, object_module.pre_op
             )
-            LOGGER.logw(f'Skip scaling fusion {object_name}: {exc}', 'LayerNormQuant')
+            LOGGER.logw(
+                f'Skip scaling fusion {object_name} during preparation: {exc}',
+                'LayerNormQuant',
+            )
             return
 
         saved_parameters = [
@@ -81,7 +84,10 @@ class ApplyScalingFusionPass(BaseModuleFusionPass):
             ModuleHelper.replace_module_by_name(
                 model, object_name, object_module.pre_op
             )
-            LOGGER.logw(f'Skip scaling fusion {object_name}: {exc}', 'LayerNormQuant')
+            LOGGER.logw(
+                f'Skip scaling fusion {object_name} during replacement: {exc}',
+                'LayerNormQuant',
+            )
             return
 
         for member in members:
