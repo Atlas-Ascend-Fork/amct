@@ -15,6 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+from collections import deque
+
 from onnx import onnx_pb  # pylint: disable=import-error
 
 from ...amct_pytorch.utils.log import LOGGER
@@ -58,10 +60,9 @@ class Graph(GraphBase):  # pylint: disable=no-member
         layer_name = str(attr_helper.get_attr_value('op_name'), encoding="utf-8")
         # apply bfs to search conv node
         root = quant_identity_node
-        search_queue = []
-        search_queue.append(root)
+        search_queue = deque([root])
         while search_queue:
-            current = search_queue.pop(0)
+            current = search_queue.popleft()
             if current.type == 'Conv':
                 consumer = current
                 break
@@ -83,10 +84,9 @@ class Graph(GraphBase):  # pylint: disable=no-member
         """
         # apply bfs to search conv node
         root = quant_identity_node
-        search_queue = []
-        search_queue.append(root)
+        search_queue = deque([root])
         while search_queue:
-            current = search_queue.pop(0)
+            current = search_queue.popleft()
             if (
                 current.type == "Conv"
                 or current.type == "ConvTranspose"
@@ -111,10 +111,9 @@ class Graph(GraphBase):  # pylint: disable=no-member
         """
         # apply bfs to search rnn node
         root = quant_identity_node
-        search_queue = []
-        search_queue.append(root)
+        search_queue = deque([root])
         while search_queue:
-            current = search_queue.pop(0)
+            current = search_queue.popleft()
             if current.type == type_string:
                 consumer = current
                 break
