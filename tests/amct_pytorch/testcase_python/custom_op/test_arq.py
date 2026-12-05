@@ -15,7 +15,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
-import os
 import unittest
 
 import torch
@@ -25,21 +24,10 @@ from amct_pytorch.classic.graph_based.amct_pytorch.custom_op import (
     arq_real_pytorch,
 )
 
-CUR_DIR = os.path.split(os.path.realpath(__file__))[0]
 DEVICE = torch.device('cpu')
 
 
 class TestArqOp(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.temp_folder = os.path.join(CUR_DIR, 'test_arq')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
-
-    @classmethod
-    def tearDownClass(cls):
-        os.popen('rm -r ' + cls.temp_folder)
-
     def setUp(self):
         pass
 
