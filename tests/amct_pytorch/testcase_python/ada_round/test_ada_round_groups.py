@@ -16,6 +16,8 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 import os
+import shutil
+import tempfile
 import unittest
 
 import torch
@@ -41,9 +43,7 @@ CUR_DIR = os.path.split(os.path.realpath(__file__))[0]
 class TestAdaRoundGroups(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_folder = os.path.join(CUR_DIR, 'test_ada_round_groups')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        cls.temp_folder = tempfile.mkdtemp(prefix='test_ada_round_groups_', dir=CUR_DIR)
 
         cls.quant_config = {
             'linear': {'weight_quant_params': {'wts_algo': 'ada_quantize'}}
@@ -51,7 +51,7 @@ class TestAdaRoundGroups(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        os.popen('rm -r ' + cls.temp_folder)
+        shutil.rmtree(cls.temp_folder, ignore_errors=True)
 
     def setUp(self):
         pass
