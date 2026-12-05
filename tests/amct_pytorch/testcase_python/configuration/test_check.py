@@ -16,7 +16,9 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 import os
+import shutil
 import sys
+import tempfile
 from io import BytesIO
 
 sys.path.append(
@@ -64,9 +66,7 @@ LAYER2 = 'layer2'
 class TestCheckModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_folder = os.path.join(CUR_DIR, 'test_check')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        cls.temp_folder = tempfile.mkdtemp(prefix='test_check_', dir=CUR_DIR)
         cls.model_001 = models.Net001().to(torch.device("cpu"))
         cls.args_shape = [(1, 2, 28, 28)]
         cls.args = list()
@@ -80,7 +80,7 @@ class TestCheckModel(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        os.popen('rm -r ' + cls.temp_folder)
+        shutil.rmtree(cls.temp_folder, ignore_errors=True)
 
     def setUp(self):
         pass
@@ -472,9 +472,7 @@ class TestCheckModel(unittest.TestCase):
 class TestCheckGraph(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_folder = os.path.join(CUR_DIR, 'test_check_graph')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        cls.temp_folder = tempfile.mkdtemp(prefix='test_check_graph_', dir=CUR_DIR)
 
         cls.model_001 = models.Net001().to(torch.device("cpu"))
         cls.args_shape = [(1, 2, 28, 28)]
@@ -489,7 +487,7 @@ class TestCheckGraph(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        os.popen('rm -r ' + cls.temp_folder)
+        shutil.rmtree(cls.temp_folder, ignore_errors=True)
 
     def setUp(self):
         pass
