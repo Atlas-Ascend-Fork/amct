@@ -1,3 +1,21 @@
+# coding=utf-8
+# Adapted from
+# https://github.com/ruikangliu/FlatQuant/blob/main/flatquant/function_utils.py
+# Copyright (c) 2025 Huawei Technologies Co., Ltd.
+# Copyright (c) 2024 ruikangliu. Licensed under MIT.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import math
 from collections import OrderedDict
 
@@ -60,23 +78,6 @@ def get_paras_dict_by_name(model, required_names, destination=None, prefix=''):
             if name.find(r_name) > -1:
                 destination[prefix + name] = param.detach()
     return destination
-
-
-def print_trainable_parameters(model):
-    """
-    Prints the number of trainable parameters in the model.
-    """
-    trainable_params = 0
-    all_param = 0
-    for _, param in model.named_parameters():
-        all_param += param.numel()
-        if param.requires_grad:
-            trainable_params += param.numel()
-    trainable_ratio = 100 * trainable_params / all_param
-    print(
-        f"trainable params: {trainable_params} || all params: {all_param} "
-        f"|| trainable: {trainable_ratio:.2f}%"
-    )
 
 
 def set_require_grad_all(model, requires_grad):

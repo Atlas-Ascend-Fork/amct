@@ -88,6 +88,7 @@ amct_pytorch/experimental/quantization/DeepSeekV3.2/cores/quantization/linear.py
 amct_pytorch/experimental/quantization/DeepSeekV3.2/cores/quantization/node.py,
 amct_pytorch/experimental/quantization/DeepSeekV3.2/cores/utils/args_utils.py,
 amct_pytorch/experimental/quantization/DeepSeekV3.2/cores/utils/utils.py,
+amct_pytorch/experimental/flatquant/flat_quant_module/function_utils.py,
 amct_pytorch/classic/quantize_op/flatquant/trans_utils.py,
 amct_pytorch/classic/quantize_op/flatquant/quantizer.py,
 amct_pytorch/classic/quantize_op/flatquant/flat_linear.py,
