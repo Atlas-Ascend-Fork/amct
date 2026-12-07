@@ -21,6 +21,11 @@ try:
     import hifloat8_cast
 except ImportError as e:
     print(f'{e}, please check it')
+from amct_pytorch.classic.quantize_op.utils import (
+    HIFLOAT8,
+    QUANT_SCOPE,
+    process_scale,
+)
 from amct_pytorch.quantize_op.base_quant_module import BaseQuantizeModule
 
 
@@ -32,18 +37,17 @@ class Hifloat8FakequantLinear(BaseQuantizeModule):
 
     def __init__(self, ori_module, layer_name, quant_config):
         super().__init__(ori_module, layer_name, quant_config)
-        self.device = ori_module.weight.device
         self.layer_name = layer_name
 
-        # quantize weight, per-tensor
-        hifloat8_quant_range = 16  # hifloat8 high precision range
-        scale_w = ori_module.weight.max() / hifloat8_quant_range
-        hif8_weight = hifloat8_cast.float_to_hifloat8(
-            (ori_module.weight / scale_w).cpu()
-        )
-        self.fakequant_weight = (
-            hifloat8_cast.hifloat8_to_float32(hif8_weight).to(ori_module.weight)
-            * scale_w
+        # quantize weight, per-tensor, abs-max scale with zero guard
+        # (mirrors calculate_hifloat8_weight_scale in classic quantize_op)
+        weight = ori_module.weight
+        scale_w = weight.abs().max() / QUANT_SCOPE[HIFLOAT8]
+        scale_w, _ = process_scale(scale_w, None, symmetric=True)
+        hif8_weight = hifloat8_cast.float_to_hifloat8((weight / scale_w).cpu())
+        self.register_buffer(
+            'fakequant_weight',
+            hifloat8_cast.hifloat8_to_float32(hif8_weight).to(weight) * scale_w,
         )
 
         # keep bias unchanged
