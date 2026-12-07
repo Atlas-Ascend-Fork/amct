@@ -41,7 +41,7 @@ def prepare_installer(tmp_path, directory="repo"):
     return root, architecture
 
 
-def make_archive(root, relative, architecture, version="9.2.0"):
+def make_archive(root, relative, architecture, version="9.3.0"):
     folder = root / "build" / relative
     folder.mkdir(parents=True, exist_ok=True)
     archive = folder / f"cann-amct-graph_{version}_linux-{architecture}.tar.gz"

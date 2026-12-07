@@ -22,7 +22,7 @@ echo "工作目录: $WORKING_DIR"
 # Define default values
 ARCH="$(uname -m)"
 BASE_NAME="cann-amct-graph"
-SOURCE_URL="https://ascend-cann.obs.cn-north-4.myhuaweicloud.com/CANN/20260902_newest/${BASE_NAME}_9.2.0_linux-${ARCH}.tar.gz"
+SOURCE_URL="https://ascend-cann.obs.cn-north-4.myhuaweicloud.com/CANN/20261203_newest/${BASE_NAME}_9.3.0_linux-${ARCH}.tar.gz"
 BUNDLE_DIR="${WORKING_DIR}/amctgraph"
 OUTPUT_FILE="${BASE_NAME}_*_linux-${ARCH}.tar.gz"
 AMCT_GRAPH_FILE="${BASE_NAME}_linux-${ARCH}.tar.gz"
@@ -30,8 +30,8 @@ AMCT_GRAPH_PATH="${WORKING_DIR}/build"
 # Pinned sha256 checksums per architecture to verify downloaded package integrity.
 # NOTE: when SOURCE_URL or the version changes, recompute with sha256sum and update below.
 case "${ARCH}" in
-  aarch64) AMCT_GRAPH_SHA256="da20354657c9d6e5369d74f2e39db694f505ceed36124c664a8585b8ec3b179e" ;;
-  x86_64)  AMCT_GRAPH_SHA256="5bf9aae8b5964dbc5bff69524e659f08e48b5486132343240ac3e595b5613e97" ;;
+  aarch64) AMCT_GRAPH_SHA256="2612a8dcc583a0b0815b92704e83c8e55a77c7398e6d78165ebd88f03953009a" ;;
+  x86_64)  AMCT_GRAPH_SHA256="96c2cad5b8cfa08a5b3d29369310928a09f4699556f710cc30b59363e52f1cf6" ;;
   *)       echo "Error: unsupported ARCH=${ARCH}"; exit 1 ;;
 esac
 
