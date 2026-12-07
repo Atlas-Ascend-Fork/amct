@@ -46,7 +46,9 @@ from amct_pytorch.common.models.llm.longcat.moe_common import QuantLongcatExpert
 
 
 def _save_tensor(path: str, tensors: list[torch.Tensor]):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     stacked = torch.cat([tensor.detach().cpu() for tensor in tensors], dim=0)
     torch.save(stacked, path)
 

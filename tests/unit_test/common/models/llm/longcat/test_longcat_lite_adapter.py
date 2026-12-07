@@ -17,6 +17,7 @@
 # ----------------------------------------------------------------------------
 """Tests for LongcatLite adapter initialization and basic properties."""
 
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +25,32 @@ import torch
 
 from amct_pytorch.common.models.llm.common.base import BaseModel
 from amct_pytorch.common.models.llm.common.ptq_units import make_ptq_unit
+from amct_pytorch.common.models.llm.longcat.longcat_lite.longcat_lite import (
+    _save_tensor,
+)
 from amct_pytorch.common.models.llm.longcat.longcat_lite.longcat_lite import LongcatLite
+
+
+def test_save_tensor_with_bare_filename(tmp_path):
+    tensors = [torch.arange(4, dtype=torch.float32)]
+    original_dir = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        _save_tensor("block_0_mlp_0_in.pkl", tensors)
+    finally:
+        os.chdir(original_dir)
+    loaded = torch.load(tmp_path / "block_0_mlp_0_in.pkl", weights_only=True)
+    assert torch.equal(loaded, tensors[0])
+
+
+def test_save_tensor_with_directory(tmp_path):
+    tensors = [torch.arange(4, dtype=torch.float32)]
+    path = tmp_path / "nested" / "block_0_mlp_0_in.pkl"
+
+    _save_tensor(str(path), tensors)
+
+    loaded = torch.load(path, weights_only=True)
+    assert torch.equal(loaded, tensors[0])
 
 
 def _make_args(**extra):

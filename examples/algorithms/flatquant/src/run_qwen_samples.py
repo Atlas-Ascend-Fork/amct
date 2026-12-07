@@ -72,7 +72,9 @@ if __name__ == '__main__':
 
     seed_everything(args.seed)
     torch.manual_seed(args.seed)
-    os.makedirs(os.path.dirname(args.flat_matrix_path), exist_ok=True)
+    flat_matrix_dir = os.path.dirname(args.flat_matrix_path)
+    if flat_matrix_dir:
+        os.makedirs(flat_matrix_dir, exist_ok=True)
 
     # prepare model
     model = get_qwen(args.model_path)
