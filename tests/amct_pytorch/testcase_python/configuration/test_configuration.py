@@ -17,6 +17,8 @@
 # ----------------------------------------------------------------------------
 import json
 import os
+import shutil
+import tempfile
 import unittest
 
 import torch
@@ -34,9 +36,7 @@ CUR_DIR = os.path.split(os.path.realpath(__file__))[0]
 class TestConfigurationForTorch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_folder = os.path.join(CUR_DIR, 'test_config')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        cls.temp_folder = tempfile.mkdtemp(prefix='test_config_', dir=CUR_DIR)
 
         cls.model_001 = models.Net001().to(torch.device("cpu"))
         cls.args_shape = [(1, 2, 28, 28)]
@@ -51,7 +51,7 @@ class TestConfigurationForTorch(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        os.popen('rm -r ' + cls.temp_folder)
+        shutil.rmtree(cls.temp_folder, ignore_errors=True)
         pass
 
     def setUp(self):
@@ -167,9 +167,7 @@ class TestConfigurationForTorch(unittest.TestCase):
 class TestSharedWeightConfig(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_folder = os.path.join(CUR_DIR, 'test_shared_weight')
-        if not os.path.isdir(cls.temp_folder):
-            os.makedirs(cls.temp_folder)
+        cls.temp_folder = tempfile.mkdtemp(prefix='test_shared_weight_', dir=CUR_DIR)
 
         cls.net = models.TorchConv3dShareWeightModel().to(torch.device("cpu"))
         cls.args_shape = [(8, 3, 3, 128, 128)]
@@ -184,7 +182,7 @@ class TestSharedWeightConfig(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        os.popen('rm -r ' + cls.temp_folder)
+        shutil.rmtree(cls.temp_folder, ignore_errors=True)
         pass
 
     def setUp(self):
