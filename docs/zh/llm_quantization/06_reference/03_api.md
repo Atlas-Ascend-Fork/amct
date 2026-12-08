@@ -81,8 +81,9 @@ LlmEvalWorkflow(args).run()
   - `quant_target=["mlp"]`
   - `bit_policy=BitPolicy.from_yaml("amct_pytorch/configs/w4a8.yaml")`（`BitPolicy` 通过 `from amct_pytorch.quantization.bit_policy import BitPolicy` 导入）
   - `quant_dtype="int"`、`algos=["lwc", "lac"]`
-  - `epochs=15`、`base_lr=1e-5`、`start_block_idx=0`、`end_block_idx=<模型层数>`
-  - 未设置 `bit_policy` 时按 16bit 处理（等于不量化）；缺少 `epochs` / `base_lr` / `start_block_idx` / `end_block_idx` 会直接报 `AttributeError`
+  - `cali_bsz=4`、`epochs=15`、`base_lr=1e-5`、`start_block_idx=0`、`end_block_idx=<模型层数>`
+  - `cali_bsz` 是校准数据的批大小。直接构造 `Namespace` 时需显式设置；缺少该字段会在创建校准数据加载器时触发 `AttributeError`
+  - 未设置 `bit_policy` 时按 16bit 处理（等于不量化）；`epochs`、`base_lr`、`start_block_idx` 和 `end_block_idx` 也需显式设置
 - 常见异常：找不到校准数据 → `Run extract_ptq_data first.`；`end_block_idx` 超出层数自动钳制并告警
 
 ### LlmDeployWorkflow
