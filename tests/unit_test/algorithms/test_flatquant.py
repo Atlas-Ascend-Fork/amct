@@ -16,6 +16,9 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
+import importlib.machinery
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -205,3 +208,45 @@ def test_load_ptq_params_ignores_unknown_parameter_names():
     flat.load_ptq_params({"unknown": torch.ones(1)})
     for name, param in flat.named_parameters():
         assert torch.equal(param.data, original[name])
+
+
+def test_npu_flatquant_mlp_down_proj_dims_without_down_quant(monkeypatch):
+    from amct_pytorch.algorithms import AlgorithmRegistry
+
+    # Preserve classic AlgorithmRegistry entries because importing
+    # experimental.flatquant runs package-level registrations on first load.
+    saved_algo = {k: dict(v) for k, v in AlgorithmRegistry.algo.items()}
+    saved_deploy = {k: list(v) for k, v in AlgorithmRegistry.quant_to_deploy.items()}
+
+    # Supply a function-scoped stub when running NPU-less without conftest.py
+    # so importing experimental flatquant helpers does not require torch_npu
+    # at collection time or leak a mock into sys.modules.
+    if sys.modules.get("torch_npu") is None:
+        fake_npu = types.ModuleType("torch_npu")
+        # transformers calls importlib.util.find_spec("torch_npu") at import time
+        fake_npu.__spec__ = importlib.machinery.ModuleSpec("torch_npu", None)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_npu)
+
+    try:
+        from amct_pytorch.experimental.flatquant.npu_flat_quant_module.flat_quant_module import (
+            NpuFlatQuantMLP,
+        )
+    finally:
+        AlgorithmRegistry.algo.clear()
+        AlgorithmRegistry.algo.update(saved_algo)
+        AlgorithmRegistry.quant_to_deploy.clear()
+        AlgorithmRegistry.quant_to_deploy.update(saved_deploy)
+
+    config = SimpleNamespace(
+        hidden_size=16,
+        intermediate_size=32,
+        hidden_act="silu",
+    )
+    quant_config = SimpleNamespace(use_down_quant=False)
+
+    mlp = NpuFlatQuantMLP(config, quant_config)
+
+    assert isinstance(mlp.down_proj, torch.nn.Linear)
+    assert mlp.down_proj.in_features == config.intermediate_size
+    assert mlp.down_proj.out_features == config.hidden_size
+    assert mlp.down_proj.bias is None

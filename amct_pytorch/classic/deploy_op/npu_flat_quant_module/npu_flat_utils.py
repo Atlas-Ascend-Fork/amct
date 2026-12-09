@@ -204,7 +204,7 @@ def pad_to_kronecker_multiple(hidden_states):
     outputs. No-op when already aligned."""
     bsz, q_len, _ = hidden_states.size()
     pad_size = 0
-    if bsz % 16 and q_len % 16:
+    if (bsz * q_len) % 16 != 0:
         pad_size = (q_len // 16 + 1) * 16 - q_len
         padding = (0, 0) * (hidden_states.dim() - 2) + (0, pad_size) + (0, 0)
         hidden_states = torch.nn.functional.pad(

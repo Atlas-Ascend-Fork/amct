@@ -1,3 +1,20 @@
+# -*- coding: UTF-8 -*-
+# ----------------------------------------------------------------------------
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ----------------------------------------------------------------------------
+
 from typing import Callable
 import torch
 import torch.nn.functional as F
@@ -40,6 +57,8 @@ class NpuFlatQuantAttention(torch.nn.Module):
         self.is_causal = True
         self.quant_config = quant_config
 
+        self.q_norm = None
+        self.k_norm = None
         if type(self.config).__name__ == 'Qwen3Config':
             # qwen3 use q_norm/k_norm and sliding_window
             self.q_norm = Qwen3RMSNorm(self.head_dim, eps=self.config.rms_norm_eps)
@@ -68,6 +87,9 @@ class NpuFlatQuantAttention(torch.nn.Module):
         self.register_parameter('wt_q_packed', torch.nn.Parameter(requires_grad=False))
         self.register_parameter('wt_k_packed', torch.nn.Parameter(requires_grad=False))
         self.register_parameter('wt_v_packed', torch.nn.Parameter(requires_grad=False))
+        self.register_parameter('q_lac', torch.nn.Parameter(requires_grad=False))
+        self.register_parameter('k_lac', torch.nn.Parameter(requires_grad=False))
+        self.register_parameter('v_lac', torch.nn.Parameter(requires_grad=False))
 
         # trans matrix
         self.register_parameter('left_trans', torch.nn.Parameter(requires_grad=False))
@@ -197,7 +219,7 @@ class NpuFlatQuantAttention(torch.nn.Module):
         # is divisible by 16, so we pad q_len if it is not
         # TODO: Remove if this is not required in the future
         q_len_pad_size_after = 0
-        if bsz % 16 and q_len % 16:
+        if (bsz * q_len) % 16 != 0:
             q_len_pad_size_after = (q_len // 16 + 1) * 16 - q_len
             padding = (
                 (0, 0) * (hidden_states.dim() - 2) + (0, q_len_pad_size_after) + (0, 0)
@@ -341,6 +363,8 @@ class NpuFlatQuantMLP(torch.nn.Module):
         self.register_parameter(
             'ug_right_trans', torch.nn.Parameter(requires_grad=False)
         )
+        self.register_parameter('up_lac', torch.nn.Parameter(requires_grad=False))
+        self.register_parameter('gate_lac', torch.nn.Parameter(requires_grad=False))
 
         if self.quant_config.use_down_quant:
             self.register_parameter(
@@ -355,9 +379,10 @@ class NpuFlatQuantMLP(torch.nn.Module):
             self.register_parameter(
                 'down_right_trans', torch.nn.Parameter(requires_grad=False)
             )
+            self.register_parameter('down_lac', torch.nn.Parameter(requires_grad=False))
         else:
             self.down_proj = torch.nn.Linear(
-                self.hidden_size, self.intermediate_size, bias=False
+                self.intermediate_size, self.hidden_size, bias=False
             )
 
         # flat quant mm func
@@ -449,7 +474,7 @@ class NpuFlatQuantMLP(torch.nn.Module):
         # TODO: remove once allowed
         bsz, q_len, _ = x.size()
         q_len_pad_size_after = 0
-        if bsz % 16 and q_len % 16:
+        if (bsz * q_len) % 16 != 0:
             q_len_pad_size_after = (q_len // 16 + 1) * 16 - q_len
             padding = (0, 0) * (x.dim() - 2) + (0, q_len_pad_size_after) + (0, 0)
             x = F.pad(x, padding, mode='constant', value=0)

@@ -960,6 +960,10 @@ def test_pad_to_kronecker_multiple_pads_and_roundtrip(monkeypatch):
     same, pad0 = nfu.pad_to_kronecker_multiple(aligned)
     assert pad0 == 0
     assert same.shape == aligned.shape
+    product_aligned = torch.randn(8, 2, 16)
+    same_prod, pad_prod = nfu.pad_to_kronecker_multiple(product_aligned)
+    assert pad_prod == 0
+    assert same_prod.shape == product_aligned.shape
 
 
 def test_reparameterize_ln_scales_weight_and_bias():
