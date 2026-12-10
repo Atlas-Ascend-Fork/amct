@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import importlib
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 
 def adapt(weight_name, payload, quant_dtype="int"):
@@ -206,6 +208,138 @@ def test_description_from_plan_uses_module_quant_spec():
     assert desc["model_quant_type"] == "W8A8_MXFP8"
     assert desc["x.weight"] == "W8A8_MXFP8"
     assert desc["model.norm.weight"] == "FLOAT"
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mixed_description_uses_per_module_schemes_without_global_quant_type(
+    tmp_path, reverse
+):
+    module = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_export"
+    )
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        QuantSpec,
+    )
+
+    specs = [
+        ("int8", QuantSpec("int", 8, 8)),
+        ("mxfp8", QuantSpec("mxfp", 8, 8)),
+        ("mxfp4", QuantSpec("mxfp", 4, 8)),
+        ("hifp8", QuantSpec("hifp", 8, 8)),
+    ]
+    if reverse:
+        specs.reverse()
+    names = {
+        name + suffix for name, _ in specs for suffix in (".weight", ".weight_scale")
+    }
+    names.update({"int8.weight_offset", "model.norm.weight"})
+    plan = SimpleNamespace(
+        module_quant_specs=dict(specs), selected_modules=frozenset(dict(specs))
+    )
+
+    desc = module.make_description_from_plan(names, plan)
+
+    from amct_pytorch.common.models.llm.common.deployment.schemes import (
+        QuantSchemeKey,
+        get_quant_scheme,
+    )
+
+    first_spec = specs[0][1]
+    expected = get_quant_scheme(
+        QuantSchemeKey(
+            first_spec.quant_dtype,
+            first_spec.weight_bits,
+            first_spec.activation_bits,
+        )
+    ).globals_dict()
+    expected = {
+        **expected,
+        "model.norm.weight": "FLOAT",
+    }
+    expected["group_size"] = max(
+        get_quant_scheme(
+            QuantSchemeKey(
+                spec.quant_dtype,
+                spec.weight_bits,
+                spec.activation_bits,
+            )
+        ).group_size
+        for _, spec in specs
+    )
+    for name, quant_type in (
+        ("int8", "W8A8_DYNAMIC"),
+        ("mxfp8", "W8A8_MXFP8"),
+        ("mxfp4", "W4A8_MXFP"),
+        ("hifp8", "W8A8_HIFP8"),
+    ):
+        expected[name + ".weight"] = quant_type
+        expected[name + ".weight_scale"] = quant_type
+    expected["int8.weight_offset"] = "W8A8_DYNAMIC"
+    assert desc == expected
+
+    tensors = {
+        "int8.weight": torch.ones(2, 64, dtype=torch.int8),
+        "int8.weight_scale": torch.ones(2, 1, dtype=torch.bfloat16),
+        "int8.weight_offset": torch.zeros(2, 1, dtype=torch.bfloat16),
+        "mxfp8.weight": torch.ones(2, 64).to(torch.float8_e4m3fn),
+        "mxfp8.weight_scale": torch.ones(2, 2, dtype=torch.uint8),
+        "mxfp4.weight": torch.ones(2, 32, dtype=torch.uint8),
+        "mxfp4.weight_scale": torch.ones(2, 2, dtype=torch.uint8),
+        "hifp8.weight": torch.ones(2, 64, dtype=torch.uint8),
+        "hifp8.weight_scale": torch.ones(2, 1),
+        "model.norm.weight": torch.ones(2, 64, dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(tmp_path / "one.safetensors"))
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "total_size": sum(
+                        tensor.numel() * tensor.element_size()
+                        for tensor in tensors.values()
+                    )
+                },
+                "weight_map": dict.fromkeys(tensors, "one.safetensors"),
+            }
+        )
+    )
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(desc))
+    validation = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
+    ).validate_artifacts(tmp_path, plan)
+    assert validation["status"] == "passed"
+
+
+def test_mixed_non_mxfp_description_uses_scheme_group_size():
+    module = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_export"
+    )
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        QuantSpec,
+    )
+
+    plan = SimpleNamespace(
+        module_quant_specs={
+            "int8": QuantSpec("int", 8, 8),
+            "hifp8": QuantSpec("hifp", 8, 8),
+        },
+        selected_modules=frozenset({"int8", "hifp8"}),
+    )
+
+    description = module.make_description_from_plan(
+        {
+            "int8.weight",
+            "int8.weight_scale",
+            "int8.weight_offset",
+            "hifp8.weight",
+            "hifp8.weight_scale",
+        },
+        plan,
+    )
+
+    assert description["group_size"] == 0
 
 
 def test_mxfp8_description_rejects_weight_offset():

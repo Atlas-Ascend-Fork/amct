@@ -50,6 +50,7 @@ def test_missing_deploy_platform_defaults_to_a3():
     [
         (QuantSchemeKey("int", 8, 8), "W8A8_DYNAMIC"),
         (QuantSchemeKey("mxfp", 8, 8), "W8A8_MXFP8"),
+        (QuantSchemeKey("mxfp", 4, 4), "W4A4_MXFP4"),
         (QuantSchemeKey("hifp", 8, 8), "W8A8_HIFP8"),
     ],
 )
@@ -58,6 +59,7 @@ def test_supported_ascend_scheme_has_vllm_metadata(key, model_quant_type):
 
     assert scheme is QUANT_SCHEMES[key]
     assert scheme.model_quant_type == model_quant_type
+    assert scheme.globals_dict()["model_quant_type"] == model_quant_type
 
 
 @pytest.mark.parametrize(

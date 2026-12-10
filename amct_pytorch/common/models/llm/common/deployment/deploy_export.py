@@ -447,6 +447,10 @@ def make_description(
     # the caller-selected scheme for these legacy fields; tensor entries below
     # carry the actual per-module schemes.
     description = default_scheme.globals_dict()
+    if len({scheme.key for scheme in schemes.values()}) > 1:
+        description["group_size"] = max(
+            scheme.group_size for scheme in schemes.values()
+        )
     for module, scheme in schemes.items():
         unexpected_auxiliary = {module + ".weight_offset"} - {
             module + suffix for suffix in scheme.tensor_suffixes

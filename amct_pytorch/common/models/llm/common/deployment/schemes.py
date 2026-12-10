@@ -59,6 +59,7 @@ class QuantScheme:
 _INT_W8A8 = QuantSchemeKey("int", 8, 8)
 _MXFP_W8A8 = QuantSchemeKey("mxfp", 8, 8)
 _MXFP_W4A8 = QuantSchemeKey("mxfp", 4, 8)
+_MXFP_W4A4 = QuantSchemeKey("mxfp", 4, 4)
 _HIFP_W8A8 = QuantSchemeKey("hifp", 8, 8)
 
 QUANT_SCHEMES = {
@@ -107,6 +108,21 @@ QUANT_SCHEMES = {
             ("optional", {}),
         ),
     ),
+    _MXFP_W4A4: QuantScheme(
+        key=_MXFP_W4A4,
+        model_quant_type="W4A4_MXFP4",
+        group_size=32,
+        tensor_suffixes=(".weight", ".weight_scale"),
+        weight_dtype="U8",
+        scale_dtype="U8",
+        global_fields=(
+            ("version", "1.0.0"),
+            ("model_quant_type", "W4A4_MXFP4"),
+            ("metadata", {}),
+            ("group_size", 32),
+            ("optional", {}),
+        ),
+    ),
     _HIFP_W8A8: QuantScheme(
         key=_HIFP_W8A8,
         model_quant_type="W8A8_HIFP8",
@@ -146,7 +162,8 @@ def get_quant_scheme(key: QuantSchemeKey) -> QuantScheme:
             f"({getattr(key, 'quant_dtype', None)!r}, "
             f"{getattr(key, 'weight_bits', None)!r}, "
             f"{getattr(key, 'activation_bits', None)!r}); "
-            "supported schemes are int/W8A8, mxfp/W8A8, mxfp/W4A8, hifp/W8A8"
+            "supported schemes are int/W8A8, mxfp/W8A8, mxfp/W4A8, "
+            "mxfp/W4A4, hifp/W8A8"
         ) from exc
 
 

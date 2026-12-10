@@ -190,6 +190,19 @@ def test_glm53_deploy_configs_match_attention_and_mtp_rules(config_name, quant_d
     assert LAYER.format(45) + ".*" in selection.ignore_layers
 
 
+def test_glm53_mixed_mxfp_config_preserves_w8a8_selection():
+    config_dir = REPO_ROOT / "amct_pytorch/configs/deploy/glm/glm5_3"
+    baseline = load_deploy_selection(config_dir / "glm5_3_w8a8_mxfp8.json")
+    mixed = load_deploy_selection(config_dir / "glm5_3_attn_w4a8_mlp_w4a4_mxfp.json")
+
+    assert mixed.ignore_layers == baseline.ignore_layers
+    for rule, original in zip(mixed.quant_layers, baseline.quant_layers, strict=True):
+        assert rule.pattern == original.pattern
+        assert rule.quant_spec == QuantSpec(
+            "mxfp", 4, 4 if ".mlp." in rule.pattern else 8
+        )
+
+
 def test_glm53_rejects_hifp_deployment(tmp_path):
     assert GLM5_3.get_deploy_capabilities() == {
         "A3": frozenset({"int"}),

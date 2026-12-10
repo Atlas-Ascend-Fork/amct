@@ -65,10 +65,15 @@ def checkpoint(tmp_path, request):
         add(prefix + "input_layernorm.weight", (hidden,))
         add(prefix + "post_attention_layernorm.weight", (hidden,))
         add(prefix + "self_attn.q_a_proj.weight", (intermediate, hidden))
+        add(prefix + "self_attn.q_b_proj.weight", (hidden, intermediate))
+        add(prefix + "self_attn.kv_a_proj_with_mqa.weight", (intermediate, hidden))
         add(prefix + "self_attn.kv_b_proj.weight", (hidden, intermediate))
+        add(prefix + "self_attn.o_proj.weight", (hidden, hidden))
         add(prefix + "self_attn.linear_gate.weight", (hidden, hidden))
         if config["indexer_types"][layer] == "full":
             add(prefix + "self_attn.indexer.wq_b.weight", (hidden, intermediate))
+            add(prefix + "self_attn.indexer.wk.weight", (intermediate, hidden))
+            add(prefix + "self_attn.indexer.weights_proj.weight", (2, hidden))
             add(prefix + "self_attn.indexer.k_norm.bias", (intermediate,))
         if layer == 0:
             for projection, shape in (
@@ -223,7 +228,14 @@ def test_roles_and_candidates_are_hyv4_specific(checkpoint):
         == "shared_expert"
     )
     unsupported = {
+        "model.layers.1.self_attn.q_a_layernorm",
+        "model.layers.0.self_attn.indexer.k_norm",
+        "model.layers.0.self_attn.indexer.wq_b",
+        "model.layers.0.self_attn.indexer.wk",
+        "model.layers.0.self_attn.indexer.weights_proj",
         "model.layers.1.self_attn.linear_gate",
+        "model.layers.3.self_attn.o_proj",
+        "model.mtp_layers.0.self_attn.o_proj",
         "model.mtp_layers.0.mlp.shared_experts.up_proj",
         "lm_head",
     }

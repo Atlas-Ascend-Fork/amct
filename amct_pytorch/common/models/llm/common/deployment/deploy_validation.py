@@ -25,7 +25,7 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     ResolvedDeployPlan,
 )
 
-from .schemes import QuantSchemeKey, get_quant_scheme
+from .schemes import QUANT_SCHEMES, QuantSchemeKey, get_quant_scheme
 
 _FLOAT_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8}
 _DTYPE_BYTES = {
@@ -128,6 +128,10 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
     mixed = quant_dtype is None
     if mixed:
         contract = None
+        group_size = max(
+            module_contract["group_size"]
+            for module_contract in module_contracts.values()
+        )
         report["contract"] = {
             "quant_schemes": sorted(
                 {
@@ -139,7 +143,7 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
                     for item in module_contracts.values()
                 }
             ),
-            "group_size": 32,
+            "group_size": group_size,
         }
     else:
         contract = _artifact_contract(quant_dtype, *bits)
@@ -167,7 +171,11 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
         error("files", f"Cannot read artifact metadata: {exc}")
         return report
 
-    globals_ = {"group_size": 32} if mixed else contract["globals"]
+    globals_ = (
+        {"group_size": report["contract"]["group_size"]}
+        if mixed
+        else contract["globals"]
+    )
     quant_type = None if mixed else contract["quant_type"]
     for key, value in globals_.items():
         if (
@@ -265,7 +273,11 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
     } & names
     for name in sorted(unexpected_offsets):
         error("description", f"{quant_type} must not contain weight_offset: {name}")
-    described = set(description) - set(globals_)
+    _DESCRIPTION_GLOBAL_FIELDS = frozenset(
+        field for scheme in QUANT_SCHEMES.values() for field, _ in scheme.global_fields
+    )
+    description_globals = _DESCRIPTION_GLOBAL_FIELDS if mixed else frozenset()
+    described = set(description) - (description_globals | set(globals_))
     for label, expected in (("index", set(weight_map)), ("description", described)):
         for name in sorted(expected - names):
             error("missing", f"{label} references missing tensor: {name}")

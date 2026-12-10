@@ -1328,6 +1328,148 @@ def test_qwen3_6_dense_structured_plan_exports_planned_dtype(
     assert validation["status"] == "passed"
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "schemes",
+    [
+        pytest.param([("int", 8, 8), ("int", 8, 8)], id="single-bit-single-dtype"),
+        pytest.param([("mxfp", 8, 8), ("mxfp", 4, 8)], id="multi-bit-single-dtype"),
+        pytest.param([("mxfp", 8, 8), ("mxfp", 4, 4)], id="mixed-mxfp-activation-bits"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("shards", [1, 2])
+def test_tensorwise_exports_per_module_bit_and_dtype(
+    tmp_path, schemes, reverse, shards
+):
+    from safetensors.torch import load_file
+
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        build_tensor_deploy_plan,
+        load_deploy_selection,
+    )
+    from amct_pytorch.quantization.dtypes import DTYPE_REGISTRY, register_dtype
+
+    register_dtype()
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    rules = [
+        {"pattern": f"layer.{i}", "quant_dtype": dtype, "w_bits": wb, "a_bits": ab}
+        for i, (dtype, wb, ab) in enumerate(schemes)
+    ]
+    tensors = {
+        rule["pattern"] + ".weight": (
+            torch.arange(-64, 64, dtype=torch.float32).reshape(2, 64) / (i + 1)
+        ).to(torch.bfloat16)
+        for i, rule in enumerate(rules)
+    }
+    tensors["model.norm.weight"] = torch.ones(64, dtype=torch.bfloat16)
+    weight_map = {
+        name: f"shard_{i % shards}.safetensors" for i, name in enumerate(tensors)
+    }
+    for file_name in set(weight_map.values()):
+        save_file(
+            {
+                name: value
+                for name, value in tensors.items()
+                if weight_map[name] == file_name
+            },
+            str(src / file_name),
+        )
+    (src / CONFIG_JSON).write_text('{"num_hidden_layers": 1}', encoding="utf-8")
+    if reverse:
+        rules.reverse()
+    selection_path = tmp_path / "quant_layers.json"
+    selection_path.write_text(json.dumps({"quant_layers": rules}), encoding="utf-8")
+    plan = build_tensor_deploy_plan(weight_map, load_deploy_selection(selection_path))
+    index = {"metadata": {"source": "test"}, "weight_map": weight_map}
+    wf = _make_workflow(str(src), str(dst), "")
+    wf.args.deploy_platform = "ascend950"
+    wf.pipeline = SimpleNamespace()
+    wf.deploy_plan = plan
+    wf._load_weight_index = lambda: index
+
+    result = wf._run_tensorwise()
+
+    output_index = json.loads(Path(result["index_path"]).read_text())
+    output = {}
+    for file_name in set(output_index["weight_map"].values()):
+        output.update(load_file(str(dst / file_name)))
+    description = json.loads(Path(result["description_path"]).read_text())
+    validation = json.loads(Path(result["validation_path"]).read_text())
+    expected_names = {"model.norm.weight"}
+    quant_types = {
+        ("int", 8, 8): "W8A8_DYNAMIC",
+        ("mxfp", 8, 8): "W8A8_MXFP8",
+        ("mxfp", 4, 8): "W4A8_MXFP",
+        ("mxfp", 4, 4): "W4A4_MXFP4",
+    }
+    for rule in rules:
+        name = rule["pattern"]
+        dtype, bits, activation_bits = (
+            rule["quant_dtype"],
+            rule["w_bits"],
+            rule["a_bits"],
+        )
+        # Compare each jointly exported module against its independent quantizer output.
+        raw = DTYPE_REGISTRY.get(dtype)(bits, False).export_deploy(
+            tensors[name + ".weight"]
+        )
+        expected_weight = raw["qweight"]
+        expected_scale = raw["weight_scale"]
+        if dtype == "int":
+            expected_scale = expected_scale.to(torch.bfloat16)
+            expected_names.add(name + ".weight_offset")
+            assert torch.equal(
+                output[name + ".weight_offset"], torch.zeros_like(expected_scale)
+            )
+            assert description[name + ".weight_offset"] == "W8A8_DYNAMIC"
+        assert output[name + ".weight"].dtype == expected_weight.dtype
+        assert output[name + ".weight"].shape == expected_weight.shape
+        assert torch.equal(
+            output[name + ".weight"].view(torch.uint8),
+            expected_weight.view(torch.uint8),
+        )
+        assert output[name + ".weight_scale"].dtype == expected_scale.dtype
+        assert torch.equal(output[name + ".weight_scale"], expected_scale)
+        for suffix in (".weight", ".weight_scale"):
+            expected_names.add(name + suffix)
+            assert (
+                description[name + suffix] == quant_types[dtype, bits, activation_bits]
+            )
+        for output_name in expected_names & {
+            name + suffix for suffix in (".weight", ".weight_scale", ".weight_offset")
+        }:
+            assert (
+                output_index["weight_map"][output_name] == weight_map[name + ".weight"]
+            )
+    assert set(output) == set(output_index["weight_map"]) == expected_names
+    assert torch.equal(output["model.norm.weight"], tensors["model.norm.weight"])
+    assert description["model.norm.weight"] == "FLOAT"
+    assert output_index["metadata"]["source"] == "test"
+    assert output_index["metadata"]["total_size"] == sum(
+        t.numel() * t.element_size() for t in output.values()
+    )
+    assert validation["status"] == "passed"
+    if len(set(schemes)) > 1:
+        first_rule = next(rule for rule in rules if rule["pattern"] == "layer.0")
+        from amct_pytorch.common.models.llm.common.deployment.schemes import (
+            QuantSchemeKey,
+            get_quant_scheme,
+        )
+
+        expected_globals = get_quant_scheme(
+            QuantSchemeKey(
+                first_rule["quant_dtype"],
+                first_rule["w_bits"],
+                first_rule["a_bits"],
+            )
+        ).globals_dict()
+        for key, value in expected_globals.items():
+            assert description[key] == value
+
+
 def test_qwen3_dense_tensorwise_reuses_generic_int_export(tmp_path):
     from safetensors.torch import load_file
 

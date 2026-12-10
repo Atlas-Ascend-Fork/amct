@@ -133,6 +133,63 @@ def test_valid_mxfp8_artifacts_report_header_bytes_and_counts(mxfp_artifacts):
     assert report["contract"]["model_quant_type"] == "W8A8_MXFP8"
 
 
+def test_single_scheme_rejects_foreign_global_field(mxfp_artifacts):
+    description_path = mxfp_artifacts / "quant_model_description.json"
+    description = json.loads(description_path.read_text())
+    description["is_rot_used"] = False
+    description_path.write_text(json.dumps(description))
+
+    report = validate(mxfp_artifacts, quant_dtype="mxfp")
+
+    assert report["status"] == "failed"
+    assert any("is_rot_used" in error for error in report["errors"])
+
+
+def test_mixed_description_global_fields_are_not_tensors(tmp_path):
+    tensors = {
+        "mxfp8.weight": torch.ones(2, 64).to(torch.float8_e4m3fn),
+        "mxfp8.weight_scale": torch.ones(2, 2, dtype=torch.uint8),
+        "mxfp4.weight": torch.ones(2, 32, dtype=torch.uint8),
+        "mxfp4.weight_scale": torch.ones(2, 2, dtype=torch.uint8),
+    }
+    description = {
+        "version": "1.0.0",
+        "model_quant_type": "W4A8_MXFP",
+        "metadata": {},
+        "group_size": 32,
+        "optional": {},
+        "mxfp8.weight": "W8A8_MXFP8",
+        "mxfp8.weight_scale": "W8A8_MXFP8",
+        "mxfp4.weight": "W4A8_MXFP",
+        "mxfp4.weight_scale": "W4A8_MXFP",
+    }
+    total_size = sum(t.numel() * t.element_size() for t in tensors.values())
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    save_file(tensors, str(tmp_path / "one.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": total_size},
+                "weight_map": dict.fromkeys(tensors, "one.safetensors"),
+            }
+        )
+    )
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
+    plan = SimpleNamespace(
+        module_quant_specs={
+            "mxfp8": QuantSpec("mxfp", 8, 8),
+            "mxfp4": QuantSpec("mxfp", 4, 8),
+        },
+        selected_modules=frozenset({"mxfp8", "mxfp4"}),
+    )
+
+    report = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
+    ).validate_artifacts(tmp_path, plan)
+
+    assert report["status"] == "passed"
+
+
 def test_mixed_contract_includes_per_module_activation_bits():
     module = importlib.import_module(
         "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
@@ -150,6 +207,51 @@ def test_mixed_contract_includes_per_module_activation_bits():
     assert bits is None
     assert contracts["mxfp8"]["activation_bits"] == 8
     assert contracts["mxfp4"]["activation_bits"] == 8
+
+
+def test_valid_mixed_int_hifp_contract_uses_zero_group_size(tmp_path):
+    module = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_export"
+    )
+    tensors = {
+        "int8.weight": torch.ones(2, 3, dtype=torch.int8),
+        "int8.weight_scale": torch.ones(2, 1, dtype=torch.bfloat16),
+        "int8.weight_offset": torch.zeros(2, 1, dtype=torch.bfloat16),
+        "hifp8.weight": torch.ones(2, 3, dtype=torch.uint8),
+        "hifp8.weight_scale": torch.ones(2, 1, dtype=torch.float32),
+    }
+    plan = SimpleNamespace(
+        module_quant_specs={
+            "int8": QuantSpec("int", 8, 8),
+            "hifp8": QuantSpec("hifp", 8, 8),
+        },
+        selected_modules=frozenset({"int8", "hifp8"}),
+    )
+    description = module.make_description_from_plan(set(tensors), plan)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    save_file(tensors, str(tmp_path / "one.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "total_size": sum(
+                        tensor.numel() * tensor.element_size()
+                        for tensor in tensors.values()
+                    )
+                },
+                "weight_map": dict.fromkeys(tensors, "one.safetensors"),
+            }
+        )
+    )
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
+
+    report = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
+    ).validate_artifacts(tmp_path, plan)
+
+    assert description["group_size"] == 0
+    assert report["status"] == "passed"
+    assert report["contract"]["group_size"] == 0
 
 
 def test_mixed_contract_validation_reports_per_module_schemes(tmp_path):

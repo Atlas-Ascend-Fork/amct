@@ -65,15 +65,15 @@ def _workflow(checkpoint, quant_dtype="int", platform=None, profile=None):
     return LlmDeployWorkflow(args)
 
 
-def _mxfp_profile(tmp_path):
+def _mxfp_profile(tmp_path, *, expert_bits=8):
     profile = (
         Path(__file__).resolve().parents[6]
         / "amct_pytorch/configs/deploy/hy/hy_v4/hy_v4_w8a8_int.json"
     )
     selection = json.loads(profile.read_text(encoding="utf-8"))
     for rule in selection["quant_layers"]:
-        rule["quant_dtype"] = "mxfp"
-    mxfp_profile = tmp_path / "hy_v4_w8a8_mxfp.json"
+        rule.update(quant_dtype="mxfp", w_bits=expert_bits, a_bits=expert_bits)
+    mxfp_profile = tmp_path / "hy_v4_mxfp.json"
     mxfp_profile.write_text(json.dumps(selection), encoding="utf-8")
     return mxfp_profile
 
@@ -160,6 +160,24 @@ def test_mxfp_workflow_uses_same_selection(checkpoint, tmp_path):
             assert module + ".weight_offset" not in output
         else:
             assert torch.equal(output[name], original)
+
+
+@pytest.mark.parametrize("checkpoint", [True], indirect=True)
+def test_mixed_expert_export(checkpoint, tmp_path):
+    profile = _mxfp_profile(tmp_path, expert_bits=4)
+    _workflow(checkpoint, "mxfp", profile=profile).run()
+    description = json.loads(
+        (checkpoint.output / "quant_model_description.json").read_text()
+    )
+    _, output = _read_output(checkpoint.output)
+    for name, original in checkpoint.tensors.items():
+        if not name.startswith("model.layers.") or ".self_attn." not in name:
+            continue
+        assert description[name] == "FLOAT"
+        assert output[name].dtype == original.dtype
+        assert torch.equal(output[name], original)
+    assert description["model.layers.1.mlp.experts.0.gate_proj.weight"] == "W4A4_MXFP4"
+    assert description["model.mtp_layers.0.self_attn.o_proj.weight"] == "FLOAT"
 
 
 def test_partial_selection_still_uses_public_plan(checkpoint):

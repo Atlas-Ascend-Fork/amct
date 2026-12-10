@@ -520,14 +520,13 @@ def test_structured_plan_ignore_precedence_suppresses_quant_rule_overlap():
     assert plan.ignored_modules == {ignored}
 
 
-@pytest.mark.parametrize("spec", [QuantSpec("int", 4, 8), QuantSpec("mxfp", 4, 4)])
-def test_structured_plan_rejects_reserved_w4_specs(spec):
+def test_structured_plan_rejects_unsupported_int_w4a8_spec():
     name = "model.layers.0.self_attn.q_proj"
 
     with pytest.raises(ValueError, match="W8A8"):
         build_tensor_deploy_plan(
             {name + ".weight": "one.safetensors"},
-            DeploySelection((QuantLayerRule(name, spec),)),
+            DeploySelection((QuantLayerRule(name, QuantSpec("int", 4, 8)),)),
         )
 
 
