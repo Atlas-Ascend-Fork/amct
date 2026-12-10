@@ -32,7 +32,7 @@ The public network addresses contained in this project code are declared as foll
 | Dependency | Not involved　　　 | download_3rd_party.sh　　　　　 | <https://gitcode.com/cann-src-third-party/abseil-cpp/releases/download/20230802.1-h0/backport-CVE-2025-0838.patch> | Download abseil patch from gitcode, serves as compilation dependency　 |
 | Dependency | Not involved　　　 | download_3rd_party.sh　　　　　 | <https://raw.gitcode.com/cann/cmake/archive/refs/heads/master-059.tar.gz>　　　　　　　　　　　　　　　　　　　　 | Download cann/cmake master-059 build configuration from gitcode, serves as compilation dependency |
 | Dependency | Not involved　　　 | cmake/fetch_cann_cmake.cmake　　 | <https://gitcode.com/cann/cmake.git>　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　 | Fetch cann/cmake master-059 build configuration online　 |
-| Dependency | Not involved　　　 | install_graph.sh　　　　　　　 | <https://ascend-cann.obs.cn-north-4.myhuaweicloud.com/CANN/20261203_newest/cann-amct-graph_9.3.0_linux-${ARCH}.tar.gz> | Download the amct-graph package from OBS as a build dependency　　　　　　　 |
+| Dependency | Not involved　　　 | install_graph.sh　　　　　　　 | <https://ascend-cann.obs.cn-north-4.myhuaweicloud.com/CANN/20261209_newest/cann-amct-graph_9.3.0_linux-${ARCH}.tar.gz> | Download the amct-graph package from OBS as a build dependency　　　　　　　 |
 
 ---
 
