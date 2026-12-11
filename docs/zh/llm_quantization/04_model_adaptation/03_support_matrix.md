@@ -34,6 +34,7 @@
 | `qwen3_5_moe` / `qwen3_6_moe` | Linear Attention + Full Attention / MoE | ✅ | ✅ |
 | `qwen3_next` | Linear Attention + Full Attention / MoE | ✅ | ✅ |
 | `kimi_k3` | MLA + KDA / MoE | ✅ (Tensorwise-Deploy-only) | ❌ |
+| `inkling2_mini` | 循环 Transformer | ✅ (Tensorwise-Deploy-only) | ❌ |
 
 表格只表达注册和适配器实现状态，不表达量化或部署是否已经验证。
 

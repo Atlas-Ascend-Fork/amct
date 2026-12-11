@@ -165,8 +165,17 @@ class LlmDeployWorkflow:
         sink_id, _ = setup_run_logging(self.args, "deploy")
         return sink_id
 
+    def _dequantize_to_bf16(self):
+        selection = getattr(self.args, "deploy_selection", None)
+        return getattr(selection, "dequantize_to_bf16", False) is True
+
     def _build_pipeline(self):
         model_cls = MODEL_REGISTRY.get(self.model_name)
+        if self._dequantize_to_bf16():
+            if not callable(getattr(model_cls, "validate_bf16_export", None)):
+                raise ValueError(
+                    f"{self.model_name} does not support tensorwise BF16 dequantization"
+                )
         return model_cls(self.args)
 
     def get_safetensors_files(self):
@@ -410,13 +419,17 @@ class LlmDeployWorkflow:
             raise ValueError(
                 "Actual quantized modules differ from JSON deployment plan"
             )
-        describe = getattr(self.pipeline, "make_description", None)
-        if callable(describe):
-            description = describe(set(updated_weight_map), plan.selected_modules)
-        else:
-            description = make_description_from_plan(set(updated_weight_map), plan)
-        description_path = Path(self.output_dir) / "quant_model_description.json"
-        self._write_json_file(description_path, description)
+        dequantize = self._dequantize_to_bf16()
+        extra_results = {}
+        if not dequantize:
+            describe = getattr(self.pipeline, "make_description", None)
+            if callable(describe):
+                description = describe(set(updated_weight_map), plan.selected_modules)
+            else:
+                description = make_description_from_plan(set(updated_weight_map), plan)
+            description_path = Path(self.output_dir) / "quant_model_description.json"
+            self._write_json_file(description_path, description)
+            extra_results["description_path"] = str(description_path)
         output_tensor_bytes = getattr(
             self.pipeline, "output_tensor_bytes", self._output_tensor_bytes
         )
@@ -426,17 +439,19 @@ class LlmDeployWorkflow:
         refresh = getattr(self.pipeline, "refresh_config", None)
         if callable(refresh):
             refresh(sorted(plan.ignored_modules), tensor_plan=plan)
-        report = validate_artifacts(Path(self.output_dir), plan)
+        if dequantize:
+            report = self.pipeline.validate_bf16_export(
+                Path(self.output_dir), original_index
+            )
+        else:
+            report = validate_artifacts(Path(self.output_dir), plan)
         validation_path = Path(self.output_dir) / "deployment_validation.json"
         self._write_json_file(validation_path, report)
         if report["status"] != "passed":
             raise ValueError(
                 f"Deployment artifact validation failed; see {validation_path}"
             )
-        extra_results = {
-            "description_path": str(description_path),
-            "validation_path": str(validation_path),
-        }
+        extra_results["validation_path"] = str(validation_path)
         log_mtp_selection(
             plan.mtp,
             phase="exported",

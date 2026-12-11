@@ -220,7 +220,7 @@ python -m amct_pytorch.ptq \
 - 管理未替换权重：在量化过程中未被处理的原始权重将被重新分片，并存储在 `rest_*.safetensors` 文件中以供恢复或进一步使用。
 - 更新配置文件：完成操作后，系统将更新核心配置文件 `model.safetensors.index.json` 和 `config.json`，以确保文件的完整性以及一致性。
 
-**输出**：部署模型目录。blockwise 导出包括 `layer_*.safetensors`、`rest_*.safetensors`、更新后的 `model.safetensors.index.json` 和 `config.json`；tensorwise 导出保留源权重分片布局并刷新权重索引，tensorwise 时还会生成 `quant_model_description.json` 和 `deployment_validation.json`。
+**输出**：部署模型目录。blockwise 导出包括 `layer_*.safetensors`、`rest_*.safetensors`、更新后的 `model.safetensors.index.json` 和 `config.json`；tensorwise 导出保留源权重分片布局并刷新权重索引。tensorwise 量化导出会生成 `quant_model_description.json` 和 `deployment_validation.json`；BF16 纯反量化不生成 `quant_model_description.json`，但会生成 BF16 专用的 `deployment_validation.json`。
 
 **约束**：
 
@@ -256,10 +256,10 @@ python -m amct_pytorch.deploy \
 
 `granularity=tensor` 支持以下两类流程：
 
-- 纯反量化：将 FP8/FP4 等源权重转换为 BF16，不需要 `quant_target`、`bit_config` 或 `quant_layers_config`，具体能力由模型适配器提供。
+- **纯反量化为 BF16**。通过 `--quant_layers_config` 指定 BF16 导出配置。以 Inkling2 Mini 为例，使用 `--quant_layers_config amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json`，并省略 `--quant_target`、`--quant_dtype` 和 `--bit_config`。
 - 直转量化：通过 `quant_layers_config` 显式选择需要量化和忽略的 checkpoint 模块，并通过 `bit_config` 指定位宽策略。当前通用路径支持 INT W8A8。
 
-`quant_layers_config` 是 JSON 文件，模块名使用 checkpoint 中不含最终参数后缀的完整路径，并支持大小写敏感的 glob：
+直转量化配置中的模块名使用 checkpoint 中不含最终参数后缀的完整路径，并支持大小写敏感的 glob：
 
 ```json
 {
@@ -268,7 +268,7 @@ python -m amct_pytorch.deploy \
 }
 ```
 
-`deploy_format=legacy` 输出 AMCT 既有部署格式；tensorwise 输出 vLLM-Ascend ModelSlim 兼容的 W8A8 动态量化权重和描述文件。DeepSeek V4.1 的 A3/Ascend 950 输入要求、完整命令及产物说明请参见 [DeepSeek V4.1 部署说明](../../examples/models/deepseekv4.1/README.md)。
+`deploy_format=legacy` 输出 AMCT 既有部署格式；tensorwise 量化导出输出 vLLM-Ascend ModelSlim 兼容的量化权重和描述文件。BF16 纯反量化输出解码后的浮点权重和 BF16 专用校验报告，不生成 `quant_model_description.json`。DeepSeek V4.1 的 A3/Ascend 950 输入要求、完整命令及产物说明请参见 [DeepSeek V4.1 部署说明](../../examples/models/deepseekv4.1/README.md)。
 
 ## 参数说明
 
@@ -294,7 +294,7 @@ python -m amct_pytorch.deploy \
 | 参数 | 默认值 | 含义 |
 | ------ | ------ | ------ |
 | `--deploy_platform` | `None` | 目标部署硬件。DeepSeek V4.1 必填，支持 `A3` 和 `ascend950`（`ascend950` 上 `--quant_dtype` 取 `mxfp` 保留源位宽、取 `hifp` 将注意力 Linear 重编码为 HiFloat8）；其他模型由对应适配器决定是否使用。 |
-| `--quant_layers_config` | `None` | Tensorwise 直转量化的 JSON 配置路径，通过 `quant_layers` 和 `ignore_layers` glob 选择 checkpoint 模块；显式选择路径会替代 `quant_target`。 |
+| `--quant_layers_config` | `None` | `deploy --granularity tensor` 必填。指定直转量化或 BF16 纯反量化的 JSON 配置文件。 |
 
 ### PPL 评估参数
 

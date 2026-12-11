@@ -207,13 +207,13 @@ HiFloat8 需要 native `torch_npu` 支持。通用 `hifp` dtype 当前没有通�
 ├── config.json
 ├── model.safetensors 或多个源分片
 ├── model.safetensors.index.json
-├── quant_model_description.json
-├── deployment_validation.json
+├── quant_model_description.json                 # 量化 tensor 描述文件，BF16 纯反量化不生成
+├── deployment_validation.json                      # 专用导出自检报告
 ├── tokenizer.json / tokenizer_config.json
 └── 其他支持文件
 ```
 
-Tensorwise 导出通常复用源分片文件名。多分片 checkpoint 使用具体的 `model.safetensors.index.json` 记录 tensor 到分片的映射；单文件 checkpoint 可以没有 index 文件。`layer_*.safetensors` 和 `rest_*.safetensors` 用于 blockwise 导出，tensorwise 目录通常不包含这两类文件。
+Tensorwise 导出通常复用源分片文件名。多分片 checkpoint 使用具体的 `model.safetensors.index.json` 记录 tensor 到分片的映射；单文件 checkpoint 可以没有 index 文件。`layer_*.safetensors` 和 `rest_*.safetensors` 用于 blockwise 导出，tensorwise 目录通常不包含这两类文件。纯反量化为 BF16 时不生成 `quant_model_description.json`，因为该文件只描述量化 tensor 的部署类型。
 
 ### 4.2 文件作用
 
@@ -222,7 +222,7 @@ Tensorwise 导出通常复用源分片文件名。多分片 checkpoint 使用具
 | `*.safetensors` | 保存实际部署 tensor。选中模块会包含量化 weight 和所需 scale；未选中模块通常保持浮点。 |
 | `model.safetensors.index.json` | 记录每个 tensor 属于哪个 shard，并更新 `metadata.total_size`。 |
 | `config.json` | 保存模型结构和下游运行时需要的配置。不同 adapter 的刷新方式可能不同。 |
-| `quant_model_description.json` | 说明每个 tensor 是 `FLOAT` 还是哪种量化类型，例如 `W8A8_DYNAMIC`、`W8A8_MXFP8`、`W8A8_HIFP8`。 |
+| `quant_model_description.json` | 量化导出的 tensor 描述文件，说明每个 tensor 是 `FLOAT` 还是哪种量化类型，例如 `W8A8_DYNAMIC`、`W8A8_MXFP8`、`W8A8_HIFP8`。BF16 纯反量化不生成该文件。 |
 | `deployment_validation.json` | 保存 Deploy 侧的静态校验结果、统计信息和错误明细。 |
 | tokenizer 等支持文件 | 由源目录复制，供下游加载和推理使用。 |
 
@@ -238,7 +238,7 @@ Tensorwise 导出通常复用源分片文件名。多分片 checkpoint 使用具
 
 ### 5.1 自动校验
 
-Tensorwise 导出完成后会生成 `deployment_validation.json`。重点检查：
+Tensorwise 导出完成后会生成 `deployment_validation.json`。量化导出重点检查：
 
 - `quant_model_description.json`、`model.safetensors.index.json` 和 `*.safetensors` 文件是否存在且可读取；
 - `model.safetensors.index.json` 是否覆盖所有 tensor，是否引用了不存在或未使用的 shard；
@@ -250,7 +250,9 @@ Tensorwise 导出完成后会生成 `deployment_validation.json`。重点检查�
 - MTP 是否保持浮点；
 - `model.safetensors.index.json` 的 `metadata.total_size` 是否正确。
 
-报告中最重要的字段是：
+BF16 纯反量化会跳过量化描述文件检查，并使用专用报告记录 `mode`、`errors`、`tensor_count`、`total_tensor_bytes` 和 `shards`。
+
+量化报告中最重要的字段是：
 
 ```text
 status                  passed 或 failed

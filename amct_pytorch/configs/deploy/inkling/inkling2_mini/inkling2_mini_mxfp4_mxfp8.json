@@ -1,0 +1,59 @@
+{
+  "quant_layers": [
+    {
+      "pattern": "model.llm.layers.[0-9].mlp.experts.*.gate_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 4,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.[0-9].mlp.experts.*.up_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 4,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.[0-9].mlp.experts.*.down_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 4,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.1[0-9].mlp.experts.*.gate_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 4,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.1[0-9].mlp.experts.*.up_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 4,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.1[0-9].mlp.experts.*.down_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 4,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.2[0-3].mlp.experts.*.gate_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 8,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.2[0-3].mlp.experts.*.up_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 8,
+      "a_bits": 8
+    },
+    {
+      "pattern": "model.llm.layers.2[0-3].mlp.experts.*.down_proj",
+      "quant_dtype": "mxfp",
+      "w_bits": 8,
+      "a_bits": 8
+    }
+  ],
+  "ignore_layers": []
+}

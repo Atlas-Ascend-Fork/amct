@@ -104,6 +104,17 @@ def test_prepare_deploy_args_leaves_model_specific_dtype_to_adapter(tmp_path):
     assert args.deploy_selection.uses_structured_rules
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("invalid", [{"output_dtype": "fp32"}, {"quant_layers": ["*"]}])
+def test_bf16_selection_rejects_invalid_fields(tmp_path, invalid):
+    config = tmp_path / "rules.json"
+    config.write_text(
+        json.dumps({"mode": "dequantize", "output_dtype": "bf16", **invalid})
+    )
+    with pytest.raises(ValueError, match="requires only mode and output_dtype=bf16"):
+        load_deploy_selection(config)
+
+
 @pytest.mark.parametrize("quant_dtype", ["hifp", "hifp8"])
 def test_tensor_hifp_requires_json(quant_dtype):
     with pytest.raises(ValueError, match="requires --quant_layers_config"):

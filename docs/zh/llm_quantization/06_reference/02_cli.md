@@ -70,9 +70,9 @@ deploy（部署导出与验证）
 | Qwen | `qwen3`、`qwen3_moe`、`qwen3_5`、`qwen3_5_moe`、`qwen3_6`、`qwen3_6_moe`、`qwen3_next` |
 | DeepSeek | `deepseek_v3_2`、`deepseek_v4`、`deepseek_v4_1` |
 | GLM | `glm5`、`glm5_2`、`glm5_3` |
-| 其他 | `hy_v3`、`longcat_lite`、`longcat_next`、`kimi_k3` |
+| 其他 | `hy_v3`、`longcat_lite`、`longcat_next`、`kimi_k3`、`inkling2_mini` |
 
-`deepseek_v3_2`、`deepseek_v4` 需要 `--trust_remote_code`。`deepseek_v4_1`、`glm5_3`、`kimi_k3` 仅支持 tensorwise 部署，不支持 PPL 评估与 PTQ；其余注册名支持 PPL/PTQ。
+`deepseek_v3_2`、`deepseek_v4` 需要 `--trust_remote_code`。`deepseek_v4_1`、`glm5_3`、`kimi_k3`、`inkling2_mini` 仅支持 tensorwise 部署，不支持 PPL 评估与 PTQ；其余注册名支持 PPL/PTQ。
 
 `model_name` 与模型结构必须匹配（例如 Qwen3.5 系列对应 `qwen3_5`，其 MoE 版本对应 `qwen3_5_moe`）；不匹配时模型加载或结构解析会报错。注册表只表示适配器存在；PPL/PTQ 与 tensorwise deploy 的支持范围不同，tensorwise 支持模型见第 3 节末尾，其他适配说明见[模型适配文档](../04_model_adaptation/01_overview.md)。
 
@@ -153,7 +153,9 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 | Qwen | `qwen3`、`qwen3_5`、`qwen3_5_moe`、`qwen3_6`、`qwen3_6_moe` |
 | DeepSeek | `deepseek_v4`、`deepseek_v4_1` |
 | GLM | `glm5_2`、`glm5_3` |
-| 其他 | `hy_v3`、`kimi_k3` |
+| 其他 | `hy_v3`、`kimi_k3`、`inkling2_mini` |
+
+`inkling2_mini` 仅支持 `deploy --granularity tensor`，源权重目录须包含 `hf_quant_config.json`。
 
 其余注册名（`qwen3_moe`、`qwen3_next`、`deepseek_v3_2`、`glm5`、`longcat_lite`、`longcat_next`）当前不支持 CLI tensorwise deploy；其中部分模型仍可通过 Python workflow 的 blockwise 路径部署。
 

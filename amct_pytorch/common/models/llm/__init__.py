@@ -31,6 +31,7 @@ def register_llm_models():
     from .glm.glm5_3.glm5_3 import GLM5_3  # noqa: F401
     from .hyv3.hyv3 import HyV3  # noqa: F401
     from .hyv4.hyv4 import HyV4  # noqa: F401
+    from .inkling.inkling2_mini import Inkling2Mini  # noqa: F401
     from .kimi.kimi_k3.kimi_k3 import KimiK3  # noqa: F401
     from .longcat.longcat_lite.longcat_lite import LongcatLite  # noqa: F401
     from .longcat.longcat_next.longcat_next import LongcatNext  # noqa: F401

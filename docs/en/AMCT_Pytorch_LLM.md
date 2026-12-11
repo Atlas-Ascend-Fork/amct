@@ -254,7 +254,7 @@ For parameter details, see [Parameters](#parameters).
 
 `granularity=tensor` supports the following two workflows:
 
-- Pure dequantization: Converts source weights such as FP8/FP4 to BF16. It does not require `quant_target`, `bit_config`, or `quant_layers_config`; the specific capability is provided by the model adapter.
+- **Dequantization to BF16**. Pass the BF16 export configuration file with `--quant_layers_config`. For Inkling2 Mini, use `--quant_layers_config amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json` and omit `--quant_target`, `--quant_dtype`, and `--bit_config`.
 - Direct quantization: Explicitly selects the checkpoint modules to be quantized and ignored through `quant_layers_config`, and specifies the bit-width strategy through `bit_config`. The current general path supports INT W8A8.
 
 `quant_layers_config` is a JSON file. The module name uses the complete path in the checkpoint without the final parameter suffix, and supports case-sensitive glob:
@@ -293,7 +293,7 @@ The following parameters are used only for the `deploy` subcommand:
 | ------ | ------ | ------ |
 | `--deploy_platform` | `None` | Target deployment hardware. Required for DeepSeek V4.1, supporting `A3` and `ascend950`; for other models, whether it is used is determined by the corresponding adapter. |
 | `--deploy_format` | `legacy` | Deployment artifact format. `legacy` uses the existing AMCT format; `ascend` generates W8A8 dynamic quantization artifacts compatible with vLLM-Ascend ModelSlim. |
-| `--quant_layers_config` | `None` | Path to the JSON configuration for Tensorwise direct quantization, which selects checkpoint modules through the `quant_layers` and `ignore_layers` glob patterns; an explicitly selected path overrides `quant_target`. |
+| `--quant_layers_config` | `None` | Required for `deploy --granularity tensor`. Specifies the JSON configuration file for direct quantization or dequantization to BF16. |
 
 ### PPL Evaluation Parameters
 

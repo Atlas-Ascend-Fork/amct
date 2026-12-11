@@ -57,6 +57,7 @@ class DeploySelection:
 
     quant_layers: tuple[str | QuantLayerRule, ...]
     ignore_layers: tuple[str, ...] = ()
+    dequantize_to_bf16: bool = False
 
     @property
     def uses_structured_rules(self):
@@ -151,6 +152,11 @@ def _prepare_tensor_deploy_args(args):
         raise ValueError(  # noqa: TRY004
             "Configured tensor deployment requires --quant_layers_config"
         )
+    if selection.dequantize_to_bf16:
+        for key in ("quant_target", "quant_dtype", "bit_config"):
+            if getattr(args, key, None):
+                raise ValueError(f"BF16 dequantization does not consume --{key}")
+        return
     if not selection.uses_structured_rules:
         raise ValueError(
             "Configured tensor deployment JSON must use structured rules with "
@@ -372,6 +378,12 @@ def load_deploy_selection(path: Path) -> DeploySelection:
         raise ValueError(  # noqa: TRY004
             f"{path}: selection must be a JSON object"
         )
+    if data.get("mode") == "dequantize":
+        if data != {"mode": "dequantize", "output_dtype": "bf16"}:
+            raise ValueError(
+                f"{path}: dequantize requires only mode and output_dtype=bf16"
+            )
+        return DeploySelection((), dequantize_to_bf16=True)
     unknown = data.keys() - {"quant_layers", "ignore_layers"}
     if unknown:
         raise ValueError(f"{path}: unknown selection fields: {sorted(unknown)}")
@@ -495,8 +507,9 @@ def prepare_deploy_args(args) -> None:
         selection = getattr(args, "deploy_selection", None)
         if not isinstance(selection, DeploySelection):
             raise ValueError("Tensor deployment requires --quant_layers_config")
-        platform = resolve_deploy_platform(getattr(args, "deploy_platform", None))
-        validate_platform_quant_scheme(selection, platform)
+        if not selection.dequantize_to_bf16:
+            platform = resolve_deploy_platform(getattr(args, "deploy_platform", None))
+            validate_platform_quant_scheme(selection, platform)
         for key in (
             "algos",
             "attn_linear_param_dir",

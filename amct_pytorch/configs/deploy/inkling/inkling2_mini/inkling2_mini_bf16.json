@@ -1,0 +1,4 @@
+{
+  "mode": "dequantize",
+  "output_dtype": "bf16"
+}

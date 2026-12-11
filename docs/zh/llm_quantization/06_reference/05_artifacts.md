@@ -109,8 +109,8 @@ deploy-out/
 ├── model.safetensors.index.json                    # 权重索引（total_size 重算后刷新）
 ├── config.json                                     # qwen3_5 等通用路径为源文件原样复制；
 │                                                   #   DeepSeek V4/V4.1 会移除源 quantization_config
-├── quant_model_description.json                    # 逐张量量化类型标注
-├── deployment_validation.json                      # 导出自检报告
+├── quant_model_description.json                    # 逐张量量化类型标注，BF16 纯反量化不生成
+├── deployment_validation.json                      # 专用导出自检报告
 ├── logs/deploy.log
 └── （tokenizer*.json、merges.txt、vocab.json、chat_template.jinja、
      README.md、LICENSE 等源目录支持文件原样复制）
@@ -127,7 +127,7 @@ deploy-out/
 
 未选中的权重保持 FLOAT 原样存放。
 
-`quant_model_description.json` 的结构：全局字段（`version` / `model_quant_type` / `metadata` / `group_size`；int 方案另有 `is_rot_used`，mxfp / hifp 方案为 `optional`）+ 逐张量条目（权重名 → `W8A8_DYNAMIC` / `W8A8_MXFP8` / `W4A8_MXFP` / `W8A8_HIFP8` / `FLOAT`）。
+`quant_model_description.json` 的结构：量化导出使用全局字段（`version` / `model_quant_type` / `metadata` / `group_size`；int 方案另有 `is_rot_used`，mxfp / hifp 方案为 `optional`）和逐张量条目（权重名 → `W8A8_DYNAMIC` / `W8A8_MXFP8` / `W4A8_MXFP` / `W8A8_HIFP8` / `FLOAT`）。BF16 纯反量化不生成该文件。
 
 `config.json`：qwen3_5 / qwen3_6 等 Qwen 路径不改写（源文件复制）；DeepSeek V4 / V4.1、GLM-5.3、Kimi-K3 的 tensorwise 路径会移除源文件中的 `quantization_config`（GLM/Kimi 同时移除 `text_config.quantization_config`，如有），不写入新的量化元数据。blockwise 路径（程序化）会写 compressed-tensors 风格的 `quantization_config`（`config_groups` / `format` / `quant_method` / `ignore` 等）。
 
@@ -152,7 +152,7 @@ blockwise 不生成 `quant_model_description.json` / `deployment_validation.json
 
 ### 自带检查：deployment_validation.json
 
-`deploy`（tensorwise）结束时自动执行产物校验并写 `deployment_validation.json`，校验失败会抛异常终止命令。报告示例（W8A8 int，186 个选中模块）：
+`deploy`（tensorwise）结束时自动执行产物校验并写 `deployment_validation.json`，校验失败会抛异常终止命令。量化导出报告示例（W8A8 int，186 个选中模块）：
 
 ```json
 {
@@ -172,6 +172,19 @@ blockwise 不生成 `quant_model_description.json` / `deployment_validation.json
                 "description": "quant_model_description.json",
                 "index": "model.safetensors.index.json",
                 "shards": ["model.safetensors-00001-of-00001.safetensors"]}
+}
+```
+
+BF16 纯反量化也会生成 `deployment_validation.json`，但不生成 `quant_model_description.json`。其报告使用反量化专用字段，例如：
+
+```json
+{
+  "status": "passed",
+  "mode": "dequantize",
+  "errors": [],
+  "tensor_count": 1234,
+  "total_tensor_bytes": 5678901234,
+  "shards": ["model.safetensors-00001-of-00001.safetensors"]
 }
 ```
 

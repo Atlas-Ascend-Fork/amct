@@ -84,7 +84,22 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 
 ### quant_layers_config（JSON）
 
-`deploy --granularity tensor` 必须提供 JSON 规则文件，顶层只允许两个键：
+`deploy --granularity tensor` 必须通过 `--quant_layers_config` 指定 JSON 配置文件。根据导出目标选择以下一种格式。
+
+**纯反量化为 BF16**
+
+```json
+{
+  "mode": "dequantize",
+  "output_dtype": "bf16"
+}
+```
+
+此格式必须且只能包含上述两个字段，取值分别固定为 `dequantize` 和 `bf16`。模型适配器须实现 `validate_bf16_export`，用于校验导出产物。
+
+**直转量化**
+
+顶层字段为必填的 `quant_layers` 和可选的 `ignore_layers`。
 
 ```json
 {
@@ -115,7 +130,7 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 - 一个未被 `ignore_layers` 排除的模块被多个 quant pattern 匹配 → 报错；每个选中模块必须恰好命中一条规则。
 - ignore pattern 匹配 0 个模块 → 仅 warning，不报错（对跨模型复用 JSON 很重要）。
 - MTP 层（按模型 config 的 `num_hidden_layers` / `num_nextn_predict_layers` 推断）不允许被量化；config 启发式未识别出 MTP 结构时，用 `ignore_layers` 显式排除是可靠兜底。
-- 整个模型只允许**一种量化方案**（所有规则的 dtype+位宽组合必须一致）。
+- 同一模型中的不同模块可以使用不同的 `quant_dtype`、`w_bits` 和 `a_bits` 组合。可用组合取决于模型适配器和目标部署平台。
 - JSON 规则替代 `quant_target` / `bit_config`，并决定层的 `quant_dtype`：显式传 `quant_target` 会打 warning `Tensor JSON selection replaces quant_target; quant_target is not used`；显式传 `--quant_dtype` 时应与 JSON 规则一致；传 `--algos` 或 PTQ 参数目录会报错 `Tensor deployment does not consume --xxx`。
 
 **平台与 dtype 能力**：
@@ -160,7 +175,7 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 | 未被 ignore 的模块被多个 pattern 命中 | `Modules matched multiple quant_layers patterns: {...}` | 保证 pattern 互斥 |
 | 平台不支持所选 dtype | `Deployment platform A3 does not support quant_dtype`（通用校验当前不带具体 dtype）；部分适配器会报 `... on A3 does not support quant_dtype values: [...]` | 对照平台能力表 |
 | 位宽组合超 schema | `{path}: Quantization configuration compatibility issue: bit combination W{w}A{a} is outside the AMCT selection schema; expected W8A8, W4A8, or W4A4` | 只用三种支持组合 |
-| 未知 JSON 顶层键 | 加载即报错，只允许 `quant_layers` / `ignore_layers` | — |
+| 直转量化 JSON 中出现未知顶层键 | 加载即报错，只允许 `quant_layers` / `ignore_layers` | — |
 
 ### 常见配置错误的日志表现
 
