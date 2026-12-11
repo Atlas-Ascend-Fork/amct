@@ -31,7 +31,7 @@
 | 依赖 | 不涉及　　　 | download_3rd_party.sh　　　　　 | https://gitcode.com/cann-src-third-party/abseil-cpp/releases/download/20230802.1-h0/backport-CVE-2025-0838.patch | 从gitcode下载abseil补丁，作用编译依赖　 |
 | 依赖 | 不涉及　　　 | download_3rd_party.sh　　　　　 | https://raw.gitcode.com/cann/cmake/archive/refs/heads/master-059.tar.gz　　　　　　　　　　　　　　　　　　　　 | 从gitcode下载cann/cmake master-059构建配置，作用编译依赖 |
 | 依赖 | 不涉及　　　 | cmake/fetch_cann_cmake.cmake　　 | https://gitcode.com/cann/cmake.git　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　 | 在线获取cann/cmake master-059构建配置　 |
-| 依赖 | 不涉及　　　 | install_graph.sh　　　　　　　 | https://ascend-cann.obs.cn-north-4.myhuaweicloud.com/CANN/20261203_newest/cann-amct-graph_9.3.0_linux-${ARCH}.tar.gz | 从OBS下载amct-graph包，作用构建依赖　　　 |
+| 依赖 | 不涉及　　　 | install_graph.sh　　　　　　　 | https://ascend-cann.obs.cn-north-4.myhuaweicloud.com/CANN/20261209_newest/cann-amct-graph_9.3.0_linux-${ARCH}.tar.gz | 从OBS下载amct-graph包，作用构建依赖　　　 |
 ---
 
 ## 漏洞机制说明
