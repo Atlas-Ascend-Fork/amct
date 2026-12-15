@@ -60,9 +60,9 @@ stages:
     - type: auto
     fail-fast: true
   stage2:
-    name: compile
+    name: Compile
     jobs:
-      JOB_x86_compile:
+      JOB_Compile_x86:
         permissions:
           repository: read
           id-token: write
@@ -73,7 +73,7 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_X86 }}
           arch: 'x64'
           package_name: 'cann-amct_linux-x86_64.tar.gz'
-      JOB_arm_compile:
+      JOB_Compile_arm:
         permissions:
           repository: read
           id-token: write
@@ -84,7 +84,7 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_ARM }}
           arch: 'arm64'
           package_name: 'cann-amct_linux-aarch64.tar.gz'
-      JOB_x86_compile_ubuntu24:
+      JOB_Compile_x86_ubuntu24:
         permissions:
           repository: read
           id-token: write
@@ -96,11 +96,11 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_X86_ubuntu24 }}
           arch: 'x64'
           package_name: 'cann-amct_linux-x86_64_ubuntu24.tar.gz'
-      JOB_torch_x86_compile:
+      JOB_Compile_x86_torch:
         permissions:
           repository: read
           id-token: write
-        name: Compile_torch_x86
+        name: Compile_x86_torch
         uses: .gitcode/workflows/compile_action.yml
         with:
           task_name: 'Compile_Ascend_X86_torch'
@@ -108,11 +108,11 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_X86 }}
           arch: 'x64'
           package_name: 'amct_pytorch-py3-none-linux_x86_64.tar.gz'
-      JOB_torch_x86_compile_ubuntu24:
+      JOB_Compile_x86_torch_ubuntu24:
         permissions:
           repository: read
           id-token: write
-        name: Compile_torch_x86_ubuntu24
+        name: Compile_x86_torch_ubuntu24
         uses: .gitcode/workflows/compile_action.yml
         with:
           task_name: 'Compile_Ascend_X86_torch_ubuntu24'
@@ -120,11 +120,11 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_X86_ubuntu24 }}
           arch: 'x64'
           package_name: 'amct_pytorch-py3-none-linux_x86_64_ubuntu24.tar.gz'
-      JOB_torch_arm_compile:
+      JOB_Compile_arm_torch:
         permissions:
           repository: read
           id-token: write
-        name: Compile_torch_arm
+        name: Compile_arm_torch
         uses: .gitcode/workflows/compile_action.yml
         with:
           task_name: 'Compile_Ascend_ARM_torch'
@@ -132,11 +132,11 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_ARM }}
           arch: 'arm64'
           package_name: 'amct_pytorch-py3-none-linux_aarch64.tar.gz'
-      JOB_torch_arm_compile_ubuntu24:
+      JOB_Compile_arm_torch_ubuntu24:
         permissions:
           repository: read
           id-token: write
-        name: Compile_torch_arm_ubuntu24
+        name: Compile_arm_torch_ubuntu24
         uses: .gitcode/workflows/compile_action.yml
         with:
           task_name: 'Compile_Ascend_ARM_torch_ubuntu24'
@@ -144,7 +144,7 @@ stages:
           image_version: ${{ jobs.JOB_image.outputs.Compile_Ascend_ARM_ubuntu24 }}
           arch: 'arm64'
           package_name: 'amct_pytorch-py3-none-linux_aarch64_ubuntu24.tar.gz'
-      JOB_codecheck:
+      JOB_codecheck_action:
         permissions:
           repository: read
           id-token: write
@@ -166,7 +166,7 @@ stages:
     - type: auto
     fail-fast: false
   stage3:
-    name: ut
+    name: UT
     jobs:
       JOB_api_check:
         name: API_Check
@@ -184,11 +184,11 @@ stages:
         runs-on: ["self-hosted", "arch=x64", "spec=small"]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ci_cann/${{ jobs.JOB_image.outputs.codecheck }}
-      JOB_ut:
+      JOB_UT_Test:
         permissions:
           repository: read
           id-token: write
-        name: UT_amct
+        name: UT_Test
         uses: .gitcode/workflows/ut_action.yml
         with:
           image_version: ${{ jobs.JOB_image.outputs.UT_Test }}
@@ -198,7 +198,7 @@ stages:
   stage4:
     name: PreSmoke
     jobs:
-      A2_smoke:
+      PreSmoke_A2:
         permissions:
           repository: read
           id-token: write
@@ -254,7 +254,7 @@ stages:
         runs-on: ['self-hosted','npu=1','smoke=204']
         container:
           image: swr.cn-south-1.myhuaweicloud.com/pre_smoke/${{ jobs.JOB_image.outputs.PreSmoke_A900 }}
-      A5_smoke:
+      PreSmoke_A5:
         permissions:
           repository: read
           id-token: write
@@ -292,6 +292,7 @@ stages:
               path: ${{ steps.process_checkout.outputs.path }}
           -
             name: smoke executor
+            timeout-minutes: 30
             run: |
               export obs_smoke_path=${{env.obs_smoke_path}}
               export repo_name=${{env.repo_name}}
