@@ -48,6 +48,7 @@ H_OFFSET = 'h_offset'
 RECURRENCE_WEIGHT_OFFSET = 'recurrence_weight_offset'
 GRAPH_QUERIER = 'graph_querier'
 GRAPH_CHECKER = 'graph_checker'
+PER_GROUP = 'PER_GROUP'
 OP_DATA_TYPE = 'op_data_type'
 DATA_SCALE = 'data_scale'
 INT4 = 'INT4'
@@ -412,12 +413,22 @@ class RecordManager:
                     % (data_offset_range, layer_name)
                 )
         # offset_w
+        if layer_params.get('quantization_strategy') == PER_GROUP and (
+            layer_params.get('weight_compress_only')
+        ):
+            # A16W4 per-group may use an asymmetric weight quantizer.
+            weight_offset_range = DATA_OFFSET_RANGE_INT16
+        else:
+            weight_offset_range = WEIGHT_OFFSET_RANGE
         if is_invalid(layer_params.get(WEIGHT_OFFSET)) or not RecordManager.is_in_range(
             layer_params.get(WEIGHT_OFFSET),
-            WEIGHT_OFFSET_RANGE[0],
-            WEIGHT_OFFSET_RANGE[1],
+            weight_offset_range[0],
+            weight_offset_range[1],
         ):
-            raise ValueError("offset_w's value should be 0 in layer %s." % (layer_name))
+            raise ValueError(
+                "offset_w's value should be in %s in layer %s."
+                % (weight_offset_range, layer_name)
+            )
         # scale_d
         if has_act_factors and (
             is_invalid(layer_params.get(DATA_SCALE))
@@ -572,7 +583,20 @@ class RecordManager:
         # optional cluster center
         cluster_center_array = self.get_cluster_center()
 
-        if enable_shift_n or enable_wts_quant:
+        quantization_strategy = self.get_quantization_strategy()
+        group_size = self.get_group_size()
+        weight_compress_only = self.get_weight_compress_only()
+        layer_params['quantization_strategy'] = quantization_strategy
+        layer_params['group_size'] = group_size
+        layer_params['weight_compress_only'] = weight_compress_only
+
+        if quantization_strategy == PER_GROUP and enable_wts_quant:
+            scale_w_array, offset_w_array, shift_n_array = (
+                self.adjust_per_group_factors(
+                    scale_w_array, offset_w_array, shift_n_array
+                )
+            )
+        elif enable_shift_n or enable_wts_quant:
             scale_w_array, offset_w_array, shift_n_array = (
                 self.adjust_scale_offset_shiftn(
                     scale_w_array, offset_w_array, shift_n_array
@@ -597,7 +621,15 @@ class RecordManager:
                 layer_params[DATA_OFFSET] = layer_params[DATA_OFFSET].astype(np.int16)
             else:
                 layer_params[DATA_OFFSET] = layer_params[DATA_OFFSET].astype(np.int8)
-        layer_params[WEIGHT_OFFSET] = layer_params[WEIGHT_OFFSET].astype(np.int8)
+        if layer_params.get('quantization_strategy') == PER_GROUP and layer_params.get(
+            'weight_compress_only'
+        ):
+            # A16W4 asymmetric weight offset is validated against the int16
+            # range above; keep int16 here instead of silently truncating the
+            # value to int8.
+            layer_params[WEIGHT_OFFSET] = layer_params[WEIGHT_OFFSET].astype(np.int16)
+        else:
+            layer_params[WEIGHT_OFFSET] = layer_params[WEIGHT_OFFSET].astype(np.int8)
         layer_params[SHIFT_N] = layer_params.get(SHIFT_N).astype(np.int8)
 
         # optional cluster center
@@ -823,6 +855,67 @@ class RecordManager:
             )
         LOGGER.logd('fakequant_precision_mode does not exist in the record file ')
         return 'DEFAULT'
+
+    def get_quantization_strategy(self):
+        '''get weight quantization strategy from record (optional)'''
+        value = self.record.value
+        if hasattr(value, 'quantization_strategy') and value.HasField(
+            'quantization_strategy'
+        ):
+            return value.quantization_strategy
+        return None
+
+    def get_group_size(self):
+        '''get per-group group size from record (optional)'''
+        value = self.record.value
+        if hasattr(value, 'group_size') and value.HasField('group_size'):
+            return value.group_size
+        return None
+
+    def get_weight_compress_only(self):
+        '''get weight_compress_only flag from record (optional)'''
+        value = self.record.value
+        if hasattr(value, 'weight_compress_only') and value.HasField(
+            'weight_compress_only'
+        ):
+            return value.weight_compress_only
+        return False
+
+    def adjust_per_group_factors(self, scale_w_array, offset_w_array, shift_n_array):
+        '''Reshape per-group scale/offset/shift to [channel, num_groups].
+
+        ``group_size`` must be present for a PER_GROUP record; the flattened
+        factor length must be divisible by the output-channel length.
+        '''
+        group_size = self.get_group_size()
+        if not group_size:
+            raise RuntimeError(
+                'PER_GROUP record "{}" is missing group_size.'.format(self.get_key())
+            )
+        channel_length = self.get_possible_length(channel_wise=True)[1]
+        if channel_length <= 0 or scale_w_array.size % channel_length != 0:
+            raise RuntimeError(
+                'per-group scale_w length {} is not divisible by channel '
+                'length {} in layer {}.'.format(
+                    scale_w_array.size, channel_length, self.get_key()
+                )
+            )
+        num_groups = scale_w_array.size // channel_length
+        shape_expect = [channel_length, num_groups]
+        if not shift_n_array.size:
+            shift_n_array = np.zeros(scale_w_array.size, dtype=np.int8)
+        if (
+            offset_w_array.size != scale_w_array.size
+            or shift_n_array.size != scale_w_array.size
+        ):
+            raise RuntimeError(
+                "scale_w's length, offset_w's length and shift_bit's length "
+                'should be equal in layer {}.'.format(self.get_key())
+            )
+        scale_w_array = np.reshape(scale_w_array, shape_expect)
+        offset_w_array = np.reshape(offset_w_array, shape_expect)
+        shift_n_array = np.reshape(shift_n_array, shape_expect)
+        return scale_w_array, offset_w_array, shift_n_array
 
     def adjust_scale_offset_shiftn(self, scale_w_array, offset_w_array, shift_n_array):
         '''

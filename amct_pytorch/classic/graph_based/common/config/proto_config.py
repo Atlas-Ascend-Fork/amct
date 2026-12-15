@@ -41,6 +41,12 @@ ACTIVATION_QUANT_PARAMS = 'activation_quant_params'
 BATCH_NUM = 'batch_num'
 CHANNEL_WISE = 'channel_wise'
 WEIGHT_QUANT_PARAMS = 'weight_quant_params'
+PER_TENSOR = 'PER_TENSOR'
+PER_CHANNEL = 'PER_CHANNEL'
+PER_GROUP = 'PER_GROUP'
+QUANT_STRATEGY = 'quant_strategy'
+GROUP_SIZE = 'group_size'
+WEIGHT_COMPRESS_ONLY = 'weight_compress_only'
 
 
 ProtoConfRet = namedtuple(
@@ -60,6 +66,20 @@ class ProtoDataType(IntEnum):
 class FakequantPrecisionMode(Enum):
     DEFAULT = 0
     FORCE_FP16_QUANT = 1
+
+
+@unique
+class QuantStrategy(IntEnum):
+    PER_TENSOR = 1
+    PER_CHANNEL = 2
+    PER_GROUP = 3
+
+
+QUANT_STRATEGY_NAMES = {
+    QuantStrategy.PER_TENSOR: PER_TENSOR,
+    QuantStrategy.PER_CHANNEL: PER_CHANNEL,
+    QuantStrategy.PER_GROUP: PER_GROUP,
+}
 
 
 class ProtoConfig:  # pylint: disable=too-many-instance-attributes, too-few-public-methods
@@ -313,11 +333,46 @@ class ProtoConfig:  # pylint: disable=too-many-instance-attributes, too-few-publ
                 'quant_bits'
             ):
                 weight_params['num_bits'] = arq_quantize.quant_bits
+            if hasattr(arq_quantize, 'quant_strategy') and arq_quantize.HasField(
+                QUANT_STRATEGY
+            ):
+                strategy = QUANT_STRATEGY_NAMES.get(arq_quantize.quant_strategy)
+                if strategy is None:
+                    raise ValueError(
+                        'Not support weight quant strategy of {}.'.format(
+                            arq_quantize.quant_strategy
+                        )
+                    )
+                weight_params[QUANT_STRATEGY] = strategy
+            if hasattr(arq_quantize, 'group_size') and arq_quantize.HasField(
+                GROUP_SIZE
+            ):
+                weight_params[GROUP_SIZE] = arq_quantize.group_size
         elif hasattr(config, 'ada_quantize') and config.HasField('ada_quantize'):
             weight_params['wts_algo'] = 'ada_quantize'
             self._get_ada_quantize(config.ada_quantize, weight_params)
         layer_config[ACTIVATION_QUANT_PARAMS] = act_params
         layer_config[WEIGHT_QUANT_PARAMS] = weight_params
+
+        weight_compress_only = bool(
+            hasattr(config, WEIGHT_COMPRESS_ONLY)
+            and config.HasField(WEIGHT_COMPRESS_ONLY)
+            and config.weight_compress_only
+        )
+        if weight_compress_only:
+            layer_config[WEIGHT_COMPRESS_ONLY] = True
+        self._check_weight_quant_strategy_config(weight_params, weight_compress_only)
+        strategy = weight_params.get(QUANT_STRATEGY)
+        if strategy == PER_TENSOR:
+            # PER_TENSOR must explicitly turn off channel_wise after the
+            # mutual-exclusion check so the layer-type default does not
+            # silently make it per-channel.
+            weight_params[CHANNEL_WISE] = False
+        elif strategy == PER_CHANNEL:
+            # PER_CHANNEL must explicitly turn on channel_wise; e.g. Linear
+            # defaults channel_wise to False, which would otherwise degrade
+            # an explicit PER_CHANNEL request to per-tensor.
+            weight_params[CHANNEL_WISE] = True
 
         if hasattr(config, 'dmq_balancer') and config.HasField('dmq_balancer'):
             migration_strength = proto_float_to_python_float(
@@ -326,6 +381,41 @@ class ProtoConfig:  # pylint: disable=too-many-instance-attributes, too-few-publ
             layer_config['dmq_balancer_param'] = migration_strength
 
         return layer_config
+
+    @staticmethod
+    def _check_weight_quant_strategy_config(weight_params, weight_compress_only):
+        """Validate the combination of quant_strategy / group_size.
+
+        Mirrors the ONNX implementation so that both frontends share the same
+        configuration contract:
+          * quant_strategy and channel_wise cannot be configured together;
+          * group_size is only valid with PER_GROUP and weight num_bits 4/8;
+          * weight_compress_only + INT4 only supports PER_GROUP.
+        """
+        strategy = weight_params.get(QUANT_STRATEGY)
+        group_size = weight_params.get(GROUP_SIZE)
+        num_bits = weight_params.get('num_bits', 8)
+        if strategy is not None and weight_params.get(CHANNEL_WISE) is not None:
+            raise ValueError(
+                'quant_strategy and channel_wise can not be set at the same time.'
+            )
+        if strategy == PER_GROUP and group_size is None:
+            raise ValueError(
+                'quant_strategy PER_GROUP requires group_size, but it is not '
+                'configured.'
+            )
+        if group_size is not None and strategy != PER_GROUP:
+            raise ValueError(
+                'group_size can only be set when quant_strategy is PER_GROUP.'
+            )
+        if group_size is not None and num_bits not in (4, 8):
+            raise ValueError(
+                'group_size is not supported for weight num_bits {}.'.format(num_bits)
+            )
+        if weight_compress_only and num_bits == 4 and strategy != PER_GROUP:
+            raise ValueError(
+                'weight_compress_only with weight num_bits 4 only supports PER_GROUP.'
+            )
 
     def _get_common_config(self):
         if self.proto_config.HasField('common_config'):

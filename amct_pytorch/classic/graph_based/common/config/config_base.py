@@ -49,6 +49,9 @@ from .field import WgtQuantParamsField
 from .field import WtsAlgoField
 from .field import ActAlgoField
 from .field import ChannelWiseField
+from .field import WeightQuantStrategyField
+from .field import GroupSizeField
+from .field import WeightCompressOnlyField
 from .field import NumOfBinsField
 from .field import TensorQuantizeField
 from .field import LayerNameField
@@ -103,6 +106,27 @@ def _collect_weight_only_layers(config):
     ]
 
 
+def _collect_weight_compress_only_layers(config):
+    """Layers explicitly marked as weight_compress_only (A16W4 style).
+
+    These layers keep the activation unquantized even if an activation
+    algorithm is present in common_config, so they must be treated as
+    weight-only for default filling and deploy dispatch."""
+    return [
+        layer
+        for layer, layer_config in config.items()
+        if isinstance(layer_config, dict) and layer_config.get('weight_compress_only')
+    ]
+
+
+def _apply_weight_compress_only(config, weight_compress_only_layers):
+    """Drop the activation section of weight_compress_only layers so the
+    activation stays float through calibration and deploy."""
+    for layer in weight_compress_only_layers:
+        if layer in config:
+            config[layer][ACTIVATION_QUANT_PARAMS] = OrderedDict()
+
+
 def _check_weight_only_layer_types(graph, config, weight_only_layers):
     """Reject weight-only when the layer cannot reach the fp16fixed
     weight-only deploy path. Two guards:
@@ -138,6 +162,11 @@ def _check_weight_only_layer_types(graph, config, weight_only_layers):
     sv_weight_only_layers = []
     for layer in weight_only_layers:
         if (config.get(layer) or {}).get('dmq_balancer_param'):
+            continue
+        if (config.get(layer) or {}).get('weight_compress_only'):
+            # A16W4 per-group deploys through AscendAntiQuantV2, not the
+            # fp16fixed shift value path; it needs neither the shift value
+            # search nor FIXED_SHIFT_VALUE_TYPES membership.
             continue
         module = module_dict.get(layer)
         if module is not None and not hasattr(module, 'weight'):
@@ -241,10 +270,17 @@ class ConfigBase:
         for item in quant_config:
             if isinstance(quant_config.get(item), dict):
                 # weight-only (no act algo configured): the activation is
-                # carried unquantized, no global act params to inject
+                # carried unquantized, no global act params to inject.
+                # Still propagate weight_offset so A16W4 per-group can use
+                # an asymmetric weight quantizer when requested.
                 if (quant_config.get(item).get(ACTIVATION_QUANT_PARAMS) or {}).get(
                     'act_algo'
                 ) is None:
+                    weight_config = quant_config.get(item).get("weight_quant_params")
+                    if weight_config is not None:
+                        weight_config["with_offset"] = quant_config.get(
+                            "weight_offset", False
+                        )
                     continue
                 # 1. adjust act_quant_params
                 # 1.1 split search_range
@@ -278,6 +314,14 @@ class ConfigBase:
                 # 2. adjust weight_quant_params
                 weight_config = quant_config.get(item).get("weight_quant_params")
                 weight_config["with_offset"] = quant_config.get("weight_offset", False)
+                if weight_config.get('quant_strategy') == 'PER_GROUP' and not (
+                    quant_config.get(item).get('weight_compress_only')
+                ):
+                    # A8W8/A8W4 per-group only supports symmetric activation
+                    # and weight quantization (same as the ONNX implementation).
+                    weight_config['with_offset'] = False
+                    act_config['with_offset'] = False
+                    act_config[ASYMMETRIC] = False
                 if num_bits is not None:
                     weight_config["num_bits"] = num_bits
                 if wts_algo is not None:
@@ -344,8 +388,14 @@ class ConfigBase:
                 config[item] = copy.deepcopy(common_config)
         weight_only_layers = _collect_weight_only_layers(config)
         self.root.fill_default(config)
+        weight_compress_only_layers = _collect_weight_compress_only_layers(config)
+        _apply_weight_compress_only(config, weight_compress_only_layers)
+        weight_only_layers = list(
+            dict.fromkeys(weight_only_layers + weight_compress_only_layers)
+        )
         _clear_weight_only_act_defaults(config, weight_only_layers)
         _check_weight_only_layer_types(graph, config, weight_only_layers)
+        self.check_per_group_quant_layers(graph, config, supported_layers)
 
         if common_config.get('dmq_balancer_param'):
             self.check_common_config_dmq_layers(graph)
@@ -447,6 +497,37 @@ class ConfigBase:
             )
 
         return [layer for layer in quant_layers if layer not in skipped_layers]
+
+    def check_per_group_quant_layers(self, graph, config, supported_layers):
+        '''PER_GROUP is only supported on Linear (deploy Gemm/MatMul).
+
+        Per the design, applying PER_GROUP to other quantizable layer types
+        must fail loudly with the offending layer names instead of silently
+        falling back to per-channel/per-tensor.
+        '''
+        per_group_supported = ('Linear', 'Gemm', 'MatMul')
+        layer_type = self.graph_querier.get_name_type_dict(graph)
+        invalid_layers = []
+        missing_group_size = []
+        for layer in supported_layers:
+            layer_cfg = config.get(layer) or {}
+            wts_param = layer_cfg.get(WEIGHT_QUANT_PARAMS) or {}
+            if wts_param.get('quant_strategy') != 'PER_GROUP':
+                continue
+            if wts_param.get('group_size') is None:
+                missing_group_size.append(layer)
+            if layer_type.get(layer) not in per_group_supported:
+                invalid_layers.append('{}[{}]'.format(layer, layer_type.get(layer)))
+        if missing_group_size:
+            raise ValueError(
+                'PER_GROUP quantization requires group_size, but it is not '
+                'configured for layers: {}.'.format(', '.join(missing_group_size))
+            )
+        if invalid_layers:
+            raise ValueError(
+                'PER_GROUP quantization only supports Linear/Gemm/MatMul, '
+                'but got unsupported layers: {}.'.format(', '.join(invalid_layers))
+            )
 
     def check_and_down_grade_winograd_num_bits(self, graph, config, supported_layers):
         '''check quant num bits and turn it into 8 if it not support int6 int7 quant'''
@@ -705,8 +786,14 @@ class ConfigBase:
         self.root.check(None, quant_config)
         weight_only_layers = _collect_weight_only_layers(quant_config)
         self.root.fill_default(quant_config)
+        weight_compress_only_layers = _collect_weight_compress_only_layers(quant_config)
+        _apply_weight_compress_only(quant_config, weight_compress_only_layers)
+        weight_only_layers = list(
+            dict.fromkeys(weight_only_layers + weight_compress_only_layers)
+        )
         _clear_weight_only_act_defaults(quant_config, weight_only_layers)
         _check_weight_only_layer_types(graph, quant_config, weight_only_layers)
+        self.check_per_group_quant_layers(graph, quant_config, quant_layers)
 
         # With enable_shift_value set to 'all', the FIXED_SHIFT_VALUE_TYPES
         # layers are forced onto the FP16 path: they are dropped from the
@@ -757,6 +844,7 @@ class ConfigBase:
         layer_plh = root.add_placeholder(LayerPlhField(capacity))
         layer_plh.add_child('quant_enable', QuantEnableField(capacity))
         layer_plh.add_child('dmq_balancer_param', DMQBalancerParamField(capacity))
+        layer_plh.add_child('weight_compress_only', WeightCompressOnlyField(capacity))
         self._add_act_param(layer_plh, capacity)
 
         wgt_param = layer_plh.add_child(
@@ -766,6 +854,8 @@ class ConfigBase:
         wgt_param.add_child('num_bits', WtsNumBitsField(capacity))
         self._add_wts_param(wgt_param, capacity)
         wgt_param.add_child('channel_wise', ChannelWiseField(capacity))
+        wgt_param.add_child('quant_strategy', WeightQuantStrategyField(capacity))
+        wgt_param.add_child('group_size', GroupSizeField(capacity))
         wgt_param.add_child('wts_algo', WtsAlgoField(capacity))
 
         if capacity.is_enable('TENSOR_QUANTIZE'):
@@ -871,6 +961,10 @@ class ConfigBase:
             graph
         )
         for item in supported_layers:
+            if not config.get(item).get(ACTIVATION_QUANT_PARAMS):
+                # weight-only layer: activation stays unquantized, do not
+                # re-inject activation defaults here.
+                continue
             if item in symmetric_limit_layers:
                 config.get(item).get(ACTIVATION_QUANT_PARAMS)[ASYMMETRIC] = False
                 LOGGER.logi(

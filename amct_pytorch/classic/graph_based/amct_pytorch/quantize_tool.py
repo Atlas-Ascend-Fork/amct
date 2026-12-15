@@ -739,6 +739,7 @@ def _generate_model(graph, records, save_path):
     optimizer.add_pass(opt.ApplyDMQBalancerPass(quant_records))
     optimizer.add_pass(opt.InsertQuantPass(quant_records))
     optimizer.add_pass(opt.InsertWeightQuantPass(quant_records))
+    optimizer.add_pass(opt.DecomposeGemmPerGroupPass(quant_records))
     optimizer.add_pass(opt.InsertDequantPass(quant_records))
     optimizer.add_pass(opt.MultQuantOptimizerPass(quant_records))
     optimizer.add_pass(opt.InsertBiasQuantPass(quant_records))
@@ -752,6 +753,9 @@ def _generate_model(graph, records, save_path):
     deploy_optimizer = opt.GraphOptimizer()
     deploy_optimizer.add_pass(opt.ReplaceRNNPass(quant_records))
     deploy_optimizer.add_pass(opt.WriteShiftValueAttrPass(shift_records))
+    deploy_optimizer.add_pass(opt.SetMatMulGroupSizePass(quant_records))
+    deploy_optimizer.add_pass(opt.ConvertAntiQuantOffsetForDeployPass())
+    deploy_optimizer.add_pass(opt.RenamePerGroupDequantPass())
     deploy_optimizer.do_optimizer(graph)
     deploy_file = generate_onnx_file_name(save_dir, save_prefix, 'Deploy')
     save_onnx_model(graph, deploy_file, 'Deploy', None, ['op_data_type'])
@@ -761,6 +765,7 @@ def _generate_model(graph, records, save_path):
     optimizer.add_pass(opt.InsertRNNFakeQuantPass(quant_records))
     optimizer.add_pass(opt.ReplaceQuantPass(quant_records))
     optimizer.add_pass(opt.WeightFakequantPass(quant_records))
+    optimizer.add_pass(opt.UpdatePerGroupDequantParamPass(quant_records))
     optimizer.add_pass(opt.ReplaceDequantPass(quant_records))
     optimizer.add_pass(opt.ReplaceAntiQuantPass(quant_records))
     optimizer.add_pass(opt.ReplaceBiasQuantPass(quant_records))
@@ -769,17 +774,21 @@ def _generate_model(graph, records, save_path):
     save_onnx_model(graph_copy, fakequant_file, 'Fakequant', None, ['op_data_type'])
 
 
-def inner_generate_fakequant_module(graph, model, records, numbits):
-    """generate the fake quant pytorch module"""
+def inner_generate_fakequant_module(graph, model, records, act_bits, wts_bits):
+    """generate the fake quant pytorch module.
+
+    ``act_bits`` drives activation FakeQuant (Insert*Pass); ``wts_bits`` drives
+    weight fakequant (WeightFakequantModulePass), so A8W4 (8/4) is supported.
+    """
     optimizer = opt.ModelOptimizer()
     if Configuration().get_fusion_switch():
         optimizer.add_pass(opt.ConvBnFusionPass(Configuration))
-    optimizer.add_pass(opt.InsertFakequantConvPass(records, numbits))
-    optimizer.add_pass(opt.InsertFakequantConvTransposePass(records, numbits))
-    optimizer.add_pass(opt.InsertFakequantLinearPass(records, numbits))
-    optimizer.add_pass(opt.InsertFakequantAvgPool2dPass(records, numbits))
-    optimizer.add_pass(opt.WeightFakequantModulePass(records, numbits))
-    optimizer.add_pass(opt.BiasFakequantModulePass(records, numbits))
+    optimizer.add_pass(opt.InsertFakequantConvPass(records, act_bits))
+    optimizer.add_pass(opt.InsertFakequantConvTransposePass(records, act_bits))
+    optimizer.add_pass(opt.InsertFakequantLinearPass(records, act_bits))
+    optimizer.add_pass(opt.InsertFakequantAvgPool2dPass(records, act_bits))
+    optimizer.add_pass(opt.WeightFakequantModulePass(records, wts_bits))
+    optimizer.add_pass(opt.BiasFakequantModulePass(records, wts_bits))
     optimizer.do_optimizer(model=model, graph=graph)
     return model
 
@@ -829,16 +838,19 @@ def generate_fakequant_module(
 
     # For AMC Feature, each layer can be same dst_type.
     # optimize code follow up.
-    numbits = fetch_num_bits()
+    act_bits, wts_bits = fetch_num_bits()
 
-    model = inner_generate_fakequant_module(graph, model, records, numbits)
+    model = inner_generate_fakequant_module(graph, model, records, act_bits, wts_bits)
 
     return model
 
 
 def fetch_num_bits():
     """
-    Function: fetch num bits from config json.
+    Function: fetch activation and weight num bits from config json.
+
+    Activation and weight bit width are decoupled so A8W4 (activation 8,
+    weight 4) is supportable; A8W8 keeps act_bits == wts_bits.
     """
     # need to optimize, current each layer is same.
     quant_config = Configuration().get_quant_config()
@@ -848,22 +860,17 @@ def fetch_num_bits():
     for name in layer_name:
         act = quant_config[name].get('activation_quant_params') or {}
         if act.get('act_algo') is not None:
-            activation_quant_params = act
-            weight_quant_params = quant_config[name]['weight_quant_params']
-            break
-    else:
-        # all layers are weight-only: take the weight num_bits of the
-        # first layer so the weight fakequant module matches the actual
-        # weight bit width (int4/int6 stay correct instead of silently
-        # falling back to 8)
-        for name in layer_name:
+            act_bits = act.get(NUM_BITS, 8)
             wts = quant_config[name].get('weight_quant_params') or {}
-            if wts.get('num_bits') is not None:
-                return wts['num_bits']
-        return 8
-    if activation_quant_params[NUM_BITS] != weight_quant_params[NUM_BITS]:
-        raise RuntimeError('Current activation and weight num bits should be same!')
-    return activation_quant_params[NUM_BITS]
+            wts_bits = wts.get(NUM_BITS, act_bits)
+            return act_bits, wts_bits
+    # all layers are weight-only: activation is not fake-quantized; use the
+    # weight bit width for both so weight fakequant matches the real width.
+    for name in layer_name:
+        wts = quant_config[name].get('weight_quant_params') or {}
+        if wts.get(NUM_BITS) is not None:
+            return wts[NUM_BITS], wts[NUM_BITS]
+    return 8, 8
 
 
 def inner_fuse_bn(

@@ -70,7 +70,12 @@ class InsertFakequantLinearPass(BaseModuleFusionPass):
         model_helper = ModuleHelper(model)
         parent_module = model_helper.get_parent_module(object_name)
         quant_params = self.records[object_name]
-        quant_params['channel_wise'] = len(quant_params['weight_scale'].flatten()) > 1
+        # per-group is served by FakeQuantizedLinear's grouped partial-sum path;
+        # channel_wise only applies to per-tensor/per-channel granularity.
+        if quant_params.get('quantization_strategy') != 'PER_GROUP':
+            quant_params['channel_wise'] = (
+                len(quant_params['weight_scale'].flatten()) > 1
+            )
 
         # Step2: fake quant
         fakequant_linear_module = FakeQuantizedLinear(

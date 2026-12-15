@@ -21,6 +21,8 @@ from enum import Enum, unique
 
 from ..utils.util import find_repeated_items
 from ..utils.util import check_no_repeated
+from ..utils.vars_util import GROUP_SIZE_ALIGNMENT
+from ..utils.vars_util import GROUP_SIZE_MIN
 from ...utils.log import LOGGER  # pylint: disable=relative-beyond-top-level
 
 # default parameters for quant config
@@ -35,6 +37,10 @@ SKIP_FUSION_LAYERS = []
 DEFAULT_NUM_BITS = 8
 ACT_SUPPORT_NUM_BITS = [4, 8, 16]
 WTS_SUPPORT_NUM_BITS = [4, 6, 7, 8]
+PER_TENSOR = 'PER_TENSOR'
+PER_CHANNEL = 'PER_CHANNEL'
+PER_GROUP = 'PER_GROUP'
+WTS_QUANT_STRATEGY = [PER_TENSOR, PER_CHANNEL, PER_GROUP]
 
 # layer's activation quant parameters
 MAX_PERCENTILE = 0.999999
@@ -734,7 +740,7 @@ class WgtQuantParamsField(ContainerField):
     @staticmethod
     def _check_params(config):
         param_map = {
-            "arq_quantize": ['channel_wise'],
+            "arq_quantize": ['channel_wise', 'quant_strategy', 'group_size'],
             "ada_quantize": [
                 'num_iteration',
                 'reg_param',
@@ -792,6 +798,44 @@ class ChannelWiseField(LeafField):
                     name, layer_type[layer_name]
                 )
             )
+
+
+class WeightQuantStrategyField(LeafField):
+    '''an object for weight quant strategy field'''
+
+    def has_default(self):
+        return False
+
+    def check(self, name, value):
+        _check_type(name, value, str)
+        if value not in WTS_QUANT_STRATEGY:
+            raise ValueError("{} must be in {}".format(name, WTS_QUANT_STRATEGY))
+
+
+class GroupSizeField(LeafField):
+    '''an object for per-group group_size field'''
+
+    def has_default(self):
+        return False
+
+    def check(self, name, value):
+        _check_type(name, value, int)
+        if value < GROUP_SIZE_MIN or value % GROUP_SIZE_ALIGNMENT != 0:
+            raise ValueError(
+                "{} must be aligned to {} and not less than {}, but got {}".format(
+                    name, GROUP_SIZE_ALIGNMENT, GROUP_SIZE_MIN, value
+                )
+            )
+
+
+class WeightCompressOnlyField(LeafField):
+    '''an object for weight_compress_only field'''
+
+    def has_default(self):
+        return False
+
+    def check(self, name, value):
+        _check_type(name, value, bool)
 
 
 class WtsAlgoField(LeafField):

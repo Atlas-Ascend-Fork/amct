@@ -23,6 +23,16 @@ from ...amct_pytorch.configuration.configuration import Configuration
 from ...amct_pytorch.optimizer.base_module_fusion_pass import BaseModuleFusionPass
 from ...amct_pytorch.proto import scale_offset_record_pb2
 from ...amct_pytorch.custom_op.arq.arq import weight_cali_tensor
+from ...amct_pytorch.custom_op.arq.per_group_quant import is_per_group
+from ...amct_pytorch.custom_op.arq.per_group_quant import (
+    per_group_weight_calibration_torch,
+)
+from ...amct_pytorch.custom_op.arq.per_group_quant import (
+    per_group_weights_quantize_torch,
+)
+from ...amct_pytorch.custom_op.arq.per_group_quant import (
+    per_group_weights_dequantize_torch,
+)
 
 from ...amct_pytorch.common.utils.record_file_operator import (
     record_weights_scale_offset,
@@ -398,7 +408,39 @@ class WeightsCalibrationPass(BaseModuleFusionPass):
             data_tensor = adjust_deconv_weight_shape(group, data_tensor)
         scale = [1.0]
         offset = [0]
-        if wts_param.get('wts_algo') == 'arq_quantize':
+        per_group_record = {}
+        if is_per_group(wts_param):
+            layer_config = self.conf.get_layer_config(object_node.name) or {}
+            weight_compress_only = bool(layer_config.get('weight_compress_only'))
+            with_offset = bool(wts_param.get('with_offset', False))
+            if not weight_compress_only:
+                # A8W8/A8W4 per-group only supports symmetric quantization.
+                with_offset = False
+            # Torch vectorized per-group calibration (device agnostic; no
+            # numpy round trip), so it also runs on NPU/GPU tensors.
+            weight_t = data_tensor.detach()
+            num_bits = wts_param.get('num_bits')
+            group_size = wts_param.get('group_size')
+            scale_t, offset_t = per_group_weight_calibration_torch(
+                weight_t, num_bits, group_size, with_offset=with_offset
+            )
+            quantized_t = per_group_weights_quantize_torch(
+                weight_t, scale_t, offset_t, num_bits, group_size
+            )
+            dequantized_t = per_group_weights_dequantize_torch(
+                quantized_t, scale_t, offset_t, group_size
+            )
+            calied_weight = dequantized_t.to(dtype=data_tensor.dtype).to(
+                device=data_tensor.device
+            )
+            scale = scale_t.detach().cpu().reshape(-1).tolist()
+            offset = offset_t.detach().cpu().reshape(-1).tolist()
+            per_group_record = {
+                'group_size': group_size,
+                'quantization_strategy': 'PER_GROUP',
+                'weight_compress_only': weight_compress_only,
+            }
+        elif wts_param.get('wts_algo') == 'arq_quantize':
             scale, offset, calied_weight = weight_cali_tensor(data_tensor, wts_param)
         elif wts_param.get('wts_algo') == 'ada_quantize':
             if tensor_balance_factor is not None:
@@ -429,6 +471,13 @@ class WeightsCalibrationPass(BaseModuleFusionPass):
 
         # save the quantize information
         record_weights_scale_offset(
-            self.records, object_node.name, scale, offset, wts_param.get("num_bits")
+            self.records,
+            object_node.name,
+            scale,
+            offset,
+            wts_param.get("num_bits"),
+            group_size=per_group_record.get('group_size'),
+            quantization_strategy=per_group_record.get('quantization_strategy'),
+            weight_compress_only=per_group_record.get('weight_compress_only'),
         )
         return calied_weight

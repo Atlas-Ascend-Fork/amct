@@ -68,6 +68,12 @@ class BiasFakequantModulePass(BaseModuleFusionPass):
                 None, the graph will be modified.
         Return: None
         """
+        record = self.records.get(object_name)
+        if record.get('quantization_strategy') == 'PER_GROUP':
+            # per-group dequant scale varies along K, so a single int32
+            # pre-scaled bias cannot represent it; keep bias float and add it
+            # after the grouped dequantization in FakeQuantizedLinear.forward.
+            return
         bias_np = object_module.sub_module.bias.cpu().detach().numpy()
         bias_shape = bias_np.shape
         int32_bias = InsertBiasQuantPass.quant_bias(

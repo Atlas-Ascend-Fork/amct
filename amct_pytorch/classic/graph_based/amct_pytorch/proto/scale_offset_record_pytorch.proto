@@ -32,7 +32,10 @@ message SingleLayerRecord {
     optional int32 offset_h = 22;
     repeated float scale_r = 23;
     repeated int32 offset_r = 24;
+    optional bool weight_compress_only = 36 [default = false];
     optional int32 fixed_shift_value = 37;
+    optional uint32 group_size = 38;
+    optional string quantization_strategy = 41;
 }
 
 message SingleLayerKVCacheRecord {

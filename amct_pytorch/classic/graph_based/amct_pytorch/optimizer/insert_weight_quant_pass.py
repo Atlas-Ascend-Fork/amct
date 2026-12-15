@@ -19,6 +19,9 @@ import numpy as np
 
 from ...amct_pytorch.optimizer.base_fusion_pass import BaseFusionPass
 from ...amct_pytorch.custom_op.arq.arq import weight_quant_np
+from ...amct_pytorch.custom_op.arq.per_group_quant import (
+    per_group_weights_quantize_np,
+)
 from ...amct_pytorch.common.utils.onnx_node_util import AttributeProtoHelper
 from ...amct_pytorch.utils.onnx_initializer_util import TensorProtoHelper
 from ...amct_pytorch.utils.quant_node import QuantOpInfo
@@ -97,7 +100,15 @@ class InsertWeightQuantPass(BaseFusionPass):
             weight = np.moveaxis(weight, weight_quant_axis, 0)
         scale_w = self.records.get(object_node.name).get('weight_scale')
         offset_w = self.records.get(object_node.name).get('weight_offset')
-        quant_weight = weight_quant_np(weight, scale_w, offset_w, num_bits)
+        record = self.records.get(object_node.name)
+        if record.get('quantization_strategy') == 'PER_GROUP':
+            group_size = record.get('group_size')
+            flat_weight = weight.reshape(weight.shape[0], -1)
+            quant_weight = per_group_weights_quantize_np(
+                flat_weight, scale_w, offset_w, num_bits, group_size
+            ).reshape(weight.shape)
+        else:
+            quant_weight = weight_quant_np(weight, scale_w, offset_w, num_bits)
         if weight_quant_axis != 0:
             quant_weight = np.moveaxis(quant_weight, 0, weight_quant_axis)
         if object_node.type == 'ConvTranspose':

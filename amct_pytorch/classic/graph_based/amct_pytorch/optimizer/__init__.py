@@ -28,6 +28,11 @@ __all__ = [
     'DeleteIsolatedNodePass',
     'DeleteLinearAddPass',
     'GemmTransBOptimizePass',
+    'DecomposeGemmPerGroupPass',
+    'SetMatMulGroupSizePass',
+    'RenamePerGroupDequantPass',
+    'ConvertAntiQuantOffsetForDeployPass',
+    'UpdatePerGroupDequantParamPass',
     'GraphOptimizer',
     'InsertCaliQuantPass',
     'InsertShiftCalibrationModulePass',
@@ -123,6 +128,13 @@ from .delete_linear_add_pass import DeleteLinearAddPass
 from .delete_resize_pass import DeleteResizePass
 from .delete_isolated_node_pass import DeleteIsolatedNodePass
 from .gemm_transb_optimize_pass import GemmTransBOptimizePass
+from .decompose_gemm_per_group_pass import DecomposeGemmPerGroupPass
+from .set_matmul_group_size_pass import SetMatMulGroupSizePass
+from .rename_per_group_dequant_pass import RenamePerGroupDequantPass
+from .convert_anti_quant_offset_for_deploy_pass import (
+    ConvertAntiQuantOffsetForDeployPass,
+)
+from .update_per_group_dequant_param_pass import UpdatePerGroupDequantParamPass
 from .graph_optimizer import GraphOptimizer
 from .insert_cali_quant import InsertCaliQuantPass
 from .insert_shift_calibration_module_pass import InsertShiftCalibrationModulePass

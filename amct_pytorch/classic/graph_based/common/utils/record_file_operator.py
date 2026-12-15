@@ -43,8 +43,41 @@ def dst_type_generator(num_bits, support_scope):
         )
 
 
+def _set_weight_record_attrs(
+    record_value,
+    num_bits,
+    scale_r,
+    offset_r,
+    group_size=None,
+    quantization_strategy=None,
+    weight_compress_only=None,
+):
+    """Write optional weight-quant metadata into a SingleLayerRecord."""
+    if num_bits is not None:
+        record_value.wts_type = dst_type_generator(num_bits, WTS_SUPPORT_NUM_BITS)
+    if scale_r is not None:
+        record_value.scale_r[:] = scale_r
+    if offset_r is not None:
+        record_value.offset_r[:] = offset_r
+    if group_size is not None:
+        record_value.group_size = group_size
+    if quantization_strategy is not None:
+        record_value.quantization_strategy = quantization_strategy
+    if weight_compress_only is not None:
+        record_value.weight_compress_only = weight_compress_only
+
+
 def record_weights_scale_offset(
-    records, layer_name, scale, offset, num_bits=None, scale_r=None, offset_r=None
+    records,
+    layer_name,
+    scale,
+    offset,
+    num_bits=None,
+    scale_r=None,
+    offset_r=None,
+    group_size=None,
+    quantization_strategy=None,
+    weight_compress_only=None,
 ):
     """
     Function: Write scale_w and offset_w to record file
@@ -52,6 +85,9 @@ def record_weights_scale_offset(
                 layer_name: layer name of scale_w, offset_w
                 scale: vector of scale_w
                 offset: vector of offset_w
+                group_size: per-group group size (only for PER_GROUP)
+                quantization_strategy: PER_TENSOR/PER_CHANNEL/PER_GROUP
+                weight_compress_only: whether the layer is A16W4 weight-only
     Return: None
     """
     done_flag = False
@@ -60,14 +96,15 @@ def record_weights_scale_offset(
         if record.key == layer_name:
             record.value.scale_w[:] = scale
             record.value.offset_w[:] = offset
-            if num_bits is not None:
-                record.value.wts_type = dst_type_generator(
-                    num_bits, WTS_SUPPORT_NUM_BITS
-                )
-            if scale_r is not None:
-                record.value.scale_r[:] = scale_r
-            if offset_r is not None:
-                record.value.offset_r[:] = offset_r
+            _set_weight_record_attrs(
+                record.value,
+                num_bits,
+                scale_r,
+                offset_r,
+                group_size,
+                quantization_strategy,
+                weight_compress_only,
+            )
             done_flag = True
             break
     if not done_flag:
@@ -75,12 +112,15 @@ def record_weights_scale_offset(
         record.key = layer_name
         record.value.scale_w[:] = scale
         record.value.offset_w[:] = offset
-        if num_bits is not None:
-            record.value.wts_type = dst_type_generator(num_bits, WTS_SUPPORT_NUM_BITS)
-        if scale_r is not None:
-            record.value.scale_r[:] = scale_r
-        if offset_r is not None:
-            record.value.offset_r[:] = offset_r
+        _set_weight_record_attrs(
+            record.value,
+            num_bits,
+            scale_r,
+            offset_r,
+            group_size,
+            quantization_strategy,
+            weight_compress_only,
+        )
 
 
 def record_recurrence_weights_scale_offset(records, layer_name, scale, offset):
@@ -555,7 +595,16 @@ class ScaleOffsetRecordHelper:
                 return record.value
         return None
 
-    def record_weights_scale_offset(self, key, scale, offset, dst_type=None):
+    def record_weights_scale_offset(
+        self,
+        key,
+        scale,
+        offset,
+        dst_type=None,
+        group_size=None,
+        quantization_strategy=None,
+        weight_compress_only=None,
+    ):
         """
         Record scale and offset of the layer's weight.
 
@@ -564,6 +613,9 @@ class ScaleOffsetRecordHelper:
             scale (list): a list of scale value.
             offset (list): a list of offset value.
             dst_type (str): the weight type
+            group_size (int): per-group group size
+            quantization_strategy (str): PER_TENSOR/PER_CHANNEL/PER_GROUP
+            weight_compress_only (bool): whether the layer is A16W4 weight-only
         """
         done_flag = False
         for record in self.records.record:
@@ -572,6 +624,12 @@ class ScaleOffsetRecordHelper:
                 record.value.offset_w[:] = offset
                 if dst_type is not None:
                     record.value.wts_type = dst_type
+                if group_size is not None:
+                    record.value.group_size = group_size
+                if quantization_strategy is not None:
+                    record.value.quantization_strategy = quantization_strategy
+                if weight_compress_only is not None:
+                    record.value.weight_compress_only = weight_compress_only
                 done_flag = True
                 break
         if not done_flag:
@@ -581,6 +639,12 @@ class ScaleOffsetRecordHelper:
             record.value.offset_w[:] = offset
             if dst_type is not None:
                 record.value.wts_type = dst_type
+            if group_size is not None:
+                record.value.group_size = group_size
+            if quantization_strategy is not None:
+                record.value.quantization_strategy = quantization_strategy
+            if weight_compress_only is not None:
+                record.value.weight_compress_only = weight_compress_only
 
     def record_recurrence_weights_scale_offset(self, key, scale, offset):
         """

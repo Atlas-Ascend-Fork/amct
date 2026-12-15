@@ -22,6 +22,9 @@ from torch.nn.parameter import Parameter  # pylint: disable=E0401
 
 from ...amct_pytorch.optimizer.base_module_fusion_pass import BaseModuleFusionPass
 from ...amct_pytorch.custom_op.arq.arq import weight_quant_np
+from ...amct_pytorch.custom_op.arq.per_group_quant import (
+    per_group_weights_quantize_np,
+)
 from ...amct_pytorch.custom_op.fake_quant import FAKE_MODULES
 from ...amct_pytorch.custom_op.fake_quant import FAKE_CONV_TRANSPOSE
 from ...amct_pytorch.custom_op.fake_quant import FAKE_CONV
@@ -74,8 +77,35 @@ class WeightFakequantModulePass(BaseModuleFusionPass):
         Return: None
         """
         weight_np = object_module.sub_module.weight.cpu().detach().numpy()
-        weight_offset = self.records.get(object_name).get('weight_offset')
         ori_weight_shape = weight_np.shape
+        record = self.records.get(object_name)
+        if record.get('quantization_strategy') == 'PER_GROUP':
+            # per-group: quantize along K with [N, S] scale; symmetric offset=0
+            # (A8W8/A8W4), so the codes already equal q and no offset subtract.
+            weight_scale = np.asarray(record.get('weight_scale'), dtype=np.float32)
+            weight_offset = np.asarray(record.get('weight_offset'), dtype=np.int32)
+            num_channels = weight_np.shape[0]
+            if weight_scale.ndim == 1:
+                weight_scale = weight_scale.reshape(num_channels, -1)
+            if weight_offset.ndim == 1 and weight_offset.size == weight_scale.size:
+                weight_offset = weight_offset.reshape(num_channels, -1)
+            group_size = int(record.get('group_size') or 0)
+            int8_weight = per_group_weights_quantize_np(
+                weight_np, weight_scale, weight_offset, self.num_bits, group_size
+            )
+            int9_weight = int8_weight.astype(np.float32).reshape(ori_weight_shape)
+            object_module.sub_module.weight = Parameter(
+                Tensor(int9_weight).to(device=object_module.sub_module.weight.device)
+            )
+            LOGGER.logd(
+                "Fakequant per-group weight for module '{}' success!".format(
+                    object_name
+                ),
+                'WeightFakequantModulePass',
+            )
+            return
+
+        weight_offset = record.get('weight_offset')
         if type(object_module).__name__ == FAKE_CONV_TRANSPOSE:
             group = object_module.sub_module.groups
             weight_np = adjust_deconv_weight_shape(group, weight_np)

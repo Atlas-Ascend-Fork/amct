@@ -97,6 +97,16 @@ class InsertBiasQuantPass(BaseFusionPass):
             # scale
             return False
 
+        record = self.records.get(node.name)
+        if (
+            record.get('quantization_strategy') == 'PER_GROUP'
+            and not record.get('weight_compress_only')
+            and node.type == 'MatMul'
+        ):
+            # Per-group dequant scale varies along K, so the bias Add must
+            # stay float and run after the per-group dequant.
+            return False
+
         return True
 
     @staticmethod

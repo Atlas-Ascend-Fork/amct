@@ -59,7 +59,7 @@ class ReplaceDequantPass(BaseFusionPass):
         Return: True: matched
                 False: mismatch
         """
-        if node.type != 'AscendDequant':
+        if node.type not in ('AscendDequant', 'AscendDequantV2'):
             return False
 
         return True
@@ -118,10 +118,36 @@ def _get_dequant_param(graph, quantized_node, node):
     fused_quant_param = TensorProtoHelper(
         dequant_param.proto, dequant_param.model_path
     ).get_data()
-    _, deq_scale_value = _split_dequant_param(fused_quant_param)
+    if np.issubdtype(np.asarray(fused_quant_param).dtype, np.floating):
+        # AscendDequantV2 / per-group fakequant path: the second input is a plain
+        # float32 scale that UpdatePerGroupDequantParamPass already rewrote to the
+        # per-tensor activation scale (a single element). Do not reuse the
+        # per-channel dequant shape here; keep it as a broadcastable [1, 1] and
+        # validate the size explicitly instead of relying on np.reshape errors.
+        deq_scale_flat = np.asarray(fused_quant_param, dtype=np.float32).reshape(-1)
+        if deq_scale_flat.size != 1:
+            raise RuntimeError(
+                "Layer '{}': per-group fakequant dequant scale must be a single "
+                'per-tensor activation scale, but got {} elements.'.format(
+                    quantized_layer_name, deq_scale_flat.size
+                )
+            )
+        deq_scale_value = deq_scale_flat.reshape(1, 1)
+    else:
+        _, deq_scale_value = _split_dequant_param(fused_quant_param)
+        dequant_shape = QuantOpInfo.get_dequant_shape(quantized_node)
+        try:
+            deq_scale_value = np.reshape(deq_scale_value, dequant_shape)
+        except ValueError as err:
+            raise RuntimeError(
+                "Layer '{}': dequant scale has {} elements but expected shape "
+                '{}.'.format(
+                    quantized_layer_name,
+                    np.asarray(deq_scale_value).size,
+                    dequant_shape,
+                )
+            ) from err
 
-    dequant_shape = QuantOpInfo.get_dequant_shape(quantized_node)
-    deq_scale_value = np.reshape(deq_scale_value, dequant_shape)
     return add_fake_dequant(graph, quantized_layer_name, deq_scale_value)
 
 

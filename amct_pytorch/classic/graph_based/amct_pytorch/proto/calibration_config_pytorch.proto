@@ -20,6 +20,12 @@ enum FakequantPrecisionMode {
     FORCE_FP16_QUANT = 1;
 }
 
+enum QuantStrategy {
+    PER_TENSOR = 1;
+    PER_CHANNEL = 2;
+    PER_GROUP = 3;
+}
+
 message AMCTConfig {
 
     optional uint32 batch_num = 1 [default = 1];
@@ -61,11 +67,15 @@ message CalibrationConfig {
     oneof tensor_balancer {
         DMQBalancer dmq_balancer = 200;
     }
+
+    optional bool weight_compress_only = 300 [default = false];
 }
 
 message ARQuantize {
     optional bool channel_wise = 1;
     optional uint32 quant_bits = 10;
+    optional QuantStrategy quant_strategy = 20;
+    optional uint32 group_size = 21;
 }
 
 message ADAquantize {

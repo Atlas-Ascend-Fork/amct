@@ -194,7 +194,7 @@ calibration\_config\_pytorch.proto文件参数说明如[表1](#zh-cn_topic_02401
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p id="zh-cn_topic_0240188735_p382913237299"><a name="zh-cn_topic_0240188735_p382913237299"></a><a name="zh-cn_topic_0240188735_p382913237299"></a>重置的量化配置。</p>
 </td>
 </tr>
-<tr id="zh-cn_topic_0240188735_row166322283234"><td class="cellrowborder" rowspan="6" valign="top" width="11.148885111488852%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p9633152814236"><a name="zh-cn_topic_0240188735_p9633152814236"></a><a name="zh-cn_topic_0240188735_p9633152814236"></a>CalibrationConfig</p>
+<tr id="zh-cn_topic_0240188735_row166322283234"><td class="cellrowborder" rowspan="7" valign="top" width="11.148885111488852%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p9633152814236"><a name="zh-cn_topic_0240188735_p9633152814236"></a><a name="zh-cn_topic_0240188735_p9633152814236"></a>CalibrationConfig</p>
 <p id="p3120433162119"><a name="p3120433162119"></a><a name="p3120433162119"></a></p>
 </td>
 <td class="cellrowborder" valign="top" width="6.52934706529347%" headers="mcps1.2.6.1.2 "><p id="p134858254503"><a name="p134858254503"></a><a name="p134858254503"></a>-</p>
@@ -256,7 +256,8 @@ calibration\_config\_pytorch.proto文件参数说明如[表1](#zh-cn_topic_02401
 <p id="p12535171816448"><a name="p12535171816448"></a><a name="p12535171816448"></a>dmq_balancer：DMQBalancer均衡算法配置。</p>
 </td>
 </tr>
-<tr id="zh-cn_topic_0240188735_row13931454162310"><td class="cellrowborder" rowspan="3" valign="top" width="11.148885111488852%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p133932548230"><a name="zh-cn_topic_0240188735_p133932548230"></a><a name="zh-cn_topic_0240188735_p133932548230"></a>ARQuantize</p>
+<tr id="row_weight_compress_only"><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 "><p>optional</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 "><p>bool</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 "><p>weight_compress_only</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p>A16W4（仅权重量化）开关，默认false。为true时激活保持float、仅压缩权重；与INT4（quant_bits=4）组合时必须配置quant_strategy=PER_GROUP并设置group_size，且仅支持Linear（导出为Gemm或MatMul）。</p></td></tr>
+<tr id="zh-cn_topic_0240188735_row13931454162310"><td class="cellrowborder" rowspan="5" valign="top" width="11.148885111488852%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p133932548230"><a name="zh-cn_topic_0240188735_p133932548230"></a><a name="zh-cn_topic_0240188735_p133932548230"></a>ARQuantize</p>
 </td>
 <td class="cellrowborder" valign="top" width="6.52934706529347%" headers="mcps1.2.6.1.2 "><p id="p2485725185011"><a name="p2485725185011"></a><a name="p2485725185011"></a>-</p>
 </td>
@@ -284,14 +285,15 @@ calibration\_config\_pytorch.proto文件参数说明如[表1](#zh-cn_topic_02401
 </td>
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 "><p id="p155931422185911"><a name="p155931422185911"></a><a name="p155931422185911"></a>quant_bits</p>
 </td>
-<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p id="p138471244328"><a name="p138471244328"></a><a name="p138471244328"></a>权重量化位宽。支持配置为INT6、INT7、INT8。</p>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p id="p138471244328"><a name="p138471244328"></a><a name="p138471244328"></a>权重量化位宽。支持配置为INT4、INT6、INT7、INT8。INT4仅支持Linear（导出为Gemm或MatMul）且需配合quant_strategy=PER_GROUP，导出权重N轴需为偶数。</p>
 <p id="p1593202215913"><a name="p1593202215913"></a><a name="p1593202215913"></a>默认为INT8量化。</p>
 <p id="p26777718459"><a name="p26777718459"></a><a name="p26777718459"></a>该字段配置为INT6、INT7仅支持Conv2d类型算子。</p>
 <p id="p894111615316"><a name="p894111615316"></a><a name="p894111615316"></a>如果在common_config中配置quant_bits为INT6、INT7，则只对Conv2d算子生效，其他算子改为默认INT8。</p>
 </td>
 </tr>
-<tr id="row27761940115319"><td class="cellrowborder" rowspan="7" valign="top" width="11.148885111488852%" headers="mcps1.2.6.1.1 "><p id="p87761040195315"><a name="p87761040195315"></a><a name="p87761040195315"></a>ADAquantize</p>
-</td>
+<tr id="row_per_group_strategy"><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 "><p>optional</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 "><p>QuantStrategy</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 "><p>quant_strategy</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p>权重量化粒度，可选值为PER_TENSOR、PER_CHANNEL、PER_GROUP。与channel_wise不能同时配置。PER_GROUP仅支持Linear（导出为Gemm或MatMul）且权重位宽为INT4/INT8，需同时配置group_size。</p></td></tr>
+<tr id="row_per_group_size"><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 "><p>optional</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 "><p>uint32</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 "><p>group_size</p></td><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p>per-group量化沿K轴的分组大小，仅在quant_strategy为PER_GROUP时配置，取值不小于64且为64的整数倍。K不要求被group_size整除，最后一组可为短组。</p></td></tr>
+<tr id="row27761940115319"><td class="cellrowborder" rowspan="7" valign="top" width="11.148885111488852%" headers="mcps1.2.6.1.1 "><p id="p87761040195315"><a name="p87761040195315"></a><a name="p87761040195315"></a>ADAquantize</p></td>
 <td class="cellrowborder" valign="top" width="6.52934706529347%" headers="mcps1.2.6.1.2 "><p id="p14776134014536"><a name="p14776134014536"></a><a name="p14776134014536"></a>-</p>
 </td>
 <td class="cellrowborder" valign="top" width="11.188881111888811%" headers="mcps1.2.6.1.3 "><p id="p137771540125314"><a name="p137771540125314"></a><a name="p137771540125314"></a>-</p>
