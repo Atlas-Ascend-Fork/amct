@@ -673,6 +673,81 @@ def test_ptq_run_blockwise_mocked(monkeypatch):
     assert 0 in results
 
 
+# ---- _run_blockwise: per-layer log at DEBUG + summary INFO after the loop ----
+
+
+def test_run_blockwise_logs_summary_after_loop(monkeypatch, tmp_path):
+    param_dir = tmp_path / "params"
+    param_dir.mkdir()
+    # layer 1 already has params on disk -> its unit is skipped; layer 0 is solved
+    torch.save({"dummy": torch.tensor(1.0)}, str(param_dir / "layer_1_mlp.pt"))
+
+    wf = _make_workflow(output_dir=str(tmp_path))
+    wf.args.quant_param_dir = str(param_dir)
+    wf.pipeline = MagicMock()
+    wf.pipeline.num_layers = 10
+    wf.pipeline.build_quant_block = MagicMock(return_value=nn.Linear(4, 4))
+
+    def _units_for(layer_idx, block):
+        module = nn.Linear(4, 4)
+        unit = make_ptq_unit(
+            QUANT_TARGET_MLP, QUANT_TARGET_MLP, layer_idx=layer_idx, module=module
+        )
+        return iter([unit])
+
+    wf.pipeline.iter_ptq_units = MagicMock(side_effect=_units_for)
+    wf.data_provider = MagicMock()
+    wf.data_provider.load_unit_inputs = MagicMock(return_value=(torch.randn(2, 4), {}))
+    wf.data_provider.materialize_gt = MagicMock(return_value=torch.randn(2, 4))
+    wf.data_provider.build_unit_batch = MagicMock(
+        return_value=SimpleNamespace(data_loader=[(torch.randn(2, 4), {})], kwargs={})
+    )
+    monkeypatch.setattr(
+        "amct_pytorch.workflows.llm_ptq.set_model_to_observe", lambda m, v: None
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        "amct_pytorch.workflows.llm_ptq.logger",
+        SimpleNamespace(
+            debug=lambda msg, *args: calls.append(("DEBUG", msg, args)),
+            info=lambda msg, *args: calls.append(("INFO", msg, args)),
+            warning=lambda msg, *args: calls.append(("WARNING", msg, args)),
+        ),
+    )
+
+    wf.args.start_block_idx = 0
+    wf.args.end_block_idx = 2
+    wf.device = "cpu"
+    wf.quant_target = QUANT_TARGET_MLP
+
+    class FakeSolver:
+        def __init__(self, **kwargs):
+            pass
+
+        def solve(self, data_loader, **forward_kwargs):
+            pass
+
+        def finalize(self):
+            return {}
+
+    results = wf._run_blockwise(FakeSolver)  # pylint: disable=assignment-from-no-return
+
+    assert set(results) == {0, 1}
+    assert len(results[0]) == 1
+    assert results[1] == {}
+
+    # per-layer log must stay at DEBUG (downgraded from INFO)
+    layer_logs = [call for call in calls if "Layer {} has {} PTQ unit(s)" in call[1]]
+    assert [level for level, _, _ in layer_logs] == ["DEBUG", "DEBUG"]
+    # exactly one INFO summary after the loop, with the aggregated numbers
+    summaries = [call for call in calls if call[1].startswith("Blockwise PTQ finished")]
+    assert len(summaries) == 1
+    level, _, args = summaries[0]
+    assert level == "INFO"
+    assert args == (2, 2, 1, 1)
+
+
 def test_register_components_runs_without_error(monkeypatch):
     monkeypatch.setattr(
         "amct_pytorch.workflows.llm_ptq.register_algorithms", lambda: None

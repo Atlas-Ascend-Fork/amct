@@ -51,8 +51,9 @@ class ReplaceAvgpoolReshapePass(BaseFusionPass):
         consumers, in_idxs = node.get_consumers(0)
         if len(consumers) != 1 or consumers[0].type != 'Reshape':
             LOGGER.logd(
-                "node {} does not match the pattern because it must have only one consumer Reshape.".format(
-                    node.name
+                "node {} does not match the pattern because it must have only one "
+                "consumer Reshape, but it has {} consumer(s) of type(s) {}.".format(
+                    node.name, len(consumers), [consumer.type for consumer in consumers]
                 ),
                 'ReplaceAvgpoolReshapePass',
             )

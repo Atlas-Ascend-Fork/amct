@@ -171,7 +171,7 @@ def cali_quant(args, layer, layer_idx, inps, dev, param_prefix=None):
                 scheduler.step()
 
         cur_lr = optimizer.state_dict()['param_groups'][0]['lr']
-        logger.info(
+        logger.debug(
             f"lwc lac iter {epoch}, lr {cur_lr:.8f} time {time.time() - start_tick:.6f}s, mse: {mse:.8f}"
         )
 

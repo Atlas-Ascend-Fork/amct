@@ -111,7 +111,7 @@ class AutoCalibrationHelper:
                     original_output.shape
                 )
             self.cosine_similarity_records[module_name] = np.mean(cos_sim_list)
-            LOGGER.logi(
+            LOGGER.logd(
                 "******** sensitivity of module {} is {} ********".format(
                     module_name, np.mean(cos_sim_list)
                 )

@@ -71,7 +71,9 @@ class GemmTransBOptimizePass(BaseFusionPass):
         """
         if len(object_node.input_anchors) < 2:
             LOGGER.logd(
-                'Cannot find weights of "%s".' % (object_node.name),
+                'Cannot find weights of "%s": the node has %d input anchor(s), '
+                'but at least 2 are required.'
+                % (object_node.name, len(object_node.input_anchors)),
                 'GemmTransBOptimizePass',
             )
             return

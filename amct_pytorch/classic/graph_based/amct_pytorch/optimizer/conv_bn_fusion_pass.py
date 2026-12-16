@@ -63,8 +63,9 @@ class ConvBnFusionPass(BaseModuleFusionPass):
             return False
         if conv_module.padding_mode != 'zeros':
             LOGGER.logd(
-                'Can only do Conv+BN fusion of Conv that padding_mode '
-                '= "zeros", but "%s" is "%s"' % (conv_name, conv_module.padding_mode),
+                'Can only do Conv+BN fusion for Conv whose padding_mode is \'zeros\', '
+                'but "%s" has padding_mode "%s".'
+                % (conv_name, conv_module.padding_mode),
                 'ConvBnFusionPass',
             )
             return False
@@ -139,7 +140,10 @@ class ConvBnFusionPass(BaseModuleFusionPass):
         if not module.affine or not module.track_running_stats:
             LOGGER.logd(
                 'Cannot do conv + bn:\'{}\' fusion because affine and '
-                'track_running_stats must be True!'.format(name),
+                'track_running_stats must be True, but got affine = {} and '
+                'track_running_stats = {}.'.format(
+                    name, module.affine, module.track_running_stats
+                ),
                 'ConvBnFusionPass',
             )
             return False

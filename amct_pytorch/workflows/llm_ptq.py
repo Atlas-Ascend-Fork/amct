@@ -193,6 +193,7 @@ class LlmPtqWorkflow:
                 f"end_block_idx {self.args.end_block_idx} exceeds model num layers "
                 f"{self.pipeline.num_layers}; clamped to {end_block_idx}"
             )
+        total_units = total_solved = total_skipped = 0
         for layer_idx in range(self.args.start_block_idx, end_block_idx):
             logger.debug("PTQ block {}", layer_idx)
             block = self.pipeline.build_quant_block(layer_idx)
@@ -222,7 +223,7 @@ class LlmPtqWorkflow:
                 del unit_batch, solver, unit_result
                 torch.npu.empty_cache()
 
-            logger.info(
+            logger.debug(
                 "Layer {} has {} PTQ unit(s): {} solved, {} skipped with existing params.",
                 layer_idx,
                 len(units),
@@ -235,7 +236,18 @@ class LlmPtqWorkflow:
                     f"params already exist at {skipped_path}"
                 )
 
+            total_units += len(units)
+            total_solved += len(layer_results)
+            total_skipped += len(skipped_units)
             results[layer_idx] = layer_results
+        logger.info(
+            "Blockwise PTQ finished: {} layer(s) processed with {} PTQ unit(s) in "
+            "total, {} solved, {} skipped with existing params.",
+            len(results),
+            total_units,
+            total_solved,
+            total_skipped,
+        )
         return results
 
     def _run_modelwise(self, solver_cls):

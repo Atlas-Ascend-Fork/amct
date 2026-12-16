@@ -28,6 +28,8 @@ from ...amct_pytorch.common.decomposition.decomposition import tensor_decomposit
 from ...amct_pytorch.common.utils.files import check_files_exist
 from ...amct_pytorch.utils.log import LOGGER
 
+_SUPPORTED_WEIGHT_DTYPES = (torch.float16, torch.float32, torch.float64)
+
 
 def auto_decomposition(model, decompose_info_path=None):
     """
@@ -372,10 +374,13 @@ def _decompose_one_layer(layer_name, layer, param_dict):
     if layer.weight in param_dict:
         decom_res = param_dict[layer.weight]['decom_res']
     else:
-        if layer.weight.data.dtype not in [torch.float16, torch.float32, torch.float64]:
+        if layer.weight.data.dtype not in _SUPPORTED_WEIGHT_DTYPES:
             LOGGER.logw(
-                'Unsupported data type {} of layer \'{}\', ignored.'.format(
-                    layer.weight.data.dtype, layer_name
+                'Unsupported data type {} of layer \'{}\', ignored. Supported data '
+                'types are {}.'.format(
+                    layer.weight.data.dtype,
+                    layer_name,
+                    ', '.join(str(dtype) for dtype in _SUPPORTED_WEIGHT_DTYPES),
                 )
             )
             return [], {}

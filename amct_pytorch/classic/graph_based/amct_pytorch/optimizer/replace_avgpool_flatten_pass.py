@@ -49,8 +49,9 @@ class ReplaceAvgpoolFlattenPass(BaseFusionPass):
         consumers, _ = node.get_consumers(0)
         if len(consumers) != 1 or consumers[0].type != 'Flatten':
             LOGGER.logd(
-                "node {} does not match the pattern because it must have only one consumer Flatten.".format(
-                    node.name
+                "node {} does not match the pattern because it must have only one "
+                "consumer Flatten, but it has {} consumer(s) of type(s) {}.".format(
+                    node.name, len(consumers), [consumer.type for consumer in consumers]
                 ),
                 'ReplaceAvgpoolFlattenPass',
             )
