@@ -16,7 +16,7 @@
 <th class="cellrowborder" valign="top" width="54.20457954204579%" id="mcps1.2.6.1.5"><p id="zh-cn_topic_0240188735_p122551335563"><a name="zh-cn_topic_0240188735_p122551335563"></a><a name="zh-cn_topic_0240188735_p122551335563"></a>Description</p></th>
 </tr>
 </thead>
-<tbody><tr id="zh-cn_topic_0240188735_row122551133185610"><td class="cellrowborder" rowspan="14" valign="top" width="12.748725127487251%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p1925513338569"><a name="zh-cn_topic_0240188735_p1925513338569"></a><a name="zh-cn_topic_0240188735_p1925513338569"></a>AMCTRetrainConfig</p></td>
+<tbody><tr id="zh-cn_topic_0240188735_row122551133185610"><td class="cellrowborder" rowspan="15" valign="top" width="12.748725127487251%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p1925513338569"><a name="zh-cn_topic_0240188735_p1925513338569"></a><a name="zh-cn_topic_0240188735_p1925513338569"></a>AMCTRetrainConfig</p></td>
 <td class="cellrowborder" valign="top" width="5.7694230576942305%" headers="mcps1.2.6.1.2 "><p id="p1485162505012"><a name="p1485162505012"></a><a name="p1485162505012"></a>-</p></td>
 <td class="cellrowborder" valign="top" width="13.218678132186781%" headers="mcps1.2.6.1.3 "><p id="p1617031410516"><a name="p1617031410516"></a><a name="p1617031410516"></a>-</p></td>
 <td class="cellrowborder" valign="top" width="14.058594140585942%" headers="mcps1.2.6.1.4 "><p id="zh-cn_topic_0240188735_p2994161514196"><a name="zh-cn_topic_0240188735_p2994161514196"></a><a name="zh-cn_topic_0240188735_p2994161514196"></a>-</p></td>
@@ -60,6 +60,19 @@
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 "><p id="p113881528155412"><a name="p113881528155412"></a><a name="p113881528155412"></a>uint32</p></td>
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 "><p id="p183881328125417"><a name="p183881328125417"></a><a name="p183881328125417"></a>batch_num</p></td>
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p id="p938816282543"><a name="p938816282543"></a><a name="p938816282543"></a>Number of batches used for quantization.</p></td>
+</tr>
+<tr><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 ">optional</td>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 ">string</td>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 ">enable_shift_value</td>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 ">
+<p>FP16 fixed-point-aware training scheme switch (default "off", global parameter).</p>
+<ul>
+<li>"off": disabled, the regular quantization behavior unchanged.</li>
+<li>"auto": weight-quantized layers run FP16×INT8 fixed-point simulation (fixed shift value 13, weight quantization config required); non-quantized target ops run FP16×FP16 (fixed shift value 42).</li>
+<li>"all": all target layers run FP16×FP16 fixed-point simulation (fixed shift value 42).</li>
+</ul>
+<p>Target op types are Linear / Conv2d / ConvTranspose2d; other types carry no fixed shift value. The QAT training forward never searches the fixed shift value (always the regime default), keeping the training simulation / record / deployment triple consistent. This parameter is not supported in the current version.</p>
+</td>
 </tr>
 <tr id="row23612610447"><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 "><p id="p193621662444"><a name="p193621662444"></a><a name="p193621662444"></a>required</p></td>
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 "><p id="p23621968447"><a name="p23621968447"></a><a name="p23621968447"></a>RetrainDataQuantConfig</p></td>

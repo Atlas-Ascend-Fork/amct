@@ -135,6 +135,24 @@ def _conv_weight_to_kmat(w, cin, kh, kw, k1, k0=16):
     return wp.reshape(cout, -1)
 
 
+def _conv_weight_to_dense_kmat(w, cin, kh, kw, groups, k1, k0=16):
+    """Block-diagonal weight matrix over ALL input channels (board layout).
+
+    Grouped conv is reduced as ONE matmul; per-group matmuls differ on
+    ~1-2% of elements and are not board-bitwise.
+    """
+    cout = w.shape[0]
+    cin_pg = cin // groups
+    cout_pg = cout // groups
+    dense = torch.zeros(cout, k1 * k0, kh, kw, dtype=w.dtype, device=w.device)
+    for g in range(groups):
+        dense[g * cout_pg : (g + 1) * cout_pg, g * cin_pg : (g + 1) * cin_pg] = w[
+            g * cout_pg : (g + 1) * cout_pg
+        ]
+    dense = dense.reshape(cout, k1, k0, kh, kw).permute(0, 1, 3, 4, 2)
+    return dense.reshape(cout, -1)
+
+
 def conv_f16f16(x, w, bias, pads, strides, dilations, groups, scale=42):
     sv = scale
     N, Cin, H_in, W_in = x.shape
@@ -150,14 +168,43 @@ def conv_f16f16(x, w, bias, pads, strides, dilations, groups, scale=42):
 
     cin_pg = Cin // groups
     cout_pg = cout // groups
-    k0 = 16
-    k1 = _ceil_div(cin_pg, k0)
+    # board tile packing rule: groups == 1 and cin_pg <= 4 -> contiguous
+    # packing (taps share the 16-lane tiles); grouped -> ONE dense
+    # block-diagonal matmul over all channels with per-tap 16-lane tiles
+    use_dense_groups = groups > 1
+    if use_dense_groups:
+        k0 = 16
+        k1 = _ceil_div(Cin, k0)
+    else:
+        k0 = cin_pg if cin_pg <= 4 else 16
+        k1 = _ceil_div(cin_pg, k0)
 
     if bias is None:
         bias = torch.zeros(cout, dtype=torch.float16, device=x.device)
     bias = bias.to(torch.float32)
 
     out = torch.zeros(N, cout, h_out, w_out, dtype=torch.float16, device=x.device)
+    if use_dense_groups:
+        wkmat = _conv_weight_to_dense_kmat(w, Cin, kh, kw, groups, k1, k0)
+        for b in range(N):
+            col = _conv_im2col(
+                x[b],
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                dil_h,
+                dil_w,
+                pads,
+                h_out,
+                w_out,
+                k1,
+                k0,
+            )
+            res = torch_mmad_optimize(col, wkmat, bias, sv)
+            out[b] = res.T.reshape(cout, h_out, w_out)
+        return out
+
     for b in range(N):
         for g in range(groups):
             x_g = x[b, g * cin_pg : (g + 1) * cin_pg]

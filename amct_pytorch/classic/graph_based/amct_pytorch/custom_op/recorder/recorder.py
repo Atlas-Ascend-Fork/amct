@@ -80,6 +80,7 @@ class Recorder(nn.Module):  # pylint: disable=R0902
             'wts_cali_num': 0,
             'dmq_balancer_num': 0,
             'kv_cache_quant_num': 0,
+            'shift_value_num': 0,
         }
         self.__add_record_factors_map = {
             'ifmr': self._add_acts_factors,
@@ -211,6 +212,21 @@ class Recorder(nn.Module):  # pylint: disable=R0902
             # mixed regime: some layers carried activation factors and
             # some layers carried fixed_shift_value, together they
             # account for every quant layer -- flush the record
+            with open(self.record_file, "w") as fid:
+                fid.write(text_format.MessageToString(self.records, as_utf8=True))
+            if not self.quant_layer_num.cpu():
+                self.__write_over = True
+        elif (
+            self.__counts.get('act_cali_num') == 0
+            and self.__counts.get('shift_value_num')
+            and self.__counts.get('act_cali_num') + self.__counts.get('shift_value_num')
+            == self.__counts.get(LAYERS_NUM)
+        ):
+            # shift-value-only regimes (QAT retrain weight-only / shift-only
+            # flows): no layer carries activation factors, the
+            # fixed_shift_value of the LAST layer completes the record (the
+            # PTQ flows either write mixed records -- covered by the branch
+            # above -- or flush through ShiftCalibrationModule directly)
             with open(self.record_file, "w") as fid:
                 fid.write(text_format.MessageToString(self.records, as_utf8=True))
             if not self.quant_layer_num.cpu():
@@ -357,6 +373,7 @@ class Recorder(nn.Module):  # pylint: disable=R0902
             raise ValueError("fixed_shift_value is necessary")
         for layer_name in layers_name:
             record_fixed_shift_value(self.records, layer_name, fixed_shift_value)
+            self.__counts['shift_value_num'] += 1
         self._write_record_file()
         LOGGER.logd(
             "Record layer '{}' fixed_shift_value!".format(layers_name), 'Recorder'

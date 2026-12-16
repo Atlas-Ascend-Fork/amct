@@ -106,8 +106,18 @@ class Fp16FixedLinearS8(ShiftValueSearchMixin, torch.nn.Linear):
         return new_module
 
     def _accumulator_scale(self, fixed_shift_value):
-        """Accumulator-LSB real value: ``weight_scale * 2 ** (sv - 29)``."""
-        return self.weight_scale * float(2.0 ** (fixed_shift_value - 29))
+        """Accumulator-LSB real value: ``weight_scale * 2 ** (sv - 29)``.
+
+        The weight_scale buffer runs through ``_normalize_ascale`` on
+        every forward (the same contract as the conv / convt S8
+        engines) so the INF / NaN guard covers this path too -- the
+        buffer is a ``register_buffer`` whose value can move via
+        ``load_state_dict`` / ``.data.copy_()`` after the one-time
+        ``from_module`` construction check.
+        """
+        return _normalize_ascale(self.weight_scale, self.out_features) * float(
+            2.0 ** (fixed_shift_value - 29)
+        )
 
     def _forward_impl(self, x, fixed_shift_value):
         # the bias is pre-scaled into the accumulator domain with the

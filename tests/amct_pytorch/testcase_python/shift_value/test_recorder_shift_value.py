@@ -128,6 +128,28 @@ class TestRecorderShiftValue(unittest.TestCase):
         self.assertIsNotNone(conv_record)
         self.assertFalse(conv_record.value.HasField('scale_d'))
 
+    def test_shift_value_only_flush(self):
+        """The act==0 shift-value-only flush branch (QAT retrain
+        weight-only / shift-only flows): no layer carries activation
+        factors, the fixed_shift_value of the LAST layer completes the
+        record -- guard the fused branch against refactors."""
+        with open(self.record_file, 'w') as fid:
+            fid.write('')
+        recorder = Recorder(self.record_file)
+        recorder.record_quant_layer(['conv0', 'conv1'])
+
+        # first layer: one of two, the record stays unflushed (empty)
+        recorder(['conv0'], 'fixed_shift_value', {'fixed_shift_value': 13})
+        self.assertEqual(len(_read_file_records(self.record_file).record), 0)
+
+        # last layer completes the record, the file is flushed
+        recorder(['conv1'], 'fixed_shift_value', {'fixed_shift_value': 13})
+        records = _read_file_records(self.record_file)
+        keys = [item.key for item in records.record]
+        self.assertEqual(keys, ['conv0', 'conv1'])
+        for item in records.record:
+            self.assertEqual(item.value.fixed_shift_value, 13)
+
 
 class TestRecordFixedShiftValueUpsert(unittest.TestCase):
     """record_fixed_shift_value only touches the target field."""

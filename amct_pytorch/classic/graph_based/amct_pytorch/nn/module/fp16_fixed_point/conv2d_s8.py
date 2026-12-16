@@ -34,8 +34,11 @@ shared with the matmul reference):
    (grid ``value = fixed_point * 2 ** (tile_max_exponent - 29)``,
    alignment clamp ``[-16, 15]``);
 3. the 16-element integer MAC is rescaled by ``tile_shift =
-   fixed_shift_value - input_tile_max_exponent`` -- no clamp, the S8
-   shifter range differs from the F16xF16 one;
+   fixed_shift_value - input_tile_max_exponent`` with the clamp
+   ``[-26, 36]`` (same window as the F16xF16 engine) -- the S8 shift
+   range (``sv - a_max`` for ``sv`` in ``[5, 14]`` and ``a_max`` in
+   ``[0, 31]`` spans ``[-26, 14]``) sits inside the window, so the
+   clamp never actually binds on the S8 path;
 4. the accumulator is rounded and saturated to INT32 after every tile.
 
 The accumulator LSB is worth ``weight_scale * 2 ** (sv - 29)`` of real
@@ -45,7 +48,7 @@ be recomputed when ``fixed_shift_value`` changes. ``Fp16FixedConv2dS8``
 derives it from the stored weight scale per shift value, the functional
 entry takes it as an argument.
 
-Layout and semantics kept from the legacy reference:
+Layout and semantics kept from the reference implementation:
 
 - K axis: (channel_block, kh, kw, 16 channels) via the shared
   ``conv2d`` im2col helpers, the channel axis zero padded up to a
@@ -66,8 +69,11 @@ from ....utils.vars import FIXED_SHIFT_VALUE_FP16_INT8_CANDIDATES
 from ....utils.vars import FIXED_SHIFT_VALUE_FP16_INT8_DEFAULT
 from .conv2d import _ceil_divide
 from .conv2d import _conv_im2col
+from .conv2d import _conv_weight_to_dense_matrix
 from .conv2d import _conv_weight_to_matrix
 from .matmul import _check_int8_weight
+from .matmul import _NPU_FAST_PATH
+from .common import run_row_blocked
 from .matmul import _normalize_ascale
 from .matmul import _s8_bias_to_int32
 from .matmul import f16_matmul_s8
@@ -89,7 +95,7 @@ def conv_f16s8(
     groups,
     fixed_shift_value=FIXED_SHIFT_VALUE_FP16_INT8_DEFAULT,
 ):
-    """fp16fixed F16xS8 conv2d, functional entry (legacy-compatible signature).
+    """fp16fixed F16xS8 conv2d, functional entry (signature kept from the reference).
 
     ``x`` is the fp16 activation ``[N, Cin, H, W]``, ``w`` the int8
     weight ``[Cout, Cin // groups, kh, kw]``, ``antiquant_scale`` the
@@ -112,8 +118,86 @@ def conv_f16s8(
 
     in_channels_per_group = in_channels // groups
     out_channels_per_group = out_channels // groups
-    num_channel_blocks = _ceil_divide(in_channels_per_group, CHANNEL_BLOCK_SIZE)
+    # Board semantics for grouped conv: ONE dense block-diagonal matmul over
+    # all input channels (per-group accumulation differs on ~1-2% of the
+    # elements and is not board-bitwise).
+    use_dense_groups = groups > 1
+    if use_dense_groups:
+        num_channel_blocks = _ceil_divide(in_channels, CHANNEL_BLOCK_SIZE)
+    else:
+        num_channel_blocks = _ceil_divide(in_channels_per_group, CHANNEL_BLOCK_SIZE)
 
+    if use_dense_groups:
+        weight_matrix = _conv_weight_to_dense_matrix(
+            w,
+            in_channels,
+            kernel_h,
+            kernel_w,
+            groups,
+            num_channel_blocks,
+            CHANNEL_BLOCK_SIZE,
+        )
+        # batch-vectorized (mirrors the groups == 1 branch below): the
+        # whole batch goes through _conv_im2col / f16_matmul_s8 in ONE
+        # engine call -- the engines broadcast the shared weight over
+        # the batch dim and every row is computed independently, so the
+        # result is bit-identical to the former per-sample loop, without
+        # its batch_size-fold engine-call overhead (each call carries a
+        # fixed decode + tile-loop dispatch cost that dominates small
+        # depthwise matmuls on the NPU)
+        input_columns = _conv_im2col(
+            x,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            dilation_h,
+            dilation_w,
+            pad_top,
+            pad_bottom,
+            pad_left,
+            pad_right,
+            out_h,
+            out_w,
+            num_channel_blocks,
+            CHANNEL_BLOCK_SIZE,
+        )  # (B, M, K)
+        # memory guard on the exact path: the folded rows scale the
+        # decode buffers linearly in B * M, row-block them (bit-exact,
+        # see run_row_blocked); the NPU fast path keeps the single 3D
+        # call (its footprint is row-linear and lighter)
+        flat = input_columns.reshape(-1, input_columns.shape[-1])
+        if flat.device.type == _NPU_FAST_PATH:
+            accumulator = f16_matmul_s8(
+                input_columns, weight_matrix, None, fixed_shift_value
+            )  # (B, M, N) int32
+        else:
+            accumulator = run_row_blocked(
+                flat.shape[0],
+                flat.shape[1],
+                lambda s, e: f16_matmul_s8(
+                    flat[s:e], weight_matrix, None, fixed_shift_value
+                ),
+            ).view(
+                input_columns.shape[0], input_columns.shape[1], -1
+            )  # (B, M, N) int32
+        if bias is not None:
+            bias_int = _s8_bias_to_int32(bias, ascale)
+            accumulator = torch.clamp(
+                accumulator.to(torch.int64) + bias_int.unsqueeze(0).unsqueeze(0),
+                INT32_MIN,
+                INT32_MAX,
+            ).to(torch.int32)
+        dequantized = int32_dequant_to_fp16_s8(accumulator, ascale)
+        out = dequantized.transpose(-1, -2).reshape(
+            batch_size, out_channels, out_h, out_w
+        )
+        return out
+
+    # one group per matmul when groups == 1 (same dense layout)
+    # vectorized over the whole batch: the 4D (B, C, H, W) input goes
+    # through _conv_im2col / f16_matmul_s8 in one pass, replacing the
+    # per-sample Python loop (B sequential iterations)
     out = torch.zeros(
         batch_size,
         out_channels,
@@ -122,60 +206,69 @@ def conv_f16s8(
         dtype=torch.float16,
         device=x.device,
     )
-    # groups are reduced independently; every (batch, group) pair becomes
-    # one im2col matmul written back into its output channel slice
-    for batch_idx in range(batch_size):
-        for group_idx in range(groups):
-            in_start = group_idx * in_channels_per_group
-            input_group = x[batch_idx, in_start : in_start + in_channels_per_group]
-            input_columns = _conv_im2col(
-                input_group,
-                kernel_h,
-                kernel_w,
-                stride_h,
-                stride_w,
-                dilation_h,
-                dilation_w,
-                pad_top,
-                pad_bottom,
-                pad_left,
-                pad_right,
-                out_h,
-                out_w,
-                num_channel_blocks,
-                CHANNEL_BLOCK_SIZE,
-            )
-            out_start = group_idx * out_channels_per_group
-            weight_group = w[out_start : out_start + out_channels_per_group]
-            weight_matrix = _conv_weight_to_matrix(
-                weight_group,
-                in_channels_per_group,
-                kernel_h,
-                kernel_w,
-                num_channel_blocks,
-                CHANNEL_BLOCK_SIZE,
-            )
-            ascale_group = ascale[out_start : out_start + out_channels_per_group]
-            # the engine runs without bias: conv adds the pre-scaled
-            # bias after the last tile (legacy semantics)
+    for group_idx in range(groups):
+        in_start = group_idx * in_channels_per_group
+        input_group = x[:, in_start : in_start + in_channels_per_group]
+        input_columns = _conv_im2col(
+            input_group,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            dilation_h,
+            dilation_w,
+            pad_top,
+            pad_bottom,
+            pad_left,
+            pad_right,
+            out_h,
+            out_w,
+            num_channel_blocks,
+            CHANNEL_BLOCK_SIZE,
+        )  # (B, M, K)
+        out_start = group_idx * out_channels_per_group
+        weight_group = w[out_start : out_start + out_channels_per_group]
+        weight_matrix = _conv_weight_to_matrix(
+            weight_group,
+            in_channels_per_group,
+            kernel_h,
+            kernel_w,
+            num_channel_blocks,
+            CHANNEL_BLOCK_SIZE,
+        )
+        ascale_group = ascale[out_start : out_start + out_channels_per_group]
+        # the engine runs without bias: conv adds the pre-scaled
+        # bias after the last tile (reference semantics)
+        flat = input_columns.reshape(-1, input_columns.shape[-1])
+        if flat.device.type == _NPU_FAST_PATH:
             accumulator = f16_matmul_s8(
                 input_columns, weight_matrix, None, fixed_shift_value
+            )  # (B, M, N) int32
+        else:
+            accumulator = run_row_blocked(
+                flat.shape[0],
+                flat.shape[1],
+                lambda s, e: f16_matmul_s8(
+                    flat[s:e], weight_matrix, None, fixed_shift_value
+                ),
+            ).view(
+                input_columns.shape[0], input_columns.shape[1], -1
+            )  # (B, M, N) int32
+        if bias is not None:
+            bias_group_int = _s8_bias_to_int32(
+                bias[out_start : out_start + out_channels_per_group],
+                ascale_group,
             )
-            if bias is not None:
-                bias_group_int = _s8_bias_to_int32(
-                    bias[out_start : out_start + out_channels_per_group],
-                    ascale_group,
-                )
-                accumulator = torch.clamp(
-                    accumulator.to(torch.int64) + bias_group_int.unsqueeze(0),
-                    INT32_MIN,
-                    INT32_MAX,
-                ).to(torch.int32)
-            dequantized = int32_dequant_to_fp16_s8(accumulator, ascale_group)
-            # [out_h * out_w, cout_g] -> [cout_g, out_h, out_w]
-            out[batch_idx, out_start : out_start + out_channels_per_group] = (
-                dequantized.T.reshape(out_channels_per_group, out_h, out_w)
-            )
+            accumulator = torch.clamp(
+                accumulator.to(torch.int64) + bias_group_int.unsqueeze(0).unsqueeze(0),
+                INT32_MIN,
+                INT32_MAX,
+            ).to(torch.int32)
+        dequantized = int32_dequant_to_fp16_s8(accumulator, ascale_group)
+        # (B, M, N) -> (B, N, ho, wo)
+        out[:, out_start : out_start + out_channels_per_group] = dequantized.transpose(
+            -1, -2
+        ).reshape(batch_size, out_channels_per_group, out_h, out_w)
 
     return out
 

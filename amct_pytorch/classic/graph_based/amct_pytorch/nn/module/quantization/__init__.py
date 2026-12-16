@@ -28,6 +28,9 @@ __all__ = [
     'LSTMQAT',
     'GRUQAT',
     'MatMulQAT',
+    'LinearQATFixedPoint',
+    'Conv2dQATFixedPoint',
+    'ConvTranspose2dQATFixedPoint',
 ]
 
 from .....amct_pytorch.nn.module.quantization.conv1d import Conv1dQAT
@@ -49,3 +52,7 @@ from .....amct_pytorch.nn.module.quantization.shift_calibration import (
 from .....amct_pytorch.nn.module.quantization.lstm import LSTMQAT
 from .....amct_pytorch.nn.module.quantization.gru import GRUQAT
 from .....amct_pytorch.nn.module.quantization.matmul import MatMulQAT
+
+from .fixed_ops import Conv2dQATFixedPoint as Conv2dQATFixedPoint
+from .fixed_ops import ConvTranspose2dQATFixedPoint as ConvTranspose2dQATFixedPoint
+from .fixed_ops import LinearQATFixedPoint as LinearQATFixedPoint

@@ -31,6 +31,7 @@ CHANNEL_WISE = 'channel_wise'
 BATCH_NUM = 'batch_num'
 BATCH_NUM_UPPER = 'BATCH_NUM'
 FAKEQUANT_PRECISION_MODE = ['DEFAULT', 'FORCE_FP16_QUANT']
+ENABLE_SHIFT_VALUE = ['off', 'auto', 'all']
 
 
 @unique
@@ -148,6 +149,49 @@ class FakequantPrecisionMode(ConfigItem):
     def build_default(self):
         '''inner method'''
         self.value = FakequantPrecision.DEFAULT.value
+
+
+class EnableShiftValue(ConfigItem):
+    '''an object for EnableShiftValue filed'''
+
+    def build(self, val):
+        '''inner method'''
+        self.check_type("EnableShiftValue", val, str)
+        if val not in ENABLE_SHIFT_VALUE:
+            raise ValueError(
+                "Value of enable_shift_value should be one of {}".format(
+                    ENABLE_SHIFT_VALUE
+                )
+            )
+        self.value = val
+
+    def build_default(self):
+        '''inner method'''
+        self.value = 'off'
+
+
+class WeightOnlyLayers(ConfigItem):
+    '''an object for the weight_only_layers marker.
+
+    Seeded on the generate path by ``_generate_retrain_config``
+    (collected at the proto assembly, where "the user never touched
+    the activation section" is still visible) and RE-DERIVED on the
+    parse path by ``_recollect_weight_only_layers`` from the raw
+    json's activation sections (a hand-edited activation entry flips
+    the layer out of the scheme; a deleted marker is rebuilt) --
+    the written marker value itself is never trusted. Not a
+    user-facing config key.'''
+
+    def build(self, val):
+        '''inner method'''
+        self.check_type("WeightOnlyLayers", val, list)
+        for layer in val:
+            self.check_type("WeightOnlyLayers", layer, str)
+        self.value = val
+
+    def build_default(self):
+        '''inner method'''
+        self.value = []
 
 
 class RetrainEnable(ConfigItem):
@@ -679,6 +723,13 @@ class RootConfig(ConfigItem):
         # handle fakequant_precision_mode
         key = 'fakequant_precision_mode'
         self._build(key, value)
+        # handle enable_shift_value
+        key = 'enable_shift_value'
+        self._build(key, value)
+        # handle the generated weight-only marker (absent on the
+        # user-facing .cfg path -- the default [] applies)
+        key = 'weight_only_layers'
+        self._build(key, value)
 
         # handle batch_num
         if self.capacity.is_enable(BATCH_NUM_UPPER):
@@ -712,6 +763,8 @@ class RootConfig(ConfigItem):
         self.build_default_util(key, Version)
         key = 'fakequant_precision_mode'
         self.build_default_util(key, FakequantPrecisionMode)
+        key = 'enable_shift_value'
+        self.build_default_util(key, EnableShiftValue)
         if self.capacity.is_enable(BATCH_NUM_UPPER):
             key = BATCH_NUM
             self.build_default_util(key, BatchNum)
@@ -722,7 +775,12 @@ class RootConfig(ConfigItem):
 
     def get_global_keys(self):
         '''Get global config's keys'''
-        global_keys = ['version', 'fakequant_precision_mode']
+        global_keys = [
+            'version',
+            'fakequant_precision_mode',
+            'enable_shift_value',
+            'weight_only_layers',
+        ]
         if self.capacity.is_enable(BATCH_NUM_UPPER):
             global_keys.append(BATCH_NUM)
         return global_keys
@@ -732,8 +790,19 @@ class RootConfig(ConfigItem):
             "version": Version,
             "batch_num": BatchNum,
             "fakequant_precision_mode": FakequantPrecisionMode,
+            "enable_shift_value": EnableShiftValue,
+            "weight_only_layers": WeightOnlyLayers,
         }
-        if key not in value and self.strong_check and key != "fakequant_precision_mode":
+        if (
+            key not in value
+            and self.strong_check
+            and key
+            not in (
+                "fakequant_precision_mode",
+                "enable_shift_value",
+                "weight_only_layers",
+            )
+        ):
             raise ValueError("must has %s" % {key})
         if key not in value:
             self.build_default_util(key, class_dict.get(key))

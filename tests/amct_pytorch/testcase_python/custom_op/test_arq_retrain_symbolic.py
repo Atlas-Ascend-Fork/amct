@@ -85,6 +85,10 @@ class TestArqRetrainSymbolic(unittest.TestCase):
                 return_value=True,
             ),
             mock.patch(
+                'amct_pytorch.classic.graph_based.amct_pytorch.custom_op.arq_retrain.arq_retrain.qdq_dynamo_supported',
+                return_value=True,
+            ),
+            mock.patch(
                 'amct_pytorch.classic.graph_based.amct_pytorch.custom_op.arq_retrain.arq_retrain.check_int4_dynamo_export'
             ),
             mock.patch(

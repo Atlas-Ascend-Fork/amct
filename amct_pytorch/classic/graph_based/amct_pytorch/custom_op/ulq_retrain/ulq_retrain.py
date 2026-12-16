@@ -23,7 +23,11 @@ from ....amct_pytorch.utils.log import LOGGER
 from ....amct_pytorch.custom_op import ulq_retrain_forward_pytorch
 from ....amct_pytorch.custom_op import ulq_retrain_backward_pytorch
 from ....amct_pytorch.custom_op.utils import check_quant_data
-from ....amct_pytorch.custom_op.qdq_symbolic import add_qdq_dynamo, is_dynamo_export
+from ....amct_pytorch.custom_op.qdq_symbolic import (
+    add_qdq_dynamo,
+    is_dynamo_export,
+    qdq_dynamo_supported,
+)
 
 
 class UlqRetrainFunction(Function):
@@ -49,7 +53,7 @@ class UlqRetrainFunction(Function):
         """
         Function: UlqRetrain forward function.
         """
-        if is_dynamo_export():
+        if is_dynamo_export() and qdq_dynamo_supported():
             output = add_qdq_dynamo(
                 inputs,
                 act_qat_param.get('acts_scale'),

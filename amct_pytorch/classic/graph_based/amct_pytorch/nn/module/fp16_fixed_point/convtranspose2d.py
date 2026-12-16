@@ -28,9 +28,24 @@ the kernel is spatially flipped, and the matmul reduces over
 
 Numerical deviations from ``conv2d.py`` (kept on purpose, they
 model a different hardware path): per-element exponent clamp
-``[-16, 15]``, tile results scaled in float64 via ``exp2`` instead of
-the integer half-even shift, and the bias added to the accumulator
-before the first tile (not after the last one).
+``[-16, 15]``; the shift==0 tie -- ``conv2d.py``
+carries an odd zero-shift product up to the even neighbour, this
+engine has no such branch (a zero shift folds ``tm`` in unchanged);
+and the bias added to the accumulator before the first tile (not
+after the last one).
+
+**CPU/GPU exact path constraint** (applies to
+``_matmul_f16f16_with_accumulator`` only, NOT the NPU fast path
+``_matmul_f16f16_with_accumulator_fp32``): the int64 shift/mask
+carrier must never be switched back to a floating point ``exp2``
+formulation — fp32-carried ``tile_mac`` (up to 2^36) exceeds the
+24-bit mantissa and the board alignment degrades.
+
+**NPU fast path deviations** (deploy-parity tolerance): the fold runs in fp32 (``exp2 + round + clamp``,
+not the int64 half-even chain), the MAC is a plain fp32 matmul,
+and the bias is saturated before seeding. NOT bit-exact — CPU/GPU
+keep the exact path; NPU training forwards only need
+deploy-parity tolerance. CPU / GPU keep the exact path.
 
 Naming convention of the fixed point pipeline: see ``conv2d.py``.
 """
@@ -39,11 +54,126 @@ import torch
 import torch.nn.functional as F
 
 from ....utils.vars import FIXED_SHIFT_VALUE_FP16_FP16_DEFAULT
+from .common import clamp_int32_exit
+from .common import run_row_blocked
+from .common import dequant_int_to_fp16
+from .common import get_pow2_shift_table
+from .matmul import _NPU_FAST_PATH
 from .common import saturate_to_int32 as _saturate_to_int32
 from .common import to_fixed_point_source
 from .shift_value_search import ShiftValueSearchMixin
 
 INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
+
+
+def _get_pow2_table(device):
+    """2**i fold table -- the shared per-device cache in common.py (the
+    37-entry fold table and the 63-entry exit table live in one cache)."""
+    return get_pow2_shift_table(device)
+
+
+def _fold_tile_into_accumulator(accumulator, tile_mac, tile_shift, pow2_table):
+    """Fold one tile's MAC result onto the accumulator: integer half-even.
+
+    Board semantics: the tile contribution is rounded ALONE as
+    ``round_half_even(tm * 2^-s)`` -- the half-even tie is decided on
+    the tile quotient ``q`` alone, NOT on the running accumulator
+    plus ``q`` (an integer shift/mask pair, zero rounding error,
+    identical to the hardware barrel shifter) -- and only then added
+    to the accumulator and saturated to INT32. Rounding the SUM
+    instead ties on the accumulated parity and flips every .5-tie
+    whose accumulator parity differs from the tile quotient parity
+    (~1.5% of tie elements vs the board), so the two forms are NOT
+    interchangeable: do not rewrite this back to
+    ``round_half_even(acc + tm * 2^-s)``.
+
+    This replaces the previous float64 ``exp2`` scaling + round path
+    (which was exact in fp64 but degraded to ~-36 dB board alignment
+    when the carry was switched to fp32 for NPU QAT: ``tile_mac``
+    reaches 2^36, beyond fp32's 24-bit mantissa). The integer q-tie
+    path works for any carry dtype.
+
+    This formulation uses only NPU-native operations: arithmetic
+    right shift (``>>``), bitwise AND (``&``), tensor gather from the
+    precomputed ``pow2_table`` and element-wise multiplication.
+
+    ``|tile_mac| < 16 * 2^16 * 2^16 = 2^36``; ``shift < 0`` scales by
+    at most 2^26: ``|tm << m| < 2^62``, all safely within int64.
+
+    Shared with the parity tests: ``test_convt_integer_parity``
+    drives this exact function, so a broken table index or clamp
+    guard here fails there.
+    """
+    # shift >= 0: rescale by 2^-s
+    pos = tile_shift >= 0
+    # table-index domain [0, 36] guarded HERE (the pow2 table carries
+    # 37 entries): a caller that forgot its arithmetic clamp can no
+    # longer index out of bounds -- the index saturates instead
+    sp = tile_shift.clamp_min(0).clamp_max(36).to(torch.int64)
+    # 2^s via gather from the precomputed table (not left shift)
+    den = pow2_table[sp]
+    # floor division via arithmetic right shift (not div/floor)
+    q = tile_mac >> sp
+    # remainder via mask (not subtract-multiply)
+    r = tile_mac & (den - 1)
+    base = accumulator + q
+    # half-even rounding: frac > 0.5 -> up, frac == 0.5 -> round to
+    # even. The tie is decided on the TILE quotient q alone (NOT on the
+    # running accumulator + q): tying it to the accumulated value flips
+    # every .5-tie whose accumulator parity differs from the tile parity.
+    twice = r * 2
+    up = twice > den
+    half = twice == den
+    odd = (q & 1) == 1
+    res_pos = base + (up | (half & odd)).to(torch.int64)
+    # shift < 0: integer product via multiplication (not left shift)
+    m = (-tile_shift).clamp_min(0).clamp_max(36).to(torch.int64)
+    res_neg = accumulator + tile_mac * pow2_table[m]
+    return torch.where(pos, res_pos, res_neg).clamp(INT32_MIN, INT32_MAX)
+
+
+def _matmul_f16f16_with_accumulator_fp32(
+    input_matrix, weight_matrix, fixed_shift_value, initial_accumulator
+):
+    """NPU fast path: fp32-carry chain for the convt F16 matmul (batched)."""
+    reduction_size = input_matrix.shape[-1]
+    num_rows = input_matrix.shape[-2]
+    if reduction_size % 16:
+        pad_size = 16 - reduction_size % 16
+        input_matrix = F.pad(input_matrix, (0, pad_size))
+        weight_matrix = F.pad(weight_matrix, (0, pad_size))
+        reduction_size = input_matrix.shape[-1]
+
+    from .matmul import _to_fixed_point_all_tiles_v3
+
+    num_tiles = reduction_size // 16
+    af, a_max_all = _to_fixed_point_all_tiles_v3(input_matrix, num_tiles)
+    bf, b_max_all = _to_fixed_point_all_tiles_v3(weight_matrix, num_tiles)
+    batch_shape = input_matrix.shape[:-2]
+    a_max = a_max_all.reshape(*batch_shape, num_rows, num_tiles)
+    b_max = b_max_all.reshape(weight_matrix.shape[0], num_tiles)
+
+    accumulator = initial_accumulator.to(torch.float32)
+
+    # fast path: plain fp32 matmul MAC + fp32 fold (deploy-parity,
+    # the same contract as the Linear/S8 fast-path entries)
+    for tile_index in range(num_tiles):
+        col_start = tile_index * 16
+        col_end = col_start + 16
+        mac = af[..., col_start:col_end] @ bf[:, col_start:col_end].transpose(-1, -2)
+        raw_shift = (
+            fixed_shift_value
+            - a_max[..., tile_index].unsqueeze(-1)
+            - b_max[..., tile_index]
+        ).clamp(-26, 36)
+        scaled = mac * torch.exp2((-raw_shift).to(torch.float32))
+        accumulator = torch.clamp(
+            torch.round(accumulator + scaled), INT32_MIN, INT32_MAX
+        )
+    # int64-domain exit clamp (see clamp_int32_exit): the int64 return
+    # stays inside the int32 range, so the callers' int32 casts are
+    # safe on every backend, the wrapping backends included
+    return clamp_int32_exit(accumulator)
 
 
 def _matmul_f16f16_with_accumulator(
@@ -52,10 +182,24 @@ def _matmul_f16f16_with_accumulator(
     """F16xF16 matmul accumulating onto ``initial_accumulator`` (INT32).
 
     The caller seeds the accumulator with the pre-scaled bias; every
-    tile result is folded in with a float64 round and the accumulator
-    is saturated to INT32 after each tile.
+    tile result is folded in with the exact integer half-even shift
+    (``_fold_tile_into_accumulator``) and the accumulator is saturated
+    to INT32 after each tile. NPU routes to the fp32-carry fast path.
     """
-    num_rows, reduction_size = input_matrix.shape
+    if input_matrix.device.type == _NPU_FAST_PATH:
+        return _matmul_f16f16_with_accumulator_fp32(
+            input_matrix, weight_matrix, fixed_shift_value, initial_accumulator
+        )
+    # the exact path is row-independent, so every production caller
+    # feeds it 2D row blocks (the batch-folded rows, row-blocked on
+    # CPU / GPU -- see run_row_blocked); the NPU fast path above takes
+    # the 3D (B, M, K) form in one vectorized call. A 3D input here
+    # would silently slice along the BATCH dim below, so the shape is
+    # part of this entry's contract
+    assert input_matrix.dim() == 2, (
+        'the exact path takes 2D row blocks, got {}D'.format(input_matrix.dim())
+    )
+    reduction_size = input_matrix.shape[-1]
     if reduction_size % 16:
         pad_size = 16 - reduction_size % 16
         input_matrix = F.pad(input_matrix, (0, pad_size))
@@ -76,6 +220,9 @@ def _matmul_f16f16_with_accumulator(
 
     # the accumulator starts from the caller's seed (the pre-added bias)
     accumulator = initial_accumulator.to(torch.int64)
+    # fetched once per call: the device cannot change between tiles,
+    # fetching it inside the loop only redoes the cache lookup every tile
+    pow2_table = _get_pow2_table(input_matrix.device)
     # one Cube instruction processes 16 consecutive K elements of both
     # operands (K was zero padded to a multiple of 16 above)
     for tile_index in range(reduction_size // 16):
@@ -114,14 +261,10 @@ def _matmul_f16f16_with_accumulator(
             -26,
             36,
         )
-
-        # float64 exp2 scaling replaces conv2d's integer half-even shift
-        tile_result = tile_mac.to(torch.float64) * torch.exp2(
-            (-tile_shift).to(torch.float64)
+        # exact integer rescaling, see _fold_tile_into_accumulator
+        accumulator = _fold_tile_into_accumulator(
+            accumulator, tile_mac, tile_shift, pow2_table
         )
-        # round + saturate to INT32 after every tile
-        accumulator = torch.round(accumulator.to(torch.float64) + tile_result)
-        accumulator = torch.clamp(accumulator, INT32_MIN, INT32_MAX).to(torch.int64)
     return accumulator
 
 
@@ -150,7 +293,11 @@ def _upsample_pad(
     the canvas reproduce the conv transpose padding semantics.
     Returns the strided-embedded input the conv transpose is computed from.
     """
-    in_channels, in_h, in_w = input_tensor.shape
+    has_batch = input_tensor.dim() == 4
+    if has_batch:
+        batch_size, in_channels, in_h, in_w = input_tensor.shape
+    else:
+        in_channels, in_h, in_w = input_tensor.shape
     upsampled_h = (in_h - 1) * stride_h + 1
     upsampled_w = (in_w - 1) * stride_w + 1
     dilated_kernel_h = (kernel_h - 1) * dilation_h + 1
@@ -184,18 +331,36 @@ def _upsample_pad(
     right_offset = dilated_kernel_w - 1 - pad_right
     padded_h = upsampled_h + top_offset + bottom_offset + output_padding_h
     padded_w = upsampled_w + left_offset + right_offset + output_padding_w
-    upsampled_input = torch.zeros(
-        in_channels,
-        padded_h,
-        padded_w,
-        dtype=input_tensor.dtype,
-        device=input_tensor.device,
-    )
-    upsampled_input[
-        :,
-        top_offset : top_offset + upsampled_h : stride_h,
-        left_offset : left_offset + upsampled_w : stride_w,
-    ] = input_tensor
+    if has_batch:
+        upsampled_input = torch.zeros(
+            batch_size,
+            in_channels,
+            padded_h,
+            padded_w,
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+    else:
+        upsampled_input = torch.zeros(
+            in_channels,
+            padded_h,
+            padded_w,
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+    if has_batch:
+        upsampled_input[
+            :,
+            :,
+            top_offset : top_offset + upsampled_h : stride_h,
+            left_offset : left_offset + upsampled_w : stride_w,
+        ] = input_tensor
+    else:
+        upsampled_input[
+            :,
+            top_offset : top_offset + upsampled_h : stride_h,
+            left_offset : left_offset + upsampled_w : stride_w,
+        ] = input_tensor
     return upsampled_input
 
 
@@ -214,14 +379,62 @@ def _im2col(upsampled_input, kernel_h, kernel_w, dilation_h, dilation_w, out_h, 
         torch.arange(kernel_w, device=upsampled_input.device) * dilation_w
     ).unsqueeze(1) + torch.arange(out_w, device=upsampled_input.device).unsqueeze(0)
 
-    # gather the dilated kernel taps: [cin, kh, out_h, kw, out_w]
-    gathered_rows = upsampled_input[:, row_indices]
-    patches = gathered_rows[:, :, :, column_indices]
-    # Patches are laid out as [out_h, out_w, kh, kw, cin]: rows are output
-    # positions, columns iterate the kernel window in the order
-    # kh, then kw, then cin.
+    # gather the dilated kernel taps; the indexing is explicit per rank
+    # so the 3D (single sample) and 4D (batched) paths stay parallel
+    if upsampled_input.dim() == 4:  # (B, C, H, W)
+        # (B, C, kh, ho, W) -> (B, C, kh, ho, kw, wo)
+        gathered = upsampled_input[:, :, row_indices, :]
+        patches = gathered[:, :, :, :, column_indices]
+        # (B, ho, wo, kh, kw, C): rows are output positions per batch,
+        # columns iterate the kernel window in the order kh, kw, cin
+        patches = patches.permute(0, 3, 5, 2, 4, 1)
+        k_size = kernel_h * kernel_w * upsampled_input.shape[1]
+        return patches.reshape(-1, out_h * out_w, k_size)
+    # 3D: (C, kh, ho, W) -> (C, kh, ho, kw, wo)
+    gathered = upsampled_input[:, row_indices]
+    patches = gathered[:, :, :, column_indices]
+    # (ho, wo, kh, kw, C) -> (ho*wo, K)
     patches = patches.permute(2, 4, 1, 3, 0)
     return patches.reshape(out_h * out_w, -1)
+
+
+def _convt_dense_weight(
+    w, in_channels, out_channels, kernel_h, kernel_w, groups, aligned_in_channels
+):
+    """Dense block-diagonal ConvTranspose weight over all channels.
+
+    ONNX ConvTranspose weight is ``[C_in, C_out // groups, kh, kw]``;
+    the board reduces the grouped conv transpose as ONE matmul over a
+    dense (aligned C_in, C_out, kh, kw) block-diagonal matrix (zeros
+    across groups, the channel axis zero padded to the 16-lane grid).
+
+    Vectorized scatter (bit-identical with the former per-group Python
+    slice loop): input channel ``ci`` (group ``g = ci // cinPg``) pairs
+    with the in-group output channel ``g * coutPg + j`` -- ONE
+    advanced-indexing assignment over the (in, coutPg, kh, kw) grid,
+    replacing the ``for group in range(groups)`` loop that cost one
+    slicing dispatch per group per training forward.
+    """
+    cin_pg = in_channels // groups
+    cout_pg = out_channels // groups
+    dense = torch.zeros(
+        aligned_in_channels,
+        out_channels,
+        kernel_h,
+        kernel_w,
+        dtype=w.dtype,
+        device=w.device,
+    )
+    ci_idx = torch.arange(in_channels, device=w.device)
+    j_idx = torch.arange(cout_pg, device=w.device)
+    co = (ci_idx // cin_pg).unsqueeze(1) * cout_pg + j_idx.unsqueeze(0)
+    dense[
+        ci_idx.view(-1, 1, 1, 1),
+        co.view(in_channels, cout_pg, 1, 1),
+        torch.arange(kernel_h, device=w.device).view(1, 1, kernel_h, 1),
+        torch.arange(kernel_w, device=w.device).view(1, 1, 1, kernel_w),
+    ] = w
+    return dense
 
 
 def _convt_weight_to_matrix(weight_group):
@@ -287,6 +500,12 @@ def convt_f16f16_int32(
 
     in_channels_per_group = in_channels // groups
     aligned_in_channels_per_group = ((in_channels_per_group + 15) // 16) * 16
+    # Board semantics for grouped ConvTranspose: ONE dense block-diagonal
+    # matmul over all input channels (per-group accumulation differs on
+    # ~1% of elements and is not board-bitwise).
+    use_dense_groups = groups > 1
+    if use_dense_groups:
+        aligned_in_channels = ((in_channels + 15) // 16) * 16
 
     result = torch.zeros(
         batch_size,
@@ -306,77 +525,144 @@ def convt_f16f16_int32(
         )
         result = result + bias_int32.view(1, out_channels, 1, 1)
 
-    # groups are reduced independently; every (batch, group) pair becomes
-    # one im2col matmul written back into its output channel slice
-    for batch_idx in range(batch_size):
-        for group_idx in range(groups):
-            group_start_channel = group_idx * in_channels_per_group
-            input_group = x[
-                batch_idx,
-                group_start_channel : group_start_channel + in_channels_per_group,
-            ]
-            weight_group = w[
-                group_start_channel : group_start_channel + in_channels_per_group
-            ]
-            if in_channels_per_group < aligned_in_channels_per_group:
-                # zero pad the channel axis of both operands up to the
-                # multiple of 16 (pad pairs run from the last dim backwards)
-                channel_pad = aligned_in_channels_per_group - in_channels_per_group
-                input_group = F.pad(input_group, (0, 0, 0, 0, 0, channel_pad))
-                weight_group = F.pad(weight_group, (0, 0, 0, 0, 0, 0, 0, channel_pad))
-            upsampled_input = _upsample_pad(
-                input_group,
-                kernel_h,
-                kernel_w,
-                stride_h,
-                stride_w,
-                dilation_h,
-                dilation_w,
-                pad_top,
-                pad_bottom,
-                pad_left,
-                pad_right,
-                output_padding_h,
-                output_padding_w,
-            )
-            input_columns = _im2col(
-                upsampled_input,
-                kernel_h,
-                kernel_w,
-                dilation_h,
-                dilation_w,
-                out_h,
-                out_w,
-            )
-            weight_matrix = _convt_weight_to_matrix(weight_group)
-            # seed the matmul with the current result so the pre-added
-            # bias rides along through the tile loop
-            initial_accumulator = (
-                result[
-                    batch_idx,
-                    group_idx * out_channels_per_group : (group_idx + 1)
-                    * out_channels_per_group,
-                ]
-                .permute(1, 2, 0)
-                .reshape(out_h * out_w, out_channels_per_group)
-            )
+    if use_dense_groups:
+        # dense block-diagonal weight over all channels (ONNX ConvTranspose
+        # layout: [C_in, C_out // groups, kh, kw])
+        dense_weight = _convt_dense_weight(
+            w,
+            in_channels,
+            out_channels,
+            kernel_h,
+            kernel_w,
+            groups,
+            aligned_in_channels,
+        )
+        weight_matrix = _convt_weight_to_matrix(dense_weight)
+        # vectorized over the whole batch: the 4D (B, C, H, W) input
+        # goes through _upsample_pad / _im2col / the engine matmul in
+        # one pass (B, M, K) x (N, K) -> (B, M, N), replacing the
+        # per-sample Python loop (B sequential iterations)
+        dense_input = F.pad(x, (0, 0, 0, 0, 0, aligned_in_channels - in_channels))
+        upsampled_input = _upsample_pad(
+            dense_input,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            dilation_h,
+            dilation_w,
+            pad_top,
+            pad_bottom,
+            pad_left,
+            pad_right,
+            output_padding_h,
+            output_padding_w,
+        )
+        input_columns = _im2col(
+            upsampled_input,
+            kernel_h,
+            kernel_w,
+            dilation_h,
+            dilation_w,
+            out_h,
+            out_w,
+        )  # (B, M, K)
+        initial_accumulator = result.permute(0, 2, 3, 1).reshape(
+            batch_size, out_h * out_w, out_channels
+        )
+        # memory guard on the exact path (see run_row_blocked): the
+        # folded rows AND the per-row initial accumulator slice
+        # together; the NPU fast path keeps the single 3D call
+        flat = input_columns.reshape(-1, input_columns.shape[-1])
+        acc_flat = initial_accumulator.reshape(-1, initial_accumulator.shape[-1])
+        if flat.device.type == _NPU_FAST_PATH:
             matmul_result = _matmul_f16f16_with_accumulator(
                 input_columns,
                 weight_matrix,
                 fixed_shift_value,
                 initial_accumulator,
-            )
-            # [out_h*out_w, cout_g] -> [cout_g, out_h, out_w]
-            matmul_result = matmul_result.T.reshape(
-                out_channels_per_group, out_h, out_w
-            )
-            result[
-                batch_idx,
-                group_idx * out_channels_per_group : (group_idx + 1)
-                * out_channels_per_group,
-            ] = matmul_result.to(torch.int32)
-    result = torch.clamp(result, INT32_MIN, INT32_MAX)
-    return result
+            )  # (B, M, N) or int64 depending on path
+        else:
+            matmul_result = run_row_blocked(
+                flat.shape[0],
+                flat.shape[1],
+                lambda s, e: _matmul_f16f16_with_accumulator(
+                    flat[s:e], weight_matrix, fixed_shift_value, acc_flat[s:e]
+                ),
+            ).view(input_columns.shape[0], input_columns.shape[1], -1)
+        result = (
+            matmul_result.transpose(-1, -2)
+            .reshape(batch_size, out_channels, out_h, out_w)
+            .to(torch.int32)
+        )
+        result = torch.clamp(result, INT32_MIN, INT32_MAX)
+        return result
+
+    # groups == 1 (the dense branch above took every groups > 1 case):
+    # the whole batch in ONE engine call, mirroring the dense branch --
+    # the engine's per-row math is batch-independent, so the result is
+    # bit-identical to the former per-sample loop without its
+    # batch_size-fold engine-call overhead (the fixed decode + tile
+    # dispatch cost per call dominates NPU training forwards)
+    if in_channels < aligned_in_channels_per_group:
+        # zero pad the channel axis of both operands up to the multiple
+        # of 16 (pad pairs run from the last dim backwards)
+        channel_pad = aligned_in_channels_per_group - in_channels
+        x = F.pad(x, (0, 0, 0, 0, 0, channel_pad))
+        w = F.pad(w, (0, 0, 0, 0, 0, 0, 0, channel_pad))
+    upsampled_input = _upsample_pad(
+        x,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        dilation_h,
+        dilation_w,
+        pad_top,
+        pad_bottom,
+        pad_left,
+        pad_right,
+        output_padding_h,
+        output_padding_w,
+    )
+    input_columns = _im2col(
+        upsampled_input,
+        kernel_h,
+        kernel_w,
+        dilation_h,
+        dilation_w,
+        out_h,
+        out_w,
+    )  # (B, M, K)
+    weight_matrix = _convt_weight_to_matrix(w)
+    initial_accumulator = result.permute(0, 2, 3, 1).reshape(
+        batch_size, out_h * out_w, out_channels
+    )
+    # memory guard on the exact path, the same as the dense branch
+    # above (see run_row_blocked)
+    flat = input_columns.reshape(-1, input_columns.shape[-1])
+    acc_flat = initial_accumulator.reshape(-1, initial_accumulator.shape[-1])
+    if flat.device.type == _NPU_FAST_PATH:
+        matmul_result = _matmul_f16f16_with_accumulator(
+            input_columns,
+            weight_matrix,
+            fixed_shift_value,
+            initial_accumulator,
+        )  # (B, M, N)
+    else:
+        matmul_result = run_row_blocked(
+            flat.shape[0],
+            flat.shape[1],
+            lambda s, e: _matmul_f16f16_with_accumulator(
+                flat[s:e], weight_matrix, fixed_shift_value, acc_flat[s:e]
+            ),
+        ).view(input_columns.shape[0], input_columns.shape[1], -1)
+    result = (
+        matmul_result.transpose(-1, -2)
+        .reshape(batch_size, out_channels, out_h, out_w)
+        .to(torch.int32)
+    )
+    return torch.clamp(result, INT32_MIN, INT32_MAX)
 
 
 def convt_f16f16(
@@ -390,7 +676,7 @@ def convt_f16f16(
     output_shape,
     fixed_shift_value=42,
 ):
-    """fp16fixed F16xF16 conv transpose2d, functional entry (legacy compatible)."""
+    """fp16fixed F16xF16 conv transpose2d, functional entry (signature kept from the reference)."""
     int32_result = convt_f16f16_int32(
         x,
         w,
@@ -402,11 +688,12 @@ def convt_f16f16(
         output_shape,
         fixed_shift_value,
     )
-    # back to real value: divide by 2**(58 - sv), the accumulator grid
-    out = (int32_result.to(torch.float32) / float(1 << (58 - fixed_shift_value))).to(
-        torch.float16
-    )
-    return out
+    # back to real value: divide by 2**(58 - sv), the accumulator grid.
+    # The exit runs entirely in the int64 domain and assembles the fp16
+    # bit fields: an fp32/fp64 intermediate rounds the int32 grid first
+    # on the NPU (bitwise-verified) and flips accumulators beyond 2**24
+    # by one fp16 ulp; the integer path is exact on every backend.
+    return dequant_int_to_fp16(int32_result, fixed_shift_value - 58)
 
 
 class Fp16FixedConvTranspose2d(ShiftValueSearchMixin, torch.nn.ConvTranspose2d):

@@ -42,6 +42,7 @@ RETRAIN_DATA_CONFIG = 'retrain_data_config'
 RETRAIN_WEIGHT_CONFIG = 'retrain_weight_config'
 BATCH_NUM = 'batch_num'
 FAKEQUANT_PRECISION_MODE = 'fakequant_precision_mode'
+ENABLE_SHIFT_VALUE = 'enable_shift_value'
 
 
 class RetrainConfigBase:
@@ -213,6 +214,13 @@ class RetrainConfigBase:
         self.config_tree.set_strong_check(False)
         self.config_tree.build(config, supported_layers)
         ordered_config = self.config_tree.dump()
+        # the PTQ-side alignment (_clear_weight_only_act_defaults): a
+        # weight-only layer's activation section is written EMPTY to
+        # the json -- the per-layer determination stays visible to the
+        # parse-time recollection AND to the documented hand-edit
+        # workflow (a hand-added activation entry flips the layer back
+        # to the regular full-quantization QAT)
+        _clear_weight_only_act_defaults(ordered_config)
         self.set_config_by_graph_construct(ordered_config, graph)
 
         self._del_reduant_config(
@@ -306,12 +314,25 @@ class RetrainConfigBase:
 
         with open(config_file, 'r') as fid:
             quant_config = json.load(fid, object_pairs_hook=_detect_repetitive_key_hook)
+        # the raw json BEFORE the tree default refilling: the only
+        # place the layer's ACTUAL activation section (hand-edited or
+        # generated) is still visible -- the marker recollection reads
+        # it (aligned with the PTQ side's parse-time derivation)
+        raw_user_config = copy.deepcopy(quant_config)
 
         valid_layers = self.get_supported_layers(graph)
 
         self._check_reduant_config(quant_config)
         self.config_tree.build(quant_config, valid_layers)
         quant_config = self.config_tree.dump()
+        # re-derive the weight-only marker from the layers' ACTUAL
+        # activation sections (aligned with the PTQ side's
+        # _collect_weight_only_layers, which derives at parse time):
+        # the user may hand-edit the json (the documented workflow) --
+        # trusting the generated marker there would convert an
+        # act-quantized layer back to weight-only, or silently drop
+        # the scheme entirely when the marker is deleted.
+        _recollect_weight_only_layers(quant_config, raw_user_config)
         valid_layers_refilled = self.get_supported_layers(graph)
         self._del_reduant_config(quant_config, valid_layers_refilled, dict())
         self.skip_int4_unpackable_layers(graph, quant_config)
@@ -360,6 +381,10 @@ class RetrainConfigBase:
         # del fakequant_precision_mode if DEFAULT
         if ordered_config[FAKEQUANT_PRECISION_MODE] == 'DEFAULT':
             del ordered_config[FAKEQUANT_PRECISION_MODE]
+        # del enable_shift_value if off (the default keeps the config
+        # file identical to the original layout)
+        if ordered_config.get(ENABLE_SHIFT_VALUE) == 'off':
+            del ordered_config[ENABLE_SHIFT_VALUE]
         # del no-key config
         check_list = list(ordered_config.keys())
         for key in check_list:
@@ -508,6 +533,53 @@ def get_layers_from_config(quant_config, global_keys):
     return layer_names
 
 
+def _clear_weight_only_act_defaults(ordered_config):
+    """Empty the activation sections of the weight-only layers.
+
+    The tree rebuild refills the default activation params into every
+    layer; the weight-only layers must carry the EMPTY section in the
+    generated json (the PTQ side does the same via
+    ``_clear_weight_only_act_defaults``): the emptiness IS the
+    per-layer weight-only signal the parse-time recollection reads,
+    and a hand-edited activation entry (the documented workflow)
+    flips the layer out of the scheme -- exactly the observable
+    contract fujun19 requires."""
+    for layer in ordered_config.get('weight_only_layers', []):
+        layer_config = ordered_config.get(layer)
+        if isinstance(layer_config, dict) and layer_config.get('retrain_enable'):
+            layer_config[RETRAIN_DATA_CONFIG] = {}
+
+
+def _recollect_weight_only_layers(quant_config, raw_user_config):
+    """Re-derive ``weight_only_layers`` at parse time from the layers'
+    ACTUAL activation sections (the raw json, before the tree
+    default refilling).
+
+    The PTQ-side alignment (``_collect_weight_only_layers`` in
+    common/config/config_base.py derives the same fact at parse time):
+    the user may hand-edit the json (the documented workflow in
+    qat_config_param.md) -- trusting the generated marker would
+    convert an act-quantized layer back to weight-only, and deleting
+    the marker would silently disable the scheme. A layer with a
+    hand-written activation entry (an explicitly quantized activation)
+    is NOT weight-only; an empty or absent activation section IS (the
+    generated weight-only layers carry exactly the empty section).
+    """
+    scheme = quant_config.get('enable_shift_value', 'off')
+    if scheme == 'off':
+        quant_config.pop('weight_only_layers', None)
+        return
+    marker = []
+    for layer, layer_config in quant_config.items():
+        if not isinstance(layer_config, dict) or layer == 'support_types':
+            continue
+        if not layer_config.get('retrain_enable'):
+            continue
+        if not (raw_user_config.get(layer) or {}).get('retrain_data_config'):
+            marker.append(layer)
+    quant_config['weight_only_layers'] = marker
+
+
 def check_dst_type_legal(layer_data_config, layer_weight_config):
     '''check if data/weight config has the same dst_type'''
     data_dst_type = layer_data_config.get(DST_TYPE, INT8)
@@ -542,6 +614,14 @@ def _generate_retrain_config(proto, qat_layers, config, no_default):
     Params: qat_layers, a dict
     Params: config, a dict, to contain the retrain config
     """
+    # the per-layer weight-only determination: the raw proto still
+    # distinguishes "an activation section the user never touched"
+    # (RetrainProtoConfig preserves it as an EMPTY dict under the
+    # shift-value scheme) from a user-configured one -- the config
+    # tree below REFILLS the default activation params into every
+    # layer entry, so the marker list is collected here (where the
+    # emptiness is still visible) and carried through the rebuild
+    weight_only_layers = []
     data_config = proto.get_retrain_data_quant_config()
     weights_config = proto.get_retrain_weights_config()
     override_layers, _, _ = proto.get_override_layers()
@@ -582,6 +662,13 @@ def _generate_retrain_config(proto, qat_layers, config, no_default):
         else:
             config[layer][RETRAIN_DATA_CONFIG] = data_config.copy()
             config[layer][RETRAIN_WEIGHT_CONFIG] = weights_config.copy()
+        if config[layer][RETRAIN_ENABLE] and not config[layer][RETRAIN_DATA_CONFIG]:
+            # the activation section is empty (the user never touched
+            # it): the layer joins the shift-value scheme as weight-only
+            # -- every retrain layer trains with the (default or
+            # explicit) weight quantization, the weight half of the
+            # rule needs no separate check at this assembly point
+            weight_only_layers.append(layer)
         check_dst_type_legal(
             config[layer][RETRAIN_DATA_CONFIG], config[layer][RETRAIN_WEIGHT_CONFIG]
         )
@@ -590,6 +677,16 @@ def _generate_retrain_config(proto, qat_layers, config, no_default):
             and layer_type == 'AvgPool'
         ):
             config[layer][RETRAIN_ENABLE] = False
+    # the marker rides at the top level (a global key the tree knows);
+    # with the scheme off the emptiness never occurs and the list is
+    # empty -- the key stays absent from the json in that case
+    if weight_only_layers:
+        # the trailing disable passes (INT4 AvgPool) may have turned a
+        # collected layer off -- keep the marker consistent with the
+        # final retrain_enable
+        config['weight_only_layers'] = [
+            layer for layer in weight_only_layers if config[layer][RETRAIN_ENABLE]
+        ]
 
 
 def _generate_prune_config(proto, prunable_layers, no_default, config, prune_type):

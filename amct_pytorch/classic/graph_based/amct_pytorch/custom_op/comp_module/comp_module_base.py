@@ -36,6 +36,7 @@ from ....amct_pytorch.custom_op.selective_prune.selective_prune import (
 )
 from ....amct_pytorch.custom_op.utils import copy_tensor
 from ....amct_pytorch.custom_op.utils import tensor
+from ....amct_pytorch.common.shift_value.const import FP16_FP16, FP16_INT8
 from ....amct_pytorch.utils.vars import FLT_EPSILON
 from ....amct_pytorch.utils.log import LOGGER
 
@@ -91,6 +92,36 @@ class CompModuleBase(nn.Module):
         self.common_config['need_sync'] = need_sync
         self.common_config['process_group'] = process_group
         self.common_config['world_size'] = world_size
+
+        # shift-value-aware QAT regimes skip the INT8 fake quant path:
+        # the training forward simulates the fp16fixed error on
+        # top of the FP operands (see comp_module_linear / conv2d /
+        # conv_transpose2d forward), no activation / weight INT8 fake
+        # quant may alter them beforehand. A structured-pruning retrain
+        # (comp_algs carries COMP_ALG_PRUNE, e.g. the compress+retrain
+        # flow of insert_retrain_pass reusing a prune-replaced module)
+        # still has to apply / refresh the prune mask: run the prune part
+        # of wts_comp here and skip only the INT8 quant, so the mask is
+        # both applied and kept training (the sim_weight plumbing of
+        # the CompModule forward passes the pruned weight into the STE
+        # simulation too)
+        shift_value_regime = self.common_config.get('shift_value_regime')
+        if shift_value_regime == FP16_FP16:
+            weight = self.replaced_module.weight
+            if COMP_ALG_PRUNE in self.comp_algs:
+                weight = self._wts_prune(weight, self.wts_config, self.common_config)
+            if self.cur_batch < 100:
+                self.cur_batch += 1
+            return inputs, weight
+        if shift_value_regime == FP16_INT8:
+            # weight-only: keep the weight INT8 fake quant (the deployed
+            # operand), the activation stays FP16
+            compressed_weights = self.wts_comp(
+                self.replaced_module.weight, self.wts_config, self.common_config
+            )
+            if self.cur_batch < 100:
+                self.cur_batch += 1
+            return inputs, compressed_weights
 
         # Compress activations.
         if self.acts_comp_reuse:
@@ -159,6 +190,25 @@ class CompModuleBase(nn.Module):
                 weights, wts_config, common_config
             )
         return compressed_weights
+
+    def _shift_value_weight_quant_info(self):
+        """Weight quant factors for the fp16_int8 fixed point simulation.
+
+        The scales / offsets are the very same ones the RetrainQuant
+        eval flushes into the record, so the rebuilt int8 weight is
+        bit-exact with the deploy path quantization. NO CACHE:
+        ``_wts_quant`` updates these buffers via ``copy_tensor``
+        (``target.data.copy_()``) which does NOT bump ``_version``,
+        and there is no ``train()`` / ``load_state_dict`` override to
+        clear a stale entry -- a cached first-eval snapshot would
+        silently diverge the simulation / record / deploy triple.
+        Every call reads the current values.
+        """
+        return {
+            'scale_w': self.wts_scales.detach().cpu().tolist(),
+            'offset_w': self.wts_offsets.detach().cpu().tolist(),
+            'wts_type': 'INT8',
+        }
 
     def _init_output(self):
         # Register quantitative parameters.

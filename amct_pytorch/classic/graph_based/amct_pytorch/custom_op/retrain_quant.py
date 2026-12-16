@@ -25,6 +25,11 @@ from ...amct_pytorch.custom_op.ifmr.ifmr import IFMR
 from ...amct_pytorch.custom_op.utils import copy_tensor
 from ...amct_pytorch.custom_op.utils import tensor
 from ...amct_pytorch.custom_op.utils import process_scale
+from ...amct_pytorch.common.shift_value.const import (
+    FP16_FP16,
+    FP16_INT8,
+    default_shift_value,
+)
 from ...amct_pytorch.utils.vars import BATCH_NUM
 from ...amct_pytorch.common.utils.vars_util import FORCE_FP16_QUANT
 
@@ -58,7 +63,25 @@ class RetrainQuant(nn.Module):
         super(RetrainQuant, self).__init__()
         self.common_config = quant_module.common_config
         self.quant_module = quant_module
-        self.do_init = quant_module.act_config.get('ifmr_init')
+        # shift-value-aware QAT: the regime comes from enable_shift_value
+        # (a training-scheme switch). The QAT forward never searches a
+        # candidate list and never reads the record; the record is the
+        # OUTPUT medium of the save stage, carrying the very same regime
+        # default value the training forward simulated with.
+        self.shift_value_regime = self.common_config.get('shift_value_regime')
+        self.fixed_shift_value = self.common_config.get('fixed_shift_value')
+        if self.shift_value_regime is not None and self.fixed_shift_value is None:
+            # same default-value fallback as the single-op QAT path
+            # (fixed_ops._init_fixed_regime): a regime entry without an
+            # explicit fixed_shift_value trains (and records) with the
+            # regime default instead of failing at record flush time
+            self.fixed_shift_value = default_shift_value(self.shift_value_regime)
+        if self.shift_value_regime is not None:
+            # the activations stay FP16 on both fp16fixed regimes, no IFMR
+            # activation calibration is needed
+            self.do_init = False
+        else:
+            self.do_init = quant_module.act_config.get('ifmr_init')
         self.init_module = None
         if self.do_init:
             self.init_module = IFMR(
@@ -95,8 +118,14 @@ class RetrainQuant(nn.Module):
             quant_module = self.quant_module.acts_comp_reuse
         else:
             quant_module = self.quant_module
-        self.scale_d = quant_module.acts_scale
-        self.offset_d = quant_module.acts_offset
+        if self.shift_value_regime is None:
+            self.scale_d = quant_module.acts_scale
+            self.offset_d = quant_module.acts_offset
+        else:
+            # the fp16fixed regimes keep the activation FP16, the activation
+            # factors stay unset (they are never recorded either)
+            self.scale_d = None
+            self.offset_d = None
         # assignment instead of reference
         # if, channel-wise False, has bn, quant_module.num_scales has expand.
         # else, channel-wise True.
@@ -120,12 +149,13 @@ class RetrainQuant(nn.Module):
             # if channel-wise F & BN. scale_w and offset_w expand.
             self.scale_w = self.scale_w.to(scale.device).abs() * abs(scale).detach()
 
-        self.scale_d, self.offset_d = process_scale(
-            self.scale_d,
-            self.offset_d,
-            True,
-            self.quant_module.act_config.get(NUM_BITS),
-        )
+        if self.shift_value_regime is None:
+            self.scale_d, self.offset_d = process_scale(
+                self.scale_d,
+                self.offset_d,
+                True,
+                self.quant_module.act_config.get(NUM_BITS),
+            )
         self.scale_w, self.offset_w = process_scale(
             self.scale_w,
             self.offset_w,
@@ -216,31 +246,51 @@ class RetrainQuant(nn.Module):
 
         if not self.training and not self.do_init:
             self.cur_batch += 1
-            if self.cur_batch == 1:
+            if self.cur_batch == 1 and self.shift_value_regime is None:
+                self.update_quant_factor()
+            elif self.cur_batch == 1 and self.shift_value_regime == FP16_INT8:
+                # weight-only: the activation factors stay unset, the
+                # weight factors feed the 'arq' record below
                 self.update_quant_factor()
 
             if self.common_config.get('fakequant_precision_mode') == FORCE_FP16_QUANT:
                 self.record_module.fakquant_precision_mode = FORCE_FP16_QUANT
 
             if not self.write_done_flag:
-                self.record_module(
-                    layers_name,
-                    'ifmr',
-                    {
-                        SCALE_D: self.scale_d.cpu().tolist(),
-                        'offset_d': int(self.offset_d.cpu().tolist()),
-                        'num_bits': self.quant_module.act_config.get(NUM_BITS),
-                    },
-                )
-                self.record_module(
-                    layers_name,
-                    'arq',
-                    {
-                        SCALE_W: self.scale_w.cpu().tolist(),
-                        'offset_w': list(map(int, self.offset_w.cpu().tolist())),
-                        'num_bits': self.quant_module.wts_config.get(NUM_BITS),
-                    },
-                )
+                if self.shift_value_regime != FP16_FP16:
+                    # full-quantization path or the weight-only
+                    # regime: flush the activation factors (ifmr) and
+                    # the weight factors (arq); the fp16_fp16 regime has
+                    # no quant factor at all
+                    if self.shift_value_regime is None:
+                        self.record_module(
+                            layers_name,
+                            'ifmr',
+                            {
+                                SCALE_D: self.scale_d.cpu().tolist(),
+                                'offset_d': int(self.offset_d.cpu().tolist()),
+                                'num_bits': self.quant_module.act_config.get(NUM_BITS),
+                            },
+                        )
+                    self.record_module(
+                        layers_name,
+                        'arq',
+                        {
+                            SCALE_W: self.scale_w.cpu().tolist(),
+                            'offset_w': list(map(int, self.offset_w.cpu().tolist())),
+                            'num_bits': self.quant_module.wts_config.get(NUM_BITS),
+                        },
+                    )
+                if self.shift_value_regime is not None:
+                    # write the training-time default fixed_shift_value,
+                    # never overwrite the quant factors of the same entry
+                    # (the single write_done_flag above guards the whole
+                    # block: the record is flushed once per eval pass)
+                    self.record_module(
+                        layers_name,
+                        'fixed_shift_value',
+                        {'fixed_shift_value': self.fixed_shift_value},
+                    )
                 self.write_done_flag = True
         else:
             self.cur_batch = 0

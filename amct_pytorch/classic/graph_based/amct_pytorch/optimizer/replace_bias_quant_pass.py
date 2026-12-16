@@ -30,7 +30,7 @@ class ReplaceBiasQuantPass(BaseFusionPass):
     APIs: match_pattern, do_pass
     """
 
-    def __init__(self, records):
+    def __init__(self, records, shift_records=None):
         """
         Function: init object
         Parameter:
@@ -39,6 +39,7 @@ class ReplaceBiasQuantPass(BaseFusionPass):
         """
         BaseFusionPass.__init__(self)
         self.records = records
+        self.shift_records = shift_records or {}
 
     def match_pattern(self, node):
         """
@@ -58,9 +59,13 @@ class ReplaceBiasQuantPass(BaseFusionPass):
             return False
 
         if self.records.get(node.name).get('data_scale') is None:
-            # weight-only (no activation quant factors): the bias
-            # stays FP16, same gate as InsertBiasQuantPass /
-            # InsertQuantPass / InsertDequantPass
+            if node.name in self.shift_records:
+                # weight-only with sv: the bias was quantized onto the
+                # int32 accumulator grid; the fakequant path reverses it
+                # with the same sv-scaled deq_scale
+                return True
+            # weight-only without sv: the bias stays FP16, same gate as
+            # InsertBiasQuantPass / InsertQuantPass / InsertDequantPass
             return False
 
         return True
@@ -113,7 +118,18 @@ class ReplaceBiasQuantPass(BaseFusionPass):
         if object_node.type in RNN_LAYER_TYPE:
             float_bias = self.fakequant_rnn_bias(int32_bias, object_node.name)
         else:
-            float_bias = int32_bias.astype(np.float32)
+            shift_value = self.shift_records.get(object_node.name, {}).get(
+                'fixed_shift_value'
+            )
+            scale_d = self.records.get(object_node.name).get('data_scale')
+            if scale_d is None and shift_value is not None:
+                # weight-only with sv: reverse with the same sv-scaled
+                # deq_scale the deploy path used
+                scale_w = self.records.get(object_node.name).get('weight_scale')
+                deq_scale = scale_w.reshape([-1]) * (2.0 ** (shift_value - 29))
+                float_bias = int32_bias.astype(np.float32) * deq_scale
+            else:
+                float_bias = int32_bias.astype(np.float32)
 
         bias_helper.clear_data()
         bias_helper.set_data(float_bias.reshape(-1), 'FLOAT')
@@ -142,7 +158,13 @@ class ReplaceBiasQuantPass(BaseFusionPass):
             scale_w = np.repeat(scale_w, weight_bias.size // scale_w.size)
 
         scale_d = self.records.get(layer_name).get('data_scale')
-        deq_scale = np.multiply(scale_w, scale_d).reshape([-1])
+        shift_value = self.shift_records.get(layer_name, {}).get('fixed_shift_value')
+        if scale_d is None and shift_value is not None:
+            # weight-only with sv: reverse with the same sv-scaled
+            # deq_scale the deploy path used
+            deq_scale = scale_w.reshape([-1]) * (2.0 ** (shift_value - 29))
+        else:
+            deq_scale = np.multiply(scale_w, scale_d).reshape([-1])
         weight_bias = weight_bias.astype(np.float32) * deq_scale
 
         scale_r = self.records.get(layer_name).get('recurrence_weight_scale')

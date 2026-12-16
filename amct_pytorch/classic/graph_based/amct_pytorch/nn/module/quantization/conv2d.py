@@ -20,6 +20,13 @@ from torch.nn import functional as F
 
 from .....amct_pytorch.nn.module.quantization.qat_base import QATBase
 from .....amct_pytorch.common.utils.vars_util import INT4, INT8
+from .....amct_pytorch.common.shift_value.const import FP16_INT8
+from .....amct_pytorch.custom_op.qdq_symbolic import (
+    is_dynamo_export,
+)
+
+
+from .....amct_pytorch.common.shift_value.ste import apply_shift_value_fake_quant
 from .....amct_pytorch.utils.vars import DST_TYPE
 
 SUPPORTED_DATA_DIMS = 4
@@ -100,4 +107,17 @@ class Conv2dQAT(nn.Conv2d, QATBase):
             self.dilation,
             self.groups,
         )
+        if self.shift_value_regime is not None and not is_dynamo_export():
+            output = apply_shift_value_fake_quant(
+                self,
+                inputs,
+                output,
+                self.shift_value_regime,
+                self.fixed_shift_value,
+                weight_quant_info=(
+                    self._shift_value_weight_quant_info()
+                    if self.shift_value_regime == FP16_INT8
+                    else None
+                ),
+            )
         return output

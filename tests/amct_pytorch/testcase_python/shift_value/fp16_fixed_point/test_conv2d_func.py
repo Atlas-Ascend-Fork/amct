@@ -17,7 +17,7 @@
 # ----------------------------------------------------------------------------
 """Functional and precision tests of the fp16fixed conv2d references.
 
-Covers the legacy reference directly and checks the refactored
+Covers the reference implementation directly and checks the refactored
 functional entry (``conv2d.conv_f16f16``) bit-exactly against it
 on the geometry / dynamic range combinations the class level tests do
 not reach (non square kernels, asymmetric pads, subnormal inputs,
@@ -44,9 +44,11 @@ from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.fp16_fixed_point.co
 from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.fp16_fixed_point.conv2d import (
     conv_f16f16 as new_conv_f16f16,
 )
+from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.fp16_fixed_point.common import (
+    dequant_int_to_fp16 as _dequant_int_to_fp16,
+)
 from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.fp16_fixed_point.conv2d import (
     _matmul_f16f16_int32,
-    _to_fp16_single_round,
 )
 
 pytestmark = [pytest.mark.cpu, pytest.mark.slow]
@@ -151,7 +153,7 @@ class TestLegacyConvF16F16(unittest.TestCase):
 
 
 class TestNewConvF16F16ParityWithLegacy(unittest.TestCase):
-    """Bit-exact parity of the refactored entry vs the legacy reference.
+    """Bit-exact parity of the refactored entry vs the reference implementation.
 
     The combinations here extend the class level parity matrix: non
     square kernels, asymmetric pads, non square strides / dilations,
@@ -181,8 +183,8 @@ class TestNewConvF16F16ParityWithLegacy(unittest.TestCase):
         )
         bias = (torch.randn(cout) * 0.1).to(torch.float16) if use_bias else None
         new_out = new_conv_f16f16(x, weight, bias, pads, strides, dilations, groups, 42)
-        legacy_out = conv_f16f16(x, weight, bias, pads, strides, dilations, groups, 42)
-        return new_out, legacy_out, x, weight, bias
+        ref_out = conv_f16f16(x, weight, bias, pads, strides, dilations, groups, 42)
+        return new_out, ref_out, x, weight, bias
 
     def _assert_precision(self, out, ref):
         rel = (out.float() - ref).abs() / (ref.abs() + 1e-2)
@@ -202,42 +204,40 @@ class TestNewConvF16F16ParityWithLegacy(unittest.TestCase):
         )
 
     def test_non_square_kernel(self):
-        new_out, legacy_out, x, w, b = self._run(
+        new_out, ref_out, x, w, b = self._run(
             8, 12, (3, 5), (1, 1, 1, 1), (1, 1), (1, 1)
         )
         self.assertEqual(tuple(new_out.shape), (2, 12, 8, 6))
-        self.assertTrue(torch.equal(new_out, legacy_out))
+        self.assertTrue(torch.equal(new_out, ref_out))
         self._assert_precision(
             new_out, self._conv_ref(x, w, b, (1, 1, 1, 1), (1, 1), (1, 1), 1)
         )
 
     def test_asymmetric_pads_non_square_geometry(self):
         pads, strides, dilations = (1, 0, 2, 0), (2, 1), (1, 2)
-        new_out, legacy_out, x, w, b = self._run(
-            6, 10, (3, 5), pads, strides, dilations
-        )
+        new_out, ref_out, x, w, b = self._run(6, 10, (3, 5), pads, strides, dilations)
         # out_h = (8 + 1 + 0 - 3) // 2 + 1 = 4, out_w = (8 + 2 + 0 - 9) + 1 = 2
         self.assertEqual(tuple(new_out.shape), (2, 10, 4, 2))
-        self.assertTrue(torch.equal(new_out, legacy_out))
+        self.assertTrue(torch.equal(new_out, ref_out))
         self._assert_precision(
             new_out, self._conv_ref(x, w, b, pads, strides, dilations, 1)
         )
 
     def test_groups_with_partial_channel_block(self):
-        new_out, legacy_out, x, w, b = self._run(
+        new_out, ref_out, x, w, b = self._run(
             6, 12, (3, 3), (1, 1, 1, 1), (1, 1), (1, 1), groups=2
         )
         self.assertEqual(tuple(new_out.shape), (2, 12, 8, 8))
-        self.assertTrue(torch.equal(new_out, legacy_out))
+        self.assertTrue(torch.equal(new_out, ref_out))
         self._assert_precision(
             new_out, self._conv_ref(x, w, b, (1, 1, 1, 1), (1, 1), (1, 1), 2)
         )
 
     def test_subnormal_inputs(self):
-        new_out, legacy_out, x, w, b = self._run(
+        new_out, ref_out, x, w, b = self._run(
             8, 16, (3, 3), (1, 1, 1, 1), (1, 1), (1, 1), value_scale=1e-5
         )
-        self.assertTrue(torch.equal(new_out, legacy_out))
+        self.assertTrue(torch.equal(new_out, ref_out))
         self.assertTrue(torch.any(new_out != 0))
         self._assert_precision(
             new_out, self._conv_ref(x, w, b, (1, 1, 1, 1), (1, 1), (1, 1), 1)
@@ -248,8 +248,8 @@ class TestNewConvF16F16ParityWithLegacy(unittest.TestCase):
         weight = torch.full((12, 8, 3, 3), 65504.0, dtype=torch.float16)
         bias = torch.zeros(12, dtype=torch.float16)
         new_out = new_conv_f16f16(x, weight, bias, (1, 1, 1, 1), (1, 1), (1, 1), 1, 42)
-        legacy_out = conv_f16f16(x, weight, bias, (1, 1, 1, 1), (1, 1), (1, 1), 1, 42)
-        self.assertTrue(torch.equal(new_out, legacy_out))
+        ref_out = conv_f16f16(x, weight, bias, (1, 1, 1, 1), (1, 1), (1, 1), 1, 42)
+        self.assertTrue(torch.equal(new_out, ref_out))
         self.assertTrue(torch.isfinite(new_out.float()).all())
         # the saturated accumulator dequantizes onto the largest fp16 value
         self.assertTrue(torch.all(new_out == 32768.0))
@@ -597,17 +597,18 @@ def _pre_r5_matmul_f16f16_int32(
 
 
 class TestDequantSingleRound(unittest.TestCase):
-    """The dequant cast must round ONCE (f64 -> fp16), like the frozen
-    references' numpy astype. torch's cast routes through float32, so
-    values adjacent to an fp16 midpoint double round (the reviewer's
-    seed 91 / sv 34 example: accumulator 2100822015, real value
-    125.21874994..., just below the 125.21875 midpoint)."""
+    """The int-domain exit must round ONCE, like the frozen references'
+    numpy astype. torch's cast routes through float32, so values
+    adjacent to an fp16 midpoint double round (the reviewer's seed 91 /
+    sv 34 example: accumulator 2100822015, real value 125.21874994...,
+    just below the 125.21875 midpoint)."""
 
     def test_midpoint_neighbour_single_rounds_down(self):
         k = torch.tensor([2100822015], dtype=torch.int64)
-        v = k.to(torch.float64) * 2.0**-24
-        self.assertEqual(_to_fp16_single_round(v).item(), 125.1875)
+        out = _dequant_int_to_fp16(k, -24)
+        self.assertEqual(out.item(), 125.1875)
         # and the double rounded torch cast crosses the midpoint
+        v = k.to(torch.float64) * 2.0**-24
         self.assertEqual(v.to(torch.float16).item(), 125.25)
 
     def test_midpoint_zone_random(self):
@@ -615,8 +616,8 @@ class TestDequantSingleRound(unittest.TestCase):
         k = torch.randint(
             2100822015 - 500000, 2100822015 + 500000, (1000000,), generator=g
         )
+        single = _dequant_int_to_fp16(k, -24)
         v = k.to(torch.float64) * 2.0**-24
-        single = _to_fp16_single_round(v)
         ref = torch.from_numpy(v.numpy().astype(np.float16))
         self.assertTrue(torch.equal(single, ref))
         # the zone really separates the two casts (non-vacuous)

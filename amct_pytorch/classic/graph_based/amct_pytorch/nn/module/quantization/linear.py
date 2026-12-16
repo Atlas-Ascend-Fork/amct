@@ -23,6 +23,13 @@ import torch.nn.functional as F
 from .....amct_pytorch.utils.log import LOGGER
 from .....amct_pytorch.nn.module.quantization.qat_base import QATBase
 from .....amct_pytorch.common.utils.vars_util import INT4, INT8
+from .....amct_pytorch.common.shift_value.const import FP16_INT8
+from .....amct_pytorch.custom_op.qdq_symbolic import (
+    is_dynamo_export,
+)
+
+
+from .....amct_pytorch.common.shift_value.ste import apply_shift_value_fake_quant
 from .....amct_pytorch.utils.vars import CHANNEL_WISE, DST_TYPE
 
 RETRAIN_WEIGHT_CONFIG = 'retrain_weight_config'
@@ -102,5 +109,19 @@ class LinearQAT(nn.Linear, QATBase):
 
         with torch.enable_grad():
             output = F.linear(quantized_acts, quantized_wts, self.bias)
+
+        if self.shift_value_regime is not None and not is_dynamo_export():
+            output = apply_shift_value_fake_quant(
+                self,
+                input,
+                output,
+                self.shift_value_regime,
+                self.fixed_shift_value,
+                weight_quant_info=(
+                    self._shift_value_weight_quant_info()
+                    if self.shift_value_regime == FP16_INT8
+                    else None
+                ),
+            )
 
         return output

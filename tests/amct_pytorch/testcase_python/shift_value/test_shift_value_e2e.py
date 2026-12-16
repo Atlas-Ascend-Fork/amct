@@ -23,7 +23,7 @@ Scenarios:
   fixed_shift_value from the fp16fixed kernel;
 - S2 auto + weight-only (arq_quantize{}, no acts -- the activation is
   carried unquantized): fp16_int8 does NOT search (the board kernel
-  pins sv=13 and ignores the passed value), conv gets the pinned
+  pins the fixed shift value 13 and ignores the passed value), conv gets the pinned
   regime default 13, the record carries no activation factors and the
   deploy graph feeds the raw input to the int8-weight operator;
 - S2b auto + act num_bits=16: the activation IS quantized, the layer
@@ -57,6 +57,7 @@ import pytest
 from unittest.mock import patch
 
 import onnx
+from onnx import numpy_helper  # noqa: F401  (onnx 1.12 does not auto-import submodules)
 import torch
 
 import amct_pytorch
@@ -317,7 +318,7 @@ class TestShiftValueEndToEnd(unittest.TestCase):
             'the fp16_int8 operator weight values must be integers',
         )
         # the fp16_int8 search is disabled (the board kernel pins
-        # sv=13 and ignores the passed value): conv gets the regime
+        # the fixed shift value 13 and ignores the passed value): conv gets the regime
         # default directly
         match = re.search(r'key: "conv".*?fixed_shift_value: (\d+)', record_text, re.S)
         self.assertIsNotNone(match)
@@ -544,7 +545,7 @@ class TestShiftValueEndToEnd(unittest.TestCase):
                 r'key: "conv2".*?fixed_shift_value: (\d+)', record_text, re.S
             ).group(1)
         )
-        # the fp16_int8 search is disabled (board kernel pins sv=13):
+        # the fp16_int8 search is disabled (board kernel pins the fixed shift value 13):
         # conv1 gets the regime default directly; conv2 (fp16_fp16)
         # keeps its SSE search
         self.assertEqual(conv1_shift, 13)
@@ -627,7 +628,7 @@ class TestShiftValueEndToEnd(unittest.TestCase):
 
         # weight-only: no activation factors in the record
         self.assertNotIn('act_type: "INT16"', record_text)
-        # the fp16_int8 search is disabled (board kernel pins sv=13):
+        # the fp16_int8 search is disabled (board kernel pins the fixed shift value 13):
         # deconv gets the regime default directly
         match = re.search(
             r'key: "deconv".*?fixed_shift_value: (\d+)', record_text, re.S

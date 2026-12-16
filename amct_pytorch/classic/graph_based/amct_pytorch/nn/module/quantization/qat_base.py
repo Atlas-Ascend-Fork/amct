@@ -27,6 +27,10 @@ from .....amct_pytorch.utils.log import LOGGER
 from .....amct_pytorch.common.utils.check_params import check_params
 from .....amct_pytorch.common.utils.vars_util import INT4, INT8, INT16
 from .....amct_pytorch.common.utils.vars_util import RNN_TENSOR_NUM
+from .....amct_pytorch.common.shift_value.const import (
+    FP16_FP16,
+    FP16_INT8,
+)
 from .....amct_pytorch.custom_op.ifmr.ifmr import IFMR
 from .....amct_pytorch.custom_op.utils import copy_tensor
 from .....amct_pytorch.custom_op.utils import get_distribute_config
@@ -40,6 +44,7 @@ from .....amct_pytorch.custom_op.qdq_symbolic import (
     add_weight_qdq_dynamo,
     check_int4_dynamo_export,
     is_dynamo_export,
+    qdq_dynamo_supported,
 )
 from .....amct_pytorch.utils.vars import (
     CLIP_MAX,
@@ -79,11 +84,25 @@ class QATBase(metaclass=ABCMeta):
         self.layer_type = layer_type
         self.quant_device = device
         self.cur = 0
+        # Fixed shift value state: None for the plain QAT
+        # operators; the *FixedPoint subclasses set these via
+        # _init_fixed_regime (fixed_ops.py)
+        self.shift_value_regime = None
+        self.fixed_shift_value = None
         if config is None:
             config = dict()
         if not isinstance(config, dict):
             raise TypeError(
                 f'config should be none or dict, but your input is {type(config)}'
+            )
+        if 'enable_shift_value' in config:
+            raise ValueError(
+                "enable_shift_value is no longer a config key of the "
+                "single-op QAT operators (the value {!r} would be silently "
+                'ignored): the fixed shift value simulation moved to the dedicated '
+                'LinearQATFixedPoint / Conv2dQATFixedPoint / '
+                'ConvTranspose2dQATFixedPoint classes (weight-only and '
+                'shift-only modes).'.format(config['enable_shift_value'])
             )
         self.retrain_enable = config.get('retrain_enable', True)
         self.retrain_data_config = config.get('retrain_data_config', dict())
@@ -126,6 +145,24 @@ class QATBase(metaclass=ABCMeta):
             num_bits=self.act_num_bits,
             batch_num=self.retrain_data_config.get(BATCH_NUM, 1),
         )
+
+    def _shift_value_weight_quant_info(self):
+        """Weight quant factors for the fp16_int8 fixed point simulation.
+
+        The scales / offsets are the very same ones flushed to the
+        record / QDQ export, so the rebuilt int8 weight matches the
+        deployed weight. NO CACHE: ``wts_quant`` updates the scale /
+        offset tensors via ``copy_tensor`` (``target.data.copy_()``)
+        which does NOT bump ``_version``, so a version-keyed cache
+        would serve the first-forward values while the live factors
+        have moved on -- the simulation / record / deploy triple
+        would silently diverge. Every call reads the current values.
+        """
+        return {
+            'scale_w': self.wts_scales.detach().cpu().tolist(),
+            'offset_w': self.wts_offsets.detach().cpu().tolist(),
+            'wts_type': 'INT8',
+        }
 
     @staticmethod
     def do_ifmr(inputs, ifmr_module, distribute_config):
@@ -331,10 +368,58 @@ class QATBase(metaclass=ABCMeta):
                     inputs.dtype
                 )
             )
-        if is_dynamo_export() and self.retrain_enable:
-            return self._forward_qat_export(inputs)
+        if is_dynamo_export():
+            if self.shift_value_regime == FP16_FP16:
+                # shift-only mode: the deployment artifact is the plain
+                # float op: the exported graph needs no Q/DQ and no
+                # fixed shift value node (the deployment runs the
+                # default pipeline on non-quantized layers;
+                # retrain_enable is irrelevant here: both True and
+                # False export float)
+                return inputs, self.weight
+            if self.shift_value_regime == FP16_INT8:
+                # weight-only mode: the activation stays FP16. The export
+                # does NOT depend on the torch version -- with the Q/DQ
+                # emission API available the graph carries the weight
+                # INT8 Q/DQ; without it the weight pseudo-quant runs in
+                # the traced graph and the amct ONNX side conversion
+                # derives the int8 weight and the dequant factors from
+                # it. Either way the exported semantics are identical.
+                if self.cur == 0:
+                    # wts_quant has never run: the weight quant factors
+                    # are still the NaN seeds -- the export would
+                    # silently carry garbage
+                    raise RuntimeError(
+                        'Weight quant factors are not computed yet: run at '
+                        'least one training / eval forward before exporting '
+                        'the weight-only fixed shift value module.'
+                    )
+                if qdq_dynamo_supported():
+                    return inputs, self._weight_qdq_export()
+                return inputs, self.wts_quant()
+            if self.retrain_enable and qdq_dynamo_supported():
+                # full-quantization QAT: the Q/DQ emission needs
+                # torch.onnx.ops (PyTorch >= 2.10); on older torch the
+                # export falls through to the traced eager-quantization
+                # forward (the pre-Q/DQ export semantics)
+                return self._forward_qat_export(inputs)
+            # non-retrain module (or a torch without the Q/DQ API):
+            # falls through to the plain forward below (the float /
+            # traced-quantization export semantics)
         if self.retrain_enable:
-            if self.do_init:
+            if self.shift_value_regime == FP16_FP16:
+                # shift-only regime: neither activation nor weight runs
+                # any fake quant -- the board's fp16fixed pipeline
+                # applies to non-quantized layers, so the fixed-point
+                # computation error is simulated via the STE only
+                # (see apply_shift_value_fake_quant in forward)
+                return inputs, self.weight
+            if self.shift_value_regime == FP16_INT8:
+                # weight-only shift-value regime: the activation stays
+                # FP16 (no activation fake quant), the weight keeps the
+                # INT8 fake quant retraining
+                quantized_acts = inputs
+            elif self.do_init:
                 self.acts_quant_init(inputs)
                 quantized_acts = inputs
             else:
@@ -346,6 +431,43 @@ class QATBase(metaclass=ABCMeta):
         else:
             quantized_acts, quantized_weights = inputs, self.weight
         return quantized_acts, quantized_weights
+
+    def _weight_qdq_export(self):
+        """Emit the weight Q/DQ nodes for the export-time weight-only path.
+
+        The weight-only fixed shift value module exports the weight INT8 quantization
+        (``add_weight_qdq_dynamo``) without retraining-time state updates:
+        the activation emits nothing (it stays FP16 in this regime).
+        """
+        if not qdq_dynamo_supported():
+            # surface the capability gate at this entry (the same message
+            # the emitter would raise deep inside): the Q/DQ emission
+            # needs torch.onnx.ops (PyTorch >= 2.10)
+            raise RuntimeError('Dynamo Q/DQ export requires PyTorch 2.10 or newer.')
+        wts_config = self.retrain_weight_config
+        if self.wts_num_bits == 4:
+            # unreachable from the *FixedPoint classes (the construction
+            # already rejects non-INT8 weight dst_type); kept for the
+            # full-quantization export path (_forward_qat_export reuses
+            # this helper and INT4 is valid there)
+            check_int4_dynamo_export(
+                {
+                    'channel_wise': wts_config.get('channel_wise', True),
+                    'module': self,
+                }
+            )
+        algo = wts_config.get('weights_retrain_algo', 'arq_retrain')
+        if algo not in ('arq_retrain', 'ulq_retrain'):
+            raise RuntimeError('Unsupported weights retrain algorithm: {}'.format(algo))
+        return add_weight_qdq_dynamo(
+            self.weight,
+            self.wts_scales,
+            self.wts_offsets_deploy,
+            self.wts_num_bits,
+            self.layer_type,
+            wts_config.get('channel_wise', True),
+            self,
+        )
 
     def _forward_qat_export(self, inputs):
         """Build Q/DQ nodes without retraining-time state updates."""
@@ -361,27 +483,7 @@ class QATBase(metaclass=ABCMeta):
             self.act_num_bits,
         )
 
-        wts_config = self.retrain_weight_config
-        if self.wts_num_bits == 4:
-            check_int4_dynamo_export(
-                {
-                    'channel_wise': wts_config.get('channel_wise', True),
-                    'module': self,
-                }
-            )
-        algo = wts_config.get('weights_retrain_algo', 'arq_retrain')
-        if algo not in ('arq_retrain', 'ulq_retrain'):
-            raise RuntimeError('Unsupported weights retrain algorithm: {}'.format(algo))
-        quantized_weights = add_weight_qdq_dynamo(
-            self.weight,
-            self.wts_scales,
-            self.wts_offsets_deploy,
-            self.wts_num_bits,
-            self.layer_type,
-            wts_config.get('channel_wise', True),
-            self,
-        )
-        return quantized_acts, quantized_weights
+        return quantized_acts, self._weight_qdq_export()
 
     def acts_quant_init(self, inputs):
         """do activations quant in the first batch"""

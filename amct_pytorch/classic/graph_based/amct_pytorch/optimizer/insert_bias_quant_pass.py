@@ -36,7 +36,7 @@ class InsertBiasQuantPass(BaseFusionPass):
     APIs: match_pattern, do_pass
     """
 
-    def __init__(self, records):
+    def __init__(self, records, shift_records=None):
         """
         Function: init object
         Parameter: None
@@ -44,9 +44,10 @@ class InsertBiasQuantPass(BaseFusionPass):
         """
         BaseFusionPass.__init__(self)
         self.records = records
+        self.shift_records = shift_records or {}
 
     @staticmethod
-    def quant_bias(bias, scale_w, scale_d, layer_name):
+    def quant_bias(bias, scale_w, scale_d, layer_name, shift_value=None):
         '''Function: kernel function, quant bias with scale and offset
         Parameters:
             bias: np.array, to be quantized
@@ -57,7 +58,24 @@ class InsertBiasQuantPass(BaseFusionPass):
         '''
         left_bound = -pow(1.0 * BASE, QUANT_BIAS_BITS - 1)
         right_bound = pow(1.0 * BASE, QUANT_BIAS_BITS - 1) - 1
-        deq_scale = np.multiply(scale_w, scale_d).reshape([-1])
+        if scale_d is None and shift_value is not None:
+            # weight-only with sv: bias onto the int32 accumulator grid
+            # per deq_scale = scale_w * 2**(sv-29) (aligned with amct ONNX).
+            # The sv-based bias quantization only fires for the
+            # weight-only (FP16*INT8) regime -- those are the only
+            # layers with both scale_w and fixed_shift_value in the
+            # record; the fp16_fp16 shift-only layers carry no weight
+            # quant factors and never reach this branch
+            if not 5 <= shift_value <= 14:
+                raise ValueError(
+                    'fixed_shift_value {} of layer "{}" is outside the '
+                    'fp16_int8 weight-only window [5, 14] -- the bias '
+                    'dequant scale 2**(sv-29) is only valid for the '
+                    'weight-only (FP16*INT8) regime'.format(shift_value, layer_name)
+                )
+            deq_scale = scale_w.reshape([-1]) * (2.0 ** (shift_value - 29))
+        else:
+            deq_scale = np.multiply(scale_w, scale_d).reshape([-1])
         quant_bias = np.round(np.true_divide(bias, deq_scale))
         # check the quant_bias in range of int32
         quant_bias = quant_bias.reshape(-1)
@@ -92,9 +110,12 @@ class InsertBiasQuantPass(BaseFusionPass):
             return False
 
         if self.records.get(node.name).get('data_scale') is None:
-            # weight-only (no activation quant factors): the bias
-            # stays FP16, no INT32 pre-scaling without an activation
-            # scale
+            if node.name in self.shift_records:
+                # weight-only with sv: the bias is quantized onto the
+                # int32 accumulator grid (aligned with amct ONNX)
+                return True
+            # weight-only without sv: the bias stays FP16, no INT32
+            # pre-scaling without an activation scale
             return False
 
         record = self.records.get(node.name)
@@ -171,11 +192,15 @@ class InsertBiasQuantPass(BaseFusionPass):
         if object_node.type in RNN_LAYER_TYPE:
             int32_bias = self.bias_quant_rnn(bias, object_node.name)
         else:
+            shift_value = self.shift_records.get(object_node.name, {}).get(
+                'fixed_shift_value'
+            )
             int32_bias = InsertBiasQuantPass.quant_bias(
                 bias,
                 self.records.get(object_node.name).get('weight_scale'),
                 self.records.get(object_node.name).get('data_scale'),
                 object_node.name,
+                shift_value,
             )
         bias_helper.set_data(int32_bias, 'INT32')
 

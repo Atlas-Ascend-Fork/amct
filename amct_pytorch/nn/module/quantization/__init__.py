@@ -28,6 +28,9 @@ __all__ = [
     'ConvTranspose2dQAT',
     'LinearQAT',
     'QuantCalibrationOp',
+    'LinearQATFixedPoint',
+    'Conv2dQATFixedPoint',
+    'ConvTranspose2dQATFixedPoint',
 ]
 
 from .conv2d import Conv2dQAT
@@ -35,3 +38,7 @@ from .conv3d import Conv3dQAT
 from .conv_transpose_2d import ConvTranspose2dQAT
 from .linear import LinearQAT
 from .quant_calibration_op import QuantCalibrationOp
+
+from .fixed_ops import Conv2dQATFixedPoint as Conv2dQATFixedPoint
+from .fixed_ops import ConvTranspose2dQATFixedPoint as ConvTranspose2dQATFixedPoint
+from .fixed_ops import LinearQATFixedPoint as LinearQATFixedPoint

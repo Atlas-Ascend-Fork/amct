@@ -60,6 +60,12 @@ class ShiftValueSearchMixin:
 
         Returns a ``[len(candidates)]`` float64 tensor ordered as
         ``self.candidates``.
+
+        NPU trains to deploy parity only: the search and the record
+        derive their authoritative values from the CPU / GPU exact
+        paths -- an NPU run evaluates through the fp32-carry fast path
+        (the fast-path optimum, which may differ from the exact-path
+        optimum within the deployment-parity tolerance).
         """
         with torch.no_grad():
             reference = self._reference_output(x)

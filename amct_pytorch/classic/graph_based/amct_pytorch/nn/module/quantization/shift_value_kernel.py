@@ -176,7 +176,7 @@ def _compute_int8_regime_sse(input_tensor, module, weight_quant_info):
     return fp16fixed_operator.compute_candidate_sse(input_tensor)
 
 
-def _rebuild_int8_weight(module, weight_quant_info):
+def _rebuild_int8_weight(module, weight_quant_info, weight=None):
     """Rebuild the deployed int8 weight from the (fake-quant) module weight.
 
     Uses the very same ``weight_quant_np`` as the deploy path
@@ -187,6 +187,13 @@ def _rebuild_int8_weight(module, weight_quant_info):
     is bit-exact with the deployed weight. The ConvTranspose weight is
     quantized in the transposed (graph) layout, mirroring the deploy
     path.
+
+    ``weight`` overrides ``module.weight`` as the quantization source:
+    the QAT CompModule path passes its compressed training weight so a
+    structured-prune mask is honoured (the mask is already folded into
+    that weight); the re-quantization of an already fake-quant weight
+    is idempotent (``round(round(w / s) * s / s) == round(w / s)``),
+    so the default module weight semantics stay bit-exact.
 
     Returns:
         (int8_weight, weight_scale): the int8 weight with the torch
@@ -213,20 +220,39 @@ def _rebuild_int8_weight(module, weight_quant_info):
             'default value.'
         )
     # the deploy path quantizes the float32 weight; cast accordingly
-    weight = module.weight.detach().cpu().to(torch.float32).numpy()
+    if weight is None:
+        weight = module.weight
     module_type = type(module).__name__
+    # NO CACHE: the weight / scale provenance makes a reliable cache
+    # key impossible here --
+    #   * the CompModule path passes a TEMPORARY tensor from
+    #     ``wts_comp`` (a new arq output each forward): CPython reuses
+    #     freed ids, and a fresh tensor's _version is 0 every time,
+    #     so (id, _version) keying serves a stale cache silently;
+    #   * the Parameter path is mutated via ``copy_tensor`` /
+    #     ``param.data.copy_()`` which does NOT bump _version.
+    # The rebuild is a correctness-critical step (the int8 weight feeds
+    # both the STE simulation and the SSE search), so every call
+    # re-quantizes from the live weight. If a caller can prove its
+    # weight / factors are frozen, it must build its OWN cache with a
+    # REAL invalidation hook (a ``train()`` override that clears the
+    # entry AND a ``load_state_dict`` hook) -- ``copy_tensor`` /
+    # ``.data.copy_()`` does not bump ``_version``, so keying on
+    # tensor identity or version is never safe here.
+    weight_np = weight.detach().cpu().to(torch.float32).numpy()
     if module_type == 'ConvTranspose2d':
         # the deploy path quantizes the transposed (graph) layout
-        weight = adjust_deconv_weight_shape(module.groups, weight)
-    int8_weight = weight_quant_np(weight, scale_w, offset_w, WEIGHT_INT8_NUM_BITS)
+        weight_np = adjust_deconv_weight_shape(module.groups, weight_np)
+    int8_weight = weight_quant_np(weight_np, scale_w, offset_w, WEIGHT_INT8_NUM_BITS)
     if module_type == 'ConvTranspose2d':
         int8_weight = adjust_deconv_weight_shape(module.groups, int8_weight)
     # the rebuild itself is numpy (CPU-only); from_module moves the
     # rebuilt operands back to the module device (registered buffers)
-    return (
+    result = (
         torch.from_numpy(int8_weight),
         torch.tensor(scale_w, dtype=torch.float32),
     )
+    return result
 
 
 def get_candidates(quant_regime):

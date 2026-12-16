@@ -33,10 +33,13 @@ from ...amct_pytorch.custom_op.comp_module.comp_module_conv_transpose3d import (
 )
 from ...amct_pytorch.custom_op.comp_module.comp_module_rnn import CompModuleRNN
 from ...amct_pytorch.utils.model_util import ModuleHelper
+from ...amct_pytorch.utils.vars import FIXED_SHIFT_VALUE_TYPES
 from ...amct_pytorch.utils.vars import RETRAIN_ONNX_TYPES
 from ...amct_pytorch.utils.log import LOGGER
 from ...amct_pytorch.custom_op.comp_module.comp_module_base import COMP_ALG_QUANT
 from ...amct_pytorch.common.utils.onnx_node_util import AttributeProtoHelper
+from ...amct_pytorch.common.shift_value.const import RNN_NODE_TYPES
+from ...amct_pytorch.common.shift_value.const import default_shift_value
 from ...amct_pytorch.utils.vars import FIXED_MIN, H_FIXED_MIN
 from ...amct_pytorch.utils.vars import NUM_BITS, NUM_BITS_MAP
 from ...amct_pytorch.utils.quant_node import QuantOpInfo
@@ -82,7 +85,21 @@ class InsertRetrainPass(BaseFusionPass):
         if node.type not in RETRAIN_ONNX_TYPES:
             return False
         if not self.conf.retrain_enable(node.name):
-            return False
+            # shift-value widening: under the enable_shift_value switch a
+            # NON-retrain target-op layer still enters the pass to get
+            # the shift-only (FP16_FP16) wrapper -- the PTQ 'auto' rule
+            # (a target-op layer not in the quant config, or with
+            # quant_enable=False -- the config entry is popped either
+            # way, so get_layer_config returns None -- gets FP16_FP16
+            # shift-only calibration, never None). The fp16fixed module
+            # classes (Linear / Conv2d / ConvTranspose2d) are re-checked
+            # in do_pass where the module is reachable; LSTM / GRU never
+            # carry a fixed shift value.
+            if self.conf.get_layer_shift_regime(node.name) is None:
+                return False
+            if node.type in RNN_NODE_TYPES:
+                return False
+            return True
 
         return True
 
@@ -98,10 +115,78 @@ class InsertRetrainPass(BaseFusionPass):
         # Step1: find module and its parent
         object_node_name = object_node.name
         model_helper = ModuleHelper(model)
+        # sv widening guard: a FUNCTIONAL op node (the attention QK^T /
+        # score@V matmuls of a transformer, functional add ...) has no
+        # backing torch module, so the name lookup below raises. Such
+        # nodes never carry a fixed shift value anyway (the
+        # FIXED_SHIFT_VALUE_TYPES gate below only wraps module-backed
+        # Linear / Conv2d / ConvTranspose2d), so under the sv switch
+        # they are skipped BEFORE the lookup instead of crashing; with
+        # the switch off the widening never routes them here (the
+        # retrain-enabled nodes always resolve, so the guard is inert).
+        if (
+            self.conf.get_layer_shift_regime(object_node_name) is not None
+            and not self.conf.retrain_enable(object_node_name)
+            and object_node_name not in model_helper.named_module_dict
+        ):
+            return
         object_module = model_helper.get_module(object_node_name)
         parent_module = model_helper.get_parent_module(object_node_name)
 
-        # Step2: construct a new module
+        # Step2: shift-only wrapper for the NON-retrain target op (the
+        # PTQ 'auto' rule alignment): a target-op layer the user skipped
+        # (skip_layers / quant_skip_types / no-config compress mode) is
+        # not INT8-quantized, but the board still runs it through the
+        # fp16fixed pipeline, so it gets the FP16_FP16 shift-only
+        # simulation with the regime default sv (42). Never None.
+        if not self.conf.retrain_enable(object_node_name):
+            if self.conf.get_layer_shift_regime(object_node_name) is None:
+                # match_pattern widening is keyed on the switch; keep a
+                # defensive bail for direct do_pass calls
+                return
+            if type(object_module).__name__ not in FIXED_SHIFT_VALUE_TYPES:
+                # the widening lets every ONNX-quant type through; only
+                # the fp16fixed classes (Linear / Conv2d /
+                # ConvTranspose2d) carry a fixed shift value -- Conv1d /
+                # Conv3d / ConvT1d / ConvT3d / RNN keep the regular path
+                return
+            layer_regime = self.conf.get_layer_shift_regime(object_node_name)
+            common_config = {
+                'layers_name': [object_node_name],
+                'node_type': object_node.type,
+                'device': self.device,
+                'batch_num': self.conf.retrain_config.get('batch_num'),
+                'fakequant_precision_mode': self.conf.retrain_config.get(
+                    'fakequant_precision_mode'
+                ),
+                'shift_value_regime': layer_regime,
+                'fixed_shift_value': default_shift_value(layer_regime),
+            }
+            # a prune-replaced module never reaches here: the
+            # FIXED_SHIFT_VALUE_TYPES gate above bounces CompModule*, and
+            # the enable_shift_value + regular_prune combination is
+            # rejected at the config layer (RetrainConfig.
+            # get_layer_shift_regime) -- no prune-aware sv installation
+            # branch exists
+            # plain module: wrap it with the CompModule QAT wrapper; the
+            # FP16_FP16 forward reads no act / weight quant config, the
+            # minimal dicts keep the constructor contracts only
+            object_node_type = get_node_onnx_type(object_node)
+            if not REPLACE_DICT.get(object_node_type):
+                return
+            act_wts_qat_module = REPLACE_DICT.get(object_node_type)(
+                object_module, dict(), dict(), common_config
+            )
+            setattr(parent_module, object_node_name.split('.')[-1], act_wts_qat_module)
+            LOGGER.logd(
+                "Insert the shift-only shift-value module to '{}' success!".format(
+                    object_node.name
+                ),
+                'InsertRetrainPass',
+            )
+            return
+
+        # Step3: construct a new module
         # activation quant config
         act_config = self._get_act_config(object_node)
         # weights quant config
@@ -114,6 +199,17 @@ class InsertRetrainPass(BaseFusionPass):
         wts_config['s_rec_flag'] = False
 
         # common quant config
+        shift_value_regime = self.conf.get_layer_shift_regime(object_node_name)
+        if shift_value_regime is not None and (
+            type(object_module).__name__ not in FIXED_SHIFT_VALUE_TYPES
+        ):
+            # the fixed-shift STE only wraps Linear / Conv2d /
+            # ConvTranspose2d (the fp16fixed-supported module types, the
+            # same gate as insert_shift_calibration_module_pass, which
+            # also matches on the MODULE class name); other replaceable
+            # types (Conv1d/3d, ConvT1d/3d, RNN...) keep the regular
+            # full-quantization QAT and must NOT carry a regime
+            shift_value_regime = None
         common_config = {
             'layers_name': [object_node_name],
             'node_type': object_node.type,
@@ -121,6 +217,12 @@ class InsertRetrainPass(BaseFusionPass):
             'batch_num': self.conf.retrain_config.get('batch_num'),
             'fakequant_precision_mode': self.conf.retrain_config.get(
                 'fakequant_precision_mode'
+            ),
+            'shift_value_regime': shift_value_regime,
+            'fixed_shift_value': (
+                default_shift_value(shift_value_regime)
+                if shift_value_regime is not None
+                else None
             ),
         }
 

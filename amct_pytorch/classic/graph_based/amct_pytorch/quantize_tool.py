@@ -742,7 +742,7 @@ def _generate_model(graph, records, save_path):
     optimizer.add_pass(opt.DecomposeGemmPerGroupPass(quant_records))
     optimizer.add_pass(opt.InsertDequantPass(quant_records))
     optimizer.add_pass(opt.MultQuantOptimizerPass(quant_records))
-    optimizer.add_pass(opt.InsertBiasQuantPass(quant_records))
+    optimizer.add_pass(opt.InsertBiasQuantPass(quant_records, shift_records))
     optimizer.add_pass(opt.QuantFusionPass(quant_records))
     optimizer.do_optimizer(graph)
 
@@ -768,7 +768,7 @@ def _generate_model(graph, records, save_path):
     optimizer.add_pass(opt.UpdatePerGroupDequantParamPass(quant_records))
     optimizer.add_pass(opt.ReplaceDequantPass(quant_records))
     optimizer.add_pass(opt.ReplaceAntiQuantPass(quant_records))
-    optimizer.add_pass(opt.ReplaceBiasQuantPass(quant_records))
+    optimizer.add_pass(opt.ReplaceBiasQuantPass(quant_records, shift_records))
     optimizer.do_optimizer(graph_copy)
     fakequant_file = generate_onnx_file_name(save_dir, save_prefix, 'Fakequant')
     save_onnx_model(graph_copy, fakequant_file, 'Fakequant', None, ['op_data_type'])

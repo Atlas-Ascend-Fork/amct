@@ -303,11 +303,18 @@ class TestDequantParity(unittest.TestCase):
         self.assertTrue(torch.equal(torch_out, torch.from_numpy(np_out)))
 
     def test_dequant_s8_scalar_scale(self):
-        """A 0-dim antiquant scale broadcasts over the whole output."""
+        """A 0-dim antiquant scale broadcasts over the whole output.
+        The scale is truncated to an 11-bit significand before the
+        multiply (board FixPipe behaviour) and the product is formed
+        in float64 with a single fp16 rounding."""
         acc = torch.randint(-(2**31), 2**31 - 1, (5, 8), dtype=torch.int32)
         ascale = torch.tensor(0.01, dtype=torch.float32)
         out = int32_dequant_to_fp16_s8(acc, ascale)
-        expect = (acc.to(torch.float32) * 0.01).to(torch.float16)
+        # truncate scale to 11-bit significand, multiply in f64, single round
+        truncated = (ascale.view(torch.int32) & ~0x1FFF).view(torch.float32)
+        expect = acc.to(torch.float64) * truncated.to(torch.float64)
+        expect = expect.numpy().astype(np.float16)
+        expect = torch.from_numpy(expect)
         self.assertEqual(tuple(out.shape), (5, 8))
         self.assertTrue(torch.equal(out, expect))
 

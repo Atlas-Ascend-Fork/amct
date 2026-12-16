@@ -19,7 +19,7 @@ retrain\_config\_pytorch.proto文件参数说明如[表1](#zh-cn_topic_024018873
 </th>
 </tr>
 </thead>
-<tbody><tr id="zh-cn_topic_0240188735_row122551133185610"><td class="cellrowborder" rowspan="14" valign="top" width="12.748725127487251%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p1925513338569"><a name="zh-cn_topic_0240188735_p1925513338569"></a><a name="zh-cn_topic_0240188735_p1925513338569"></a>AMCTRetrainConfig</p>
+<tbody><tr id="zh-cn_topic_0240188735_row122551133185610"><td class="cellrowborder" rowspan="15" valign="top" width="12.748725127487251%" headers="mcps1.2.6.1.1 "><p id="zh-cn_topic_0240188735_p1925513338569"><a name="zh-cn_topic_0240188735_p1925513338569"></a><a name="zh-cn_topic_0240188735_p1925513338569"></a>AMCTRetrainConfig</p>
 </td>
 <td class="cellrowborder" valign="top" width="5.7694230576942305%" headers="mcps1.2.6.1.2 "><p id="p1485162505012"><a name="p1485162505012"></a><a name="p1485162505012"></a>-</p>
 </td>
@@ -91,6 +91,19 @@ retrain\_config\_pytorch.proto文件参数说明如[表1](#zh-cn_topic_024018873
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 "><p id="p183881328125417"><a name="p183881328125417"></a><a name="p183881328125417"></a>batch_num</p>
 </td>
 <td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 "><p id="p938816282543"><a name="p938816282543"></a><a name="p938816282543"></a>量化使用的batch数量。</p>
+</td>
+</tr>
+<tr><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 ">optional</td>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.2 ">string</td>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.3 ">enable_shift_value</td>
+<td class="cellrowborder" valign="top" headers="mcps1.2.6.1.4 ">
+<p>FP16定点感知训练方案开关（默认"off"，全局参数）。</p>
+<ul>
+<li>"off"：关闭，存量量化流程行为不变。</li>
+<li>"auto"：仅权重量化层走 FP16×INT8 定点仿真（定点移位值 13，需要配置权重量化）；非量化目标算子走 FP16×FP16（定点移位值 42）。</li>
+<li>"all"：全部目标层走 FP16×FP16 定点仿真（定点移位值 42）。</li>
+</ul>
+<p>目标算子类型为 Linear / Conv2d / ConvTranspose2d，其余类型不携带定点移位值。QAT 训练前向不搜索定点移位值，恒用 regime 默认值，训练模拟 / record / 部署三层同值。当前版本不支持该参数。</p>
 </td>
 </tr>
 <tr id="row23612610447"><td class="cellrowborder" valign="top" headers="mcps1.2.6.1.1 "><p id="p193621662444"><a name="p193621662444"></a><a name="p193621662444"></a>optional</p>

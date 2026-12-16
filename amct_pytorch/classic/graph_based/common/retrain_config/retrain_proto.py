@@ -39,6 +39,7 @@ BATCH_NUM = 'batch_num'
 DST_TYPE = 'dst_type'
 ULQ_RETRAIN = 'ulq_retrain'
 FAKEQUANT_PRECISION_MODE = 'fakequant_precision_mode'
+ENABLE_SHIFT_VALUE = 'enable_shift_value'
 
 
 @unique
@@ -249,6 +250,8 @@ class RetrainProtoConfig:
             global_config[BATCH_NUM] = self._get_batch_num()
         if hasattr(self.proto_config, FAKEQUANT_PRECISION_MODE):
             global_config[FAKEQUANT_PRECISION_MODE] = self._get_fakequant_mode()
+        if hasattr(self.proto_config, ENABLE_SHIFT_VALUE):
+            global_config[ENABLE_SHIFT_VALUE] = self._get_enable_shift_value()
         return global_config
 
     def get_retrain_data_quant_config(self):
@@ -646,6 +649,11 @@ class RetrainProtoConfig:
             return precision_mode_define.get(self.proto_config.fakequant_precision_mode)
         return 'DEFAULT'
 
+    def _get_enable_shift_value(self):
+        if self.proto_config.HasField(ENABLE_SHIFT_VALUE):
+            return self.proto_config.enable_shift_value
+        return 'off'
+
     def _get_mapped_type(self, layer_type, map_types):
         if layer_type not in map_types:
             raise ValueError(
@@ -688,9 +696,25 @@ class RetrainProtoConfig:
             raise ValueError("Int4 quantization aware training is not supported.")
 
     def _get_retrain_data_config(self, config_item):
+        retrain_data_config = config_item.ulq_quantize
+        if (
+            getattr(self.proto_config, 'enable_shift_value', 'off') != 'off'
+            and not retrain_data_config.HasField('clip_max_min')
+            and not retrain_data_config.HasField('fixed_min')
+            and not retrain_data_config.HasField(DST_TYPE)
+        ):
+            # the shift-value scheme preserves the weight-only-ness: an
+            # activation section the user never touched stays EMPTY in
+            # the generated config so the per-layer weight-only
+            # determination (no act quant + weight quant -> FP16_INT8,
+            # RetrainConfig.is_weight_only_quant) can see it. The sv
+            # machinery never reads the empty section (the weight-only
+            # forward bypasses the activation quant); with the scheme
+            # off this path is inert and the historical default fill
+            # (ulq / INT8) is kept untouched.
+            return OrderedDict()
         retrain_data_params = OrderedDict()
         retrain_data_params[ALGO] = 'ulq_quantize'
-        retrain_data_config = config_item.ulq_quantize
         if retrain_data_config.HasField('clip_max_min'):
             if not retrain_data_config.clip_max_min.HasField(
                 'clip_max'

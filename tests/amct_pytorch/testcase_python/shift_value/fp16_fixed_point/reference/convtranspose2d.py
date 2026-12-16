@@ -16,6 +16,7 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -66,9 +67,22 @@ def _gemm_convt(a, b, sv, acc0):
         ts = (a_val.unsqueeze(1) * b_val.unsqueeze(0)).sum(-1)
         shift = torch.clamp(sv - a_max.unsqueeze(1) - b_max.unsqueeze(0), -26, 36)
 
-        scaled = ts.to(torch.float64) * torch.exp2((-shift).to(torch.float64))
-        acc = torch.round(acc.to(torch.float64) + scaled)
-        acc = torch.clamp(acc, INT32MIN, INT32MAX).to(torch.int64)
+        # board semantics: integer half-even rescale of the tile alone
+        # (the tie is decided on the tile quotient q, NOT on the running
+        # accumulator + q), then fold into the accumulator
+        pos = shift >= 0
+        s_pos = torch.where(pos, shift, torch.zeros_like(shift)).to(torch.int64)
+        s_neg = torch.where(pos, torch.zeros_like(shift), -shift).to(torch.int64)
+        den = torch.ones_like(ts, dtype=torch.int64) << s_pos
+        q = ts >> s_pos
+        r = ts & (den - 1)
+        twice = r * 2
+        up = twice > den
+        half = twice == den
+        odd = (q & 1) == 1
+        inc = (up | (half & odd)).to(torch.int64)
+        sc = torch.where(pos, q + inc, ts << s_neg)
+        acc = torch.clamp(acc + sc, INT32MIN, INT32MAX)
     return acc
 
 
@@ -150,6 +164,44 @@ def convt_f16f16_int32(
         bias_int = _f2i32_x86(torch.round(bias_f32 * float(1 << (58 - sv))))
         result = result + bias_int.view(1, Cout, 1, 1)
 
+    # board semantics for grouped conv transpose: ONE dense block-diagonal
+    # matmul over all input channels (per-group accumulation differs on
+    # ~1% of elements and is not board-bitwise)
+    if groups > 1:
+        dense_c = ((Cin + 15) // 16) * 16
+        dense_w = torch.zeros(dense_c, Cout, kh, kw, dtype=w.dtype, device=w.device)
+        for g in range(groups):
+            cs = g * cin_pg
+            dense_w[cs : cs + cin_pg, g * cout_pg : (g + 1) * cout_pg] = w[
+                cs : cs + cin_pg
+            ]
+        wt = _convt_weight_to_kmat(dense_w)
+        for n in range(N):
+            x_d = x[n]
+            if Cin < dense_c:
+                x_d = F.pad(x_d, (0, 0, 0, 0, 0, dense_c - Cin))
+            up = _upsample_pad(
+                x_d,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                dil_h,
+                dil_w,
+                pad_t,
+                pad_b,
+                pad_l,
+                pad_r,
+                opad_h,
+                opad_w,
+            )
+            col = _im2col(up, kh, kw, dil_h, dil_w, H_out, W_out)
+            acc0 = result[n].permute(1, 2, 0).reshape(H_out * W_out, Cout)
+            mm = _gemm_convt(col, wt, sv, acc0)
+            result[n] = mm.T.reshape(Cout, H_out, W_out).to(torch.int32)
+        result = torch.clamp(result, INT32MIN, INT32MAX)
+        return result
+
     for n in range(N):
         for g in range(groups):
             cs = g * cin_pg
@@ -201,5 +253,8 @@ def convt_f16f16(
     result = convt_f16f16_int32(
         x, w, bias, pads, strides, dilations, groups, output_shape, scale
     )
-    out = (result.to(torch.float32) / float(1 << (58 - scale))).to(torch.float16)
+    # board exit: fp64 + single rounding (fp32 int32->float32 casts round
+    # to 24 bits first and can flip an fp16 boundary product)
+    out64 = result.to(torch.float64) * (2.0 ** (-58.0 + scale))
+    out = torch.from_numpy(out64.detach().numpy().astype(np.float16))
     return out

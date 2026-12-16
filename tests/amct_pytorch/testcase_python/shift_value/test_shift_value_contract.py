@@ -161,7 +161,6 @@ class TestBiasTypeChainContract(unittest.TestCase):
         from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.fp16_fixed_point.matmul import (  # noqa: E502
             _split_fp16_bits,
             _to_fixed_point_all_tiles,
-            _scale_by_shift,
             INT32_MAX,
             INT32_MIN,
         )
@@ -189,9 +188,11 @@ class TestBiasTypeChainContract(unittest.TestCase):
             shift = (sv - a_tmax[:, t].unsqueeze(1) - w_tmax[:, t].unsqueeze(0)).clamp(
                 -26, 36
             )
-            acc = torch.round(acc + _scale_by_shift(mac, shift)).clamp(
-                INT32_MIN, INT32_MAX
-            )
+            # inline reference scale: mac * 2**-shift, branch on the sign
+            den = 2.0 ** shift.clamp_min(0).to(torch.float64)
+            mul = 2.0 ** (-shift).clamp_min(0).to(torch.float64)
+            scaled = torch.where(shift >= 0, mac / den, mac * mul)
+            acc = torch.round(acc + scaled).clamp(INT32_MIN, INT32_MAX)
         return acc.to(torch.int32)
 
     def test_roundtrip_is_load_bearing(self):

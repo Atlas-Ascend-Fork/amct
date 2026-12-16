@@ -29,6 +29,7 @@ from ...amct_pytorch.configuration.check import GraphQuerier
 from ...amct_pytorch.common.utils.check_params import check_params
 from ...amct_pytorch.common.retrain_config.retrain_config_base import RetrainConfigBase
 from ...amct_pytorch.common.config.config_base import GraphObjects
+from ...amct_pytorch.common.shift_value.const import FP16_FP16, FP16_INT8
 from ...amct_pytorch.common.auto_channel_prune.auto_channel_prune_config_helper import (
     AutoChannelPruneConfigHelper,
 )
@@ -223,6 +224,66 @@ class RetrainConfig:
         if self.__retrain_config.get(layer).get('retrain_enable') is None:
             return False
         return self.__retrain_config.get(layer).get('retrain_enable')
+
+    def get_layer_shift_regime(self, layer_name):
+        """Per-layer shift regime under the enable_shift_value scheme.
+
+        The weight-only determination is per layer (aligned with the PTQ
+        side ``get_quant_regime`` and the single-op
+        ``_init_fixed_regime``): a retrain layer joins FP16_INT8 under
+        ``"auto"`` ONLY when its activation quantization is not
+        configured and its weight quantization is -- an act-quantized
+        layer stays the regular full-quantization QAT, never silently
+        converted to weight-only.
+
+        - non-retrain target layer: FP16_FP16 (the board runs
+          non-quantized fp16 ops through the fixed-point pipeline)
+        - ``"all"``: every target layer (retrain included) moves off
+          quantization onto the FP16_FP16 shift-only simulation
+        - ``"off"`` / a layer outside the scheme: None
+        """
+        enable_sv = self.retrain_config.get('enable_shift_value', 'off')
+        if enable_sv == 'off':
+            return None
+        # the sv widening never reaches a prune-replaced module: the
+        # type gate (FIXED_SHIFT_VALUE_TYPES) bounces CompModule*, and a
+        # silent regime=None fallback would hide the mismatch -- reject
+        # the combination up front instead of delivering prune WITHOUT
+        # the requested sv simulation
+        for layer, layer_cfg in self.retrain_config.items():
+            if layer == 'enable_shift_value':
+                continue
+            if isinstance(layer_cfg, dict) and layer_cfg.get('regular_prune_enable'):
+                raise ValueError(
+                    "Layer '{}': enable_shift_value ({}) and "
+                    'regular_prune_enable cannot be combined -- the sv '
+                    'simulation never wraps a prune-replaced module; drop '
+                    'one of the two.'.format(layer, enable_sv)
+                )
+        if not self.retrain_enable(layer_name):
+            return FP16_FP16
+        if enable_sv == 'auto' and not self.is_weight_only_quant(layer_name):
+            # act-quantized (or weight-unconfigured): the regular
+            # full-quantization QAT, no fixed shift value
+            return None
+        return FP16_INT8 if enable_sv == 'auto' else FP16_FP16
+
+    def is_weight_only_quant(self, layer_name):
+        """Weight-only determination: weight quant configured and NO
+        activation quant configured by the user (the same rule the PTQ
+        side's ``get_quant_regime`` applies -- ``act_algo is None`` plus
+        a weight algorithm -- and the single-op ``_init_fixed_regime``
+        -- ``has_weight_quant and not has_act_quant``).
+
+        Reads the ``weight_only_layers`` marker, which is RE-DERIVED
+        at parse time by ``_recollect_weight_only_layers`` from the
+        raw json's activation sections (before the tree default
+        refilling): the generate path seeds it from the proto
+        assembly, the parse path overrides it -- a hand-edited
+        activation entry (the documented workflow) flips the layer
+        out of the scheme, and a deleted marker is rebuilt from the
+        raw sections (the scheme never silently disables)."""
+        return layer_name in (self.retrain_config.get('weight_only_layers') or [])
 
     def filter_prune_enable(self, layer):
         """

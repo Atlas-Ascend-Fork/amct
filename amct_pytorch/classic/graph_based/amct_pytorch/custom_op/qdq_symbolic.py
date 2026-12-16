@@ -15,6 +15,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+import inspect
+import os
+
 from onnx import TensorProto
 import torch
 
@@ -22,18 +25,57 @@ from ...amct_pytorch.common.utils.vars_util import RNN_TENSOR_NUM
 from ...amct_pytorch.utils.vars import DEQUANTIZE_LINEAR, QUANTIZE_LINEAR
 
 
+def qdq_dynamo_supported():
+    """Whether the Q/DQ emission API is available (PyTorch >= 2.10).
+
+    ``torch.onnx.ops.symbolic`` only exists from PyTorch 2.10 on; the
+    export-time Q/DQ branches gate on this so that on older torch the
+    export falls through to the traced eager-quantization forward (the
+    pre-Q/DQ export semantics) instead of raising.
+    """
+    onnx_ops = getattr(torch.onnx, 'ops', None)
+    return bool(onnx_ops and hasattr(onnx_ops, 'symbolic'))
+
+
 def is_dynamo_export():
-    """Return whether the current call is being traced by the Dynamo exporter."""
+    """Return whether the current call is traced by ANY onnx exporter.
+
+    Covers both the Dynamo exporter and the default (non-Dynamo)
+    tracer of ``torch.onnx.export``: that tracer sets
+    ``torch.onnx.is_in_onnx_export()`` True without going through
+    ``torch.compiler.is_compiling``.
+
+    The Dynamo exporter itself sets no onnx flag visible to the module
+    forward (``torch.compiler.is_compiling()`` is True but so it is under
+    ``torch.compile``), so the exporter is told from the stack: the
+    ``torch.onnx.export`` call tree keeps ``torch.onnx.*`` frames above
+    the traced module while ``torch.compile`` never does. A frame counts
+    only when BOTH its module name is under ``torch.onnx`` AND its file
+    lives inside the installed ``torch`` package -- a user module merely
+    NAMED ``torch.onnx.*`` cannot false-positive the routing. The frame
+    walk only runs inside a dynamo trace: the eager fast path returns at
+    the ``is_compiling`` check and each traced forward walks the stack
+    once at capture time (the capture happens once per module per
+    export, never on the eager training path).
+    """
+    onnx_export = getattr(torch.onnx, 'is_in_onnx_export', None)
+    if onnx_export and onnx_export():
+        return True
     compiler = getattr(torch, 'compiler', None)
     is_compiling = getattr(compiler, 'is_compiling', None)
-    onnx_export = getattr(torch.onnx, 'is_in_onnx_export', None)
-    return bool(
-        is_compiling
-        and is_compiling()
-        and onnx_export
-        and onnx_export()
-        and hasattr(torch.onnx, 'ops')
-    )
+    if not (is_compiling and is_compiling()):
+        return False
+    torch_root = os.path.dirname(os.path.dirname(os.path.abspath(torch.__file__)))
+    for info in inspect.stack():
+        module_name = info.frame.f_globals.get('__name__', '') or ''
+        if not module_name.startswith('torch.onnx'):
+            continue
+        # double gate: the frame must also live inside the installed
+        # torch package -- a user module merely NAMED torch.onnx.* is
+        # not an exporter frame
+        if os.path.abspath(info.filename).startswith(torch_root + os.sep):
+            return True
+    return False
 
 
 def check_int4_export(wts_param):
@@ -110,7 +152,7 @@ def add_qdq(g, tensor, scale, zero_point, num_bits, axis=None):
 def add_qdq_dynamo(tensor, scale, zero_point, num_bits, axis=None, shape=None):
     """Build Q/DQ nodes through the Dynamo ONNX symbolic-op API."""
     onnx_ops = getattr(torch.onnx, 'ops', None)
-    if onnx_ops is None or not hasattr(onnx_ops, 'symbolic'):
+    if not (onnx_ops and hasattr(onnx_ops, 'symbolic')):
         raise RuntimeError('Dynamo Q/DQ export requires PyTorch 2.10 or newer.')
     if num_bits == 4 and not hasattr(TensorProto, 'INT4'):
         raise RuntimeError('INT4 export requires ONNX native TensorProto.INT4.')

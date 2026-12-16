@@ -33,6 +33,7 @@ from ....amct_pytorch.custom_op.qdq_symbolic import (
     check_int4_export,
     check_int4_dynamo_export,
     is_dynamo_export,
+    qdq_dynamo_supported,
 )
 
 
@@ -60,7 +61,7 @@ class UlqScaleRetrainFunction(Function):
         """
         Function: UlqRetrain forward function.
         """
-        if is_dynamo_export():
+        if is_dynamo_export() and qdq_dynamo_supported():
             if wts_qat_param.get('num_bits', 8) == 4:
                 check_int4_dynamo_export(wts_qat_param)
             zero_point = offset_deploy if offset_deploy is not None else offset

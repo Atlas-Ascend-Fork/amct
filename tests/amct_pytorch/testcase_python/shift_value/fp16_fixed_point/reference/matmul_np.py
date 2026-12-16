@@ -140,13 +140,23 @@ def F16_matmul_F16(a, b, bias, fixed_shift_val=42):
             np.expand_dims(A_signed, -2) * np.expand_dims(B_signed, -3), axis=-1
         )
 
-        mul_scaled = np.where(
-            shift >= 0,
-            mul_35.astype(np.float64) / (np.int64(1) << shift),
-            mul_35.astype(np.float64) * (np.int64(1) << (-shift)),
-        ).astype(np.float64)
+        # board semantics: the tile MAC is an exact integer; rescale it with
+        # the integer half-even shift (tie decided on the tile quotient q
+        # alone, NOT on the running accumulator) and only then fold it in
+        tm_int = np.rint(mul_35).astype(np.int64)
+        pos = shift >= 0
+        den = np.left_shift(np.int64(1), np.clip(shift, 0, 62))
+        q = np.floor_divide(tm_int, den)
+        r = tm_int - q * den
+        twice = r * 2
+        up = twice > den
+        half = twice == den
+        odd = (q & 1) == 1
+        inc = (up | (half & odd)).astype(np.int64)
+        m = np.clip(-shift, 0, 62)
+        sc = np.where(pos, q + inc, tm_int * np.left_shift(np.int64(1), m))
 
-        C = np.clip(np.round(C.astype(np.float64) + mul_scaled), int32_min, int32_max)
+        C = np.clip(C.astype(np.int64) + sc, int32_min, int32_max)
 
     return C.astype(np.int32)
 
@@ -235,7 +245,8 @@ def F16_matmul_S8_v2(a, b, bias, fixed_shift_val=13, antiquant_scale=None):
 
         shift_raw = scale_6bit - A_max
 
-        shift = np.expand_dims(shift_raw.astype(np.int64), -1)
+        # board shifter clamp (identical to the F16xF16 domain)
+        shift = np.expand_dims(np.clip(shift_raw, -26, 36).astype(np.int64), -1)
 
         A_delta = np.expand_dims(A_max, -1) - A_t_exp
         A_exp = np.clip(a_exp_base[..., ks:ke] - A_delta, -16, 15)
@@ -254,26 +265,40 @@ def F16_matmul_S8_v2(a, b, bias, fixed_shift_val=13, antiquant_scale=None):
             np.expand_dims(A_signed, -2) * np.expand_dims(B_signed, -3), axis=-1
         ).astype(np.float64)
 
-        mul_scaled = np.where(
-            shift >= 0,
-            mul_28 / (np.int64(1) << shift),
-            mul_28 * (np.int64(1) << (-shift)),
-        )
+        # board semantics: integer half-even rescale of the tile alone
+        # (tie on the tile quotient q), then fold into the accumulator
+        tm_int = np.rint(mul_28).astype(np.int64)
+        pos = shift >= 0
+        den = np.left_shift(np.int64(1), np.clip(shift, 0, 62))
+        q = np.floor_divide(tm_int, den)
+        r = tm_int - q * den
+        twice = r * 2
+        up = twice > den
+        half = twice == den
+        odd = (q & 1) == 1
+        inc = (up | (half & odd)).astype(np.int64)
+        m = np.clip(-shift, 0, 62)
+        sc = np.where(pos, q + inc, tm_int * np.left_shift(np.int64(1), m))
 
-        C = np.clip(np.round(C.astype(np.float64) + mul_scaled), int32_min, int32_max)
+        C = np.clip(C.astype(np.int64) + sc, int32_min, int32_max)
 
     return C.astype(np.int32)
 
 
 def int32_dequant_to_fp16(inputs, fixed_shift_val=42):
-    inputs = inputs.astype(np.float32) / (1 << (58 - fixed_shift_val))
+    # board exit: fp64 + single rounding (a float32 intermediate rounds the
+    # int32 grid to 24 bits first and can flip an fp16 boundary product)
+    inputs = inputs.astype(np.float64) / (1 << (58 - fixed_shift_val))
     return inputs.astype(np.float16)
 
 
 def int32_dequant_to_fp16_s8(int32_acc, antiquant_scale):
-    int32_f = int32_acc.astype(np.float32)
+    # board exit: the FixPipe keeps an 11-bit significand of the scale
+    # (fp32 exponent kept) and the product is formed in fp64 with a
+    # single fp16 rounding
     scale = np.asarray(antiquant_scale, dtype=np.float32)
-    if scale.ndim == 1 and scale.size == int32_f.shape[-1]:
+    scale = (scale.view(np.int32) & ~np.int32(0x1FFF)).view(np.float32)
+    if scale.ndim == 1 and scale.size == int32_acc.shape[-1]:
         scale = scale.reshape(1, -1)
-    out = int32_f * scale
+    out = int32_acc.astype(np.float64) * scale.astype(np.float64)
     return out.astype(np.float16)
