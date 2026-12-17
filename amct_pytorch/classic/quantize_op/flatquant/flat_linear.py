@@ -177,5 +177,7 @@ class FlatQuantizedLinear(nn.Module):
         self.weight_quantizer.find_params(weight.to(ori_dtype))
         weight = self.weight_quantizer.quantize(weight.to(ori_dtype))
         self.linear.weight.data = weight.to(ori_dtype)
-        self.lac_ratio = self.act_quantizer.clip_factor_a.detach()
+        # clip_ratio() applies lac's sigmoid, so the value frozen for
+        # deploy is always in (0, 1] -- the only range the operator takes.
+        self.lac_ratio = self.act_quantizer.clip_ratio().detach()
         self._eval_mode = True

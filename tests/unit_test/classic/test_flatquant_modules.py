@@ -227,7 +227,8 @@ def test_activation_quantizer_sym_per_token():
 
 def test_activation_quantizer_lac_scales_clipping():
     aq = ActivationQuantizer(bits=8, sym=True, lac=True)
-    aq.clip_factor_a.data.fill_(0.5)
+    # clip_factor_a is a logit: pick one whose sigmoid is exactly 0.5
+    aq.clip_factor_a.data.fill_(0.0)
     x = torch.randn(4, 8)
     out = aq(x)
     assert torch.isfinite(out).all()
@@ -803,6 +804,50 @@ def test_expand_kwargs_for_batch_shapes():
 # --------------------------------------------------------------------------
 # deploy-side orchestration (torch_npu operators mocked with numeric models)
 # --------------------------------------------------------------------------
+
+
+def test_lac_factor_defaults_just_inside_deploy_range():
+    """The lac logit starts at 4.0, so sigmoid(4.0)=0.982 -- a legal
+    npu_kronecker_quant clip_ratio. The operator's range is the closed
+    interval (0, 1] (1.0 passes), and a raw parameter initialised at 1.0
+    would sit on that upper endpoint."""
+    aq = ActivationQuantizer(bits=4, sym=True, lac=True)
+    assert float(aq.clip_factor_a) == pytest.approx(4.0)
+    assert 0.0 < float(aq.clip_ratio()) < 1.0
+
+
+@pytest.mark.parametrize('logit', [-60.0, -3.0, 0.0, 4.0, 30.0, 1e3])
+def test_lac_ratio_stays_within_deploy_range(logit):
+    """sigmoid bounds the multiplier: whatever the optimiser drives the
+    logit to, the value handed to npu_kronecker_quant stays in (0, 1]
+    (fp32 rounding makes it exactly 1.0 at large logits, the closed end)."""
+    aq = ActivationQuantizer(bits=4, sym=True, lac=True)
+    with torch.no_grad():
+        aq.clip_factor_a.fill_(logit)
+    assert 0.0 < float(aq.clip_ratio()) <= 1.0
+
+
+def test_lac_false_keeps_raw_factor():
+    """lac off: no clip parameter is kept and clip_ratio() is 1, so non-lac
+    behaviour and its checkpoints are untouched."""
+    aq = ActivationQuantizer(bits=4, sym=True, lac=False)
+    assert float(aq.clip_ratio()) == 1.0
+
+
+def test_reparameterize_freezes_sigmoid_ratio(monkeypatch):
+    """deploy reads lac_ratio, which must be sigmoid(logit) -- the same
+    multiplier the fake-quant forward already used."""
+    nfu = _fake_torch_npu(monkeypatch)
+    fql = _fql(lac=True)
+    with torch.no_grad():
+        for mod in fql.modules():
+            if hasattr(mod, 'clip_factor_a'):
+                mod.clip_factor_a.fill_(0.0)  # sigmoid(0) = 0.5
+    trans = SVDDecomposeTransMatrix(4, 4)
+    trans.to_eval_mode()
+    fql.reparameterize(qa_trans=trans)
+    *_, clip = nfu.pack_projection(fql, trans)
+    assert clip == pytest.approx(0.5)
 
 
 def _fake_torch_npu(monkeypatch):

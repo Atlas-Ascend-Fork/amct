@@ -29,6 +29,11 @@
 import torch
 
 
+#: lac starts with sigmoid(4.0) = 0.982, just inside the (0, 1] range the
+#: deploy operator accepts for clip_ratio.
+_LAC_INIT_VALUE = 4.0
+
+
 def round_ste(x: torch.Tensor):
     """Straight-Through Estimator for the rounding op."""
     return (x.round() - x).detach() + x
@@ -71,10 +76,18 @@ class ActivationQuantizer(torch.nn.Module):
         self.bits = bits
         self.q_max, self.q_min = get_qmin_qmax(bits, sym)
         self.sym = sym
-        self.clip_factor_a = torch.nn.Parameter(torch.ones((1,)), requires_grad=True)
         self.lac = lac
+        if self.lac:
+            self.sigmoid = torch.nn.Sigmoid()
+            self.clip_factor_a = torch.nn.Parameter(
+                torch.ones((1,)) * _LAC_INIT_VALUE, requires_grad=True
+            )
         self.enable = True
         self.act_dtype = act_dtype
+
+    def clip_ratio(self):
+        """Multiplier applied to the per-token range; always in (0, 1]."""
+        return self.sigmoid(self.clip_factor_a) if self.lac else torch.ones((1,))
 
     def forward(self, x):
         if self.bits == 16 or not self.enable:
@@ -118,8 +131,9 @@ class ActivationQuantizer(torch.nn.Module):
         xmin = torch.minimum(xmin, tmp)
 
         if self.lac:
-            xmax = xmax * self.clip_factor_a
-            xmin = xmin * self.clip_factor_a
+            ratio = self.clip_ratio()
+            xmax = xmax * ratio
+            xmin = xmin * ratio
         # symmetric: one scale per token, signed range from the wider side
         xmax = torch.maximum(torch.abs(xmin), xmax)
         tmp = xmax == 0
