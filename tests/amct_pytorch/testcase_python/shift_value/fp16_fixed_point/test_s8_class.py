@@ -158,9 +158,14 @@ class TestFp16FixedLinearS8(unittest.TestCase):
     def test_search_returns_argmin(self):
         module, fp16fixed, int8_weight, weight_scale = self._make()
         x = torch.randn(8, 64)
-        best = int(torch.argmin(_manual_sse(fp16fixed, x)).item())
+        # the selection reaches the minimum SSE; exact ties on the
+        # quantized outputs are common and break to the anchor 13 (the
+        # raw argmin index only coincides on a unique minimum)
+        sse = _manual_sse(fp16fixed, x)
+        value = fp16fixed.search_fixed_shift_value(x)
         self.assertEqual(
-            fp16fixed.search_fixed_shift_value(x), fp16fixed.candidates[best]
+            float(sse[fp16fixed.candidates.index(value)].item()),
+            float(sse.min().item()),
         )
 
     def test_multi_batch_accumulate_finalize(self):
@@ -175,7 +180,8 @@ class TestFp16FixedLinearS8(unittest.TestCase):
             fp16fixed, batches[1]
         )
         self.assertEqual(
-            value, fp16fixed.candidates[int(torch.argmin(combined).item())]
+            float(combined[fp16fixed.candidates.index(value)].item()),
+            float(combined.min().item()),
         )
 
     def test_scalar_weight_scale_broadcast(self):
@@ -209,19 +215,20 @@ class TestFp16FixedLinearS8(unittest.TestCase):
         _assert_precision(self, fp16fixed(x), ref)
         self.assertIn(fp16fixed.search_fixed_shift_value(x), range(5, 15))
 
-    def test_tie_breaks_to_first_candidate(self):
-        """Equal SSE across candidates: the first (smallest) sv wins.
+    def test_tie_breaks_to_regime_default_anchor(self):
+        """Equal SSE across candidates: the anchor (regime default) sv wins.
 
         A bias-free module with an all-zero input produces exactly the
-        same output for every candidate, so all SSE entries tie and
-        ``torch.argmin`` returns the first index -- the smallest sv of
-        the candidate list (the coarsest accumulator grid, i.e. the one
-        with the most INT32 headroom).
+        same output for every candidate, so all SSE entries tie and the
+        selection resolves to the anchor 13 -- aligned with the
+        amct-graph PR #97: every risk axis (bias int32 budget,
+        accumulator magnitude) worsens with the distance to the regime
+        default, the smallest sv is the riskiest.
         """
         module, fp16fixed, int8_weight, weight_scale = self._make(bias=False)
         sse = fp16fixed.compute_candidate_sse(torch.zeros(4, 64))
         self.assertEqual(sse.unique().numel(), 1)
-        self.assertEqual(fp16fixed.search_fixed_shift_value(torch.zeros(4, 64)), 5)
+        self.assertEqual(fp16fixed.search_fixed_shift_value(torch.zeros(4, 64)), 13)
 
 
 class TestFp16FixedConv2dS8(unittest.TestCase):
@@ -330,9 +337,14 @@ class TestFp16FixedConv2dS8(unittest.TestCase):
     def test_search_returns_argmin(self):
         module, fp16fixed, int8_weight, weight_scale = self._make()
         x = torch.randn(2, 8, 8, 8)
-        best = int(torch.argmin(_manual_sse(fp16fixed, x)).item())
+        # the selection reaches the minimum SSE; exact ties on the
+        # quantized outputs are common and break to the anchor 13 (the
+        # raw argmin index only coincides on a unique minimum)
+        sse = _manual_sse(fp16fixed, x)
+        value = fp16fixed.search_fixed_shift_value(x)
         self.assertEqual(
-            fp16fixed.search_fixed_shift_value(x), fp16fixed.candidates[best]
+            float(sse[fp16fixed.candidates.index(value)].item()),
+            float(sse.min().item()),
         )
 
     def test_int8_weight_dtype_validated(self):

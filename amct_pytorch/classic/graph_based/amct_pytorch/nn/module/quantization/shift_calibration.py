@@ -31,12 +31,16 @@ returns the original module output.
 import os
 
 import torch
+
 from google.protobuf import message as _proto_message
 from google.protobuf import text_format
 from torch import nn
 
 from .....amct_pytorch.common.utils.record_file_operator import (
     record_fixed_shift_value,
+)
+from .....amct_pytorch.nn.module.fp16_fixed_point.shift_value_search import (
+    select_index_with_anchor_tiebreak,
 )
 from .....amct_pytorch.nn.module.quantization import shift_value_kernel
 from .....amct_pytorch.proto import scale_offset_record_pb2
@@ -128,22 +132,34 @@ class ShiftCalibrationModule(nn.Module):
         # set True when the fp16fixed kernel is missing or kernel constraints are
         # not satisfied, the default value is written instead of searching.
         self.use_default_value = not self._check_module_supported(object_module)
-        # fp16_int8: the board kernel pins the dequant domain at sv=13
-        # (the AscendDequant parameters are compile-time constants and
-        # the passed fixed_shift_value is IGNORED -- confirmed with the
-        # fp16s8 kernel developers), so whatever sv the search writes,
-        # the deployed accuracy is the sv=13 behaviour. The search is
-        # disabled: the regime default value (13) is written directly,
-        # the probe is never invoked. Reopening the search is a one-line
-        # change once the board supports a dynamic sv. The fp16_fp16
-        # regime keeps searching (SSE argmin, its sv is the free
-        # quantity positioning the accumulator grid).
-        if quant_regime == FP16_INT8:
-            self.use_default_value = True
+        # the search runs for both fp16fixed regimes (aligned with the
+        # amct-graph PR #97): for fp16_int8 the searched sv is the
+        # single source of truth of the weight-only deploy chain (the
+        # bias int32 quantization and the AscendDequant scale both follow
+        # the record value); for fp16_fp16 the sv is the free quantity
+        # positioning the accumulator grid.
         # weight quant factors of this layer, lazily read from the record
         # file by the fp16_int8 regime (None = not read yet)
         self._weight_quant_info = None
         self._weight_quant_info_read = False
+        # both regimes clamp the candidate window start with their bias
+        # budget: only deployable candidates are searched, an impossible
+        # budget refuses the layer up front with the layer name in the
+        # error (fp16_int8: the int32 division + tiered clamp guard;
+        # fp16_fp16: the int32 accumulator grid bound)
+        self.sv_min = self._compute_sv_min(object_module)
+        if self.sv_min is not None:
+            self.candidates = [sv for sv in self.candidates if sv >= self.sv_min]
+            # the accumulator was sized for the full window: resize
+            # for the clamped one
+            self.sse_sum = torch.zeros(len(self.candidates), dtype=torch.float64)
+            if not self.candidates:
+                raise ValueError(
+                    "Layer '{}': unreachable empty window (sv_min above "
+                    'the window end needs a bias beyond fp16 (fp16_int8) '
+                    'or ratio > 2**15 (refused by the clamp guard first) '
+                    '-- a guard regression'.format(layer_name)
+                )
 
     @staticmethod
     def _check_module_supported(object_module):
@@ -197,6 +213,7 @@ class ShiftCalibrationModule(nn.Module):
                 self.quant_regime,
                 self.object_module,
                 weight_quant_info=self._get_weight_quant_info(),
+                candidates=self.candidates,
             )
         except NotImplementedError as exception:
             LOGGER.logi(
@@ -240,6 +257,39 @@ class ShiftCalibrationModule(nn.Module):
                 return True
         return False
 
+    def _compute_sv_min(self, object_module):
+        """sv_min of this layer's bias budget, None if unconstrained.
+
+        The weight calibration has already run when the shift calibration
+        modules are inserted, so the record scale_w is read through the
+        same lazily-cached path the int8 rebuild uses; the bias is the
+        wrapped module's own parameter. Both regimes share the layer
+        name wrapping (a per-layer deployability decision the user must
+        act on).
+        """
+        if self.use_default_value:
+            return None
+        bias = getattr(object_module, 'bias', None)
+        try:
+            if self.quant_regime == FP16_INT8:
+                weight_info = self._get_weight_quant_info()
+                if weight_info is None:
+                    return None
+                scale_w = weight_info.get('scale_w')
+                if not scale_w:
+                    return None
+                return shift_value_kernel.compute_bias_sv_min(
+                    bias,
+                    scale_w,
+                    self.layer_name,
+                    quantization_strategy=weight_info.get('quantization_strategy'),
+                )
+            return shift_value_kernel._fp16_fp16_bias_sv_min(bias)
+        except ValueError as exception:
+            raise ValueError(
+                "Layer '{}': {}".format(self.layer_name, exception)
+            ) from exception
+
     def _get_weight_quant_info(self):
         """Weight quant factors of this layer, fp16_int8 regime only.
 
@@ -272,11 +322,23 @@ class ShiftCalibrationModule(nn.Module):
                 continue
             if len(record.value.scale_w) == 0:
                 return None
-            return {
+            weight_info = {
                 'scale_w': list(record.value.scale_w),
                 'offset_w': list(record.value.offset_w),
                 'wts_type': record.value.wts_type,
             }
+            # the per-group record carries quantization_strategy /
+            # group_size (the record writer flattens scale_w to 1-D, so
+            # the [S, N] shape check alone never fires in production) --
+            # surface the strategy so compute_bias_sv_min refuses it
+            # explicitly instead of silently skipping the budget
+            if record.value.quantization_strategy:
+                weight_info['quantization_strategy'] = (
+                    record.value.quantization_strategy
+                )
+            if record.value.HasField('group_size'):
+                weight_info['group_size'] = record.value.group_size
+            return weight_info
         return None
 
     def _get_second_operand(self):
@@ -284,11 +346,42 @@ class ShiftCalibrationModule(nn.Module):
         return self.object_module.weight
 
     def _select_value(self):
-        """Select the candidate with the minimum accumulated SSE."""
+        """Select the candidate with the minimum accumulated SSE.
+
+        Tie-break aligned with the amct-graph ShiftCalibration kernel
+        (PR #97): the fp16 exit makes ties the norm (a power-of-two sv
+        rescale keeps the fp16 rounding error), and every risk axis
+        (bias int32 budget, accumulator magnitude, the 2**(13-sv) error
+        factor when a board still pins 13) worsens with the distance to
+        the regime default -- so inside the tie group the candidate
+        closest to the default wins, a distance tie preferring the
+        larger sv (the budget shrinks as sv grows). The tie limit is
+        regime specific: fp16_int8 keeps a tiny relative epsilon (the
+        float64 reduction noise); fp16_fp16 uses the EXACT minimum (a
+        strictly better candidate with a relative gap under 1e-9 would
+        still get anchored to the default, wider than the documented
+        exact-tie semantics).
+        """
         if self.use_default_value:
+            # the fallback default must respect the bias budget: when
+            # sv_min (the deployability floor) sits above the regime
+            # default, writing the default would produce an int32 bias
+            # overflow on the board (e.g. fp16_int8 at ratio 2**15 ->
+            # sv_min 14 while the default is 13). The clamped value is
+            # the smallest DEPLOYABLE one -- the search could not run,
+            # so no better candidate is known.
+            if self.sv_min is not None:
+                return max(self.default_value, self.sv_min)
             return self.default_value
-        best_index = int(torch.argmin(self.sse_sum).item())
-        return int(self.candidates[best_index])
+        # the anchor / equidistant tie-break rules live in ONE place
+        # (the shared helper the ShiftValueSearchMixin uses as well)
+        return int(
+            self.candidates[
+                select_index_with_anchor_tiebreak(
+                    self.sse_sum, self.candidates, self.default_value
+                )
+            ]
+        )
 
     def _write_record(self):
         """Write the calibrated fixed_shift_value into the record file.

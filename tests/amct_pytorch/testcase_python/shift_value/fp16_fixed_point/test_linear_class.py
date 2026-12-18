@@ -105,10 +105,30 @@ class TestFp16FixedLinear(unittest.TestCase):
         self.assertEqual(tuple(sse.shape), (10,))
         best = fp16fixed.search_fixed_shift_value(self.x)
         self.assertIn(best, range(34, 44))
-        self.assertEqual(best, fp16fixed.candidates[int(torch.argmin(sse).item())])
+        # the selection reaches the minimum SSE (ties break to the
+        # anchor 42, the raw argmin only coincides on a unique minimum)
+        self.assertEqual(
+            float(sse[fp16fixed.candidates.index(best)].item()),
+            float(sse.min().item()),
+        )
         out = fp16fixed(self.x)
         expect = fp16fixed._forward_impl(self.x, best)
         self.assertTrue(torch.equal(out, expect))
+
+    def test_tie_breaks_to_regime_default_anchor(self):
+        """Equal SSE across candidates: the anchor (regime default) wins.
+
+        An all-zero input with a bias-free module produces exactly the
+        same output for every candidate, so all SSE entries tie and the
+        selection resolves to the anchor 42 (aligned with the
+        amct-graph PR #97 -- the smallest sv carries the largest
+        accumulator magnitude, and the exact-tie semantics do not
+        anchor a strictly better candidate).
+        """
+        fp16fixed = Fp16FixedLinear.from_module(_make_module(use_bias=False), 42)
+        sse = fp16fixed.compute_candidate_sse(torch.zeros(4, 64))
+        self.assertEqual(sse.unique().numel(), 1)
+        self.assertEqual(fp16fixed.search_fixed_shift_value(torch.zeros(4, 64)), 42)
 
     def test_multi_batch_equals_single_shot(self):
         module = _make_module()
@@ -121,7 +141,10 @@ class TestFp16FixedLinear(unittest.TestCase):
 
         single = Fp16FixedLinear.from_module(module, 42)
         total = sum(single.compute_candidate_sse(xb) for xb in batches)
-        self.assertEqual(multi_sv, single.candidates[int(torch.argmin(total).item())])
+        self.assertEqual(
+            float(total[single.candidates.index(multi_sv)].item()),
+            float(total.min().item()),
+        )
 
     def test_finalize_resets_sse_state(self):
         """A second calibration session after finalize() starts fresh."""
@@ -140,7 +163,10 @@ class TestFp16FixedLinear(unittest.TestCase):
         second_sv = fp16fixed.finalize()
         single = Fp16FixedLinear.from_module(module, 42)
         total = single.compute_candidate_sse(b1) + single.compute_candidate_sse(b2)
-        self.assertEqual(second_sv, single.candidates[int(torch.argmin(total).item())])
+        self.assertEqual(
+            float(total[single.candidates.index(second_sv)].item()),
+            float(total.min().item()),
+        )
 
     def test_precision_against_fp32(self):
         module = _make_module()

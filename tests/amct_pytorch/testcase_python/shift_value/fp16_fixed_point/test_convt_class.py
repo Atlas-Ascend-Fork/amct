@@ -167,7 +167,12 @@ class TestFp16FixedConvTranspose2d(unittest.TestCase):
         self.assertEqual(tuple(sse.shape), (10,))
         best = fp16fixed.search_fixed_shift_value(self.x)
         self.assertIn(best, range(34, 44))
-        self.assertEqual(best, fp16fixed.candidates[int(torch.argmin(sse).item())])
+        # the selection reaches the minimum SSE (ties break to the
+        # anchor 42, the raw argmin only coincides on a unique minimum)
+        self.assertEqual(
+            float(sse[fp16fixed.candidates.index(best)].item()),
+            float(sse.min().item()),
+        )
 
     def test_multi_batch_equals_single_shot(self):
         module = _make_module(2, 1, 1, 1, True)
@@ -180,7 +185,10 @@ class TestFp16FixedConvTranspose2d(unittest.TestCase):
 
         single = Fp16FixedConvTranspose2d.from_module(module, 42)
         total = sum(single.compute_candidate_sse(xb) for xb in batches)
-        self.assertEqual(multi_sv, single.candidates[int(torch.argmin(total).item())])
+        self.assertEqual(
+            float(total[single.candidates.index(multi_sv)].item()),
+            float(total.min().item()),
+        )
 
     def test_precision_against_fp32(self):
         module = _make_module(1, 0, 1, 1, True)

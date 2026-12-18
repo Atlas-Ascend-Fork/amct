@@ -309,6 +309,7 @@ class Fp16FixedConvTranspose2dS8(ShiftValueSearchMixin, torch.nn.ConvTranspose2d
     """
 
     candidates = list(FIXED_SHIFT_VALUE_FP16_INT8_CANDIDATES)
+    default_value = FIXED_SHIFT_VALUE_FP16_INT8_DEFAULT
 
     def __init__(
         self,

@@ -152,7 +152,12 @@ class TestFp16FixedConv2d(unittest.TestCase):
         self.assertEqual(tuple(sse.shape), (10,))
         best = fp16fixed.search_fixed_shift_value(self.x)
         self.assertIn(best, range(34, 44))
-        self.assertEqual(best, fp16fixed.candidates[int(torch.argmin(sse).item())])
+        # the selection reaches the minimum SSE (ties break to the
+        # anchor 42, the raw argmin only coincides on a unique minimum)
+        self.assertEqual(
+            float(sse[fp16fixed.candidates.index(best)].item()),
+            float(sse.min().item()),
+        )
         # written back: forward now runs with the searched value
         out = fp16fixed(self.x)
         expect = fp16fixed._forward_impl(self.x, best)
@@ -169,7 +174,10 @@ class TestFp16FixedConv2d(unittest.TestCase):
 
         single = Fp16FixedConv2d.from_module(module, 42)
         total = sum(single.compute_candidate_sse(xb) for xb in batches)
-        self.assertEqual(multi_sv, single.candidates[int(torch.argmin(total).item())])
+        self.assertEqual(
+            float(total[single.candidates.index(multi_sv)].item()),
+            float(total.min().item()),
+        )
         self.assertTrue(hasattr(fp16fixed, 'fixed_shift_value'))
 
     def test_finalize_without_accumulation_raises(self):

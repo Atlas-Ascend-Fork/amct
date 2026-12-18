@@ -30,11 +30,60 @@ Two consumption styles:
   / ``finalize()`` -- per-candidate SSE of every batch is accumulated and
   the argmin is taken at the end, the same semantics as
   ``ShiftCalibrationModule``.
+
+The tie-break is the anchor rule shared with ``ShiftCalibrationModule``
+and the amct-graph ShiftCalibration kernel (PR #97): the fp16 exit
+makes ties the norm (a power-of-two sv rescale keeps the fp16 rounding
+error), and every risk axis (bias int32 budget, accumulator magnitude)
+worsens with the distance to the regime default -- so inside the tie
+group the candidate closest to the regime default (``default_value``)
+wins, a distance tie preferring the larger sv (the budget shrinks as
+sv grows).
 """
 
 import torch
 
 from ....utils.vars import FIXED_SHIFT_VALUE_FP16_FP16_CANDIDATES
+from ....utils.vars import FIXED_SHIFT_VALUE_FP16_FP16_DEFAULT
+from ....utils.vars import FIXED_SHIFT_VALUE_FP16_INT8_DEFAULT
+
+
+def select_index_with_anchor_tiebreak(sse, candidates, default_value):
+    """Argmin index with the anchor tie-break -- the ONE implementation
+    shared by ``ShiftValueSearchMixin._select_index`` and
+    ``ShiftCalibrationModule._select_value`` (identical anchor /
+    equidistant rules, no drift between the two call sites).
+
+    The tie limit is regime specific: the int8 regime (anchor 13)
+    keeps a tiny relative epsilon (the float64 reduction noise); the
+    fp16_fp16 regime uses the EXACT minimum (a strictly better
+    candidate with a relative gap under 1e-9 would still get
+    anchored, wider than the exact-tie semantics). Inside the tie
+    group the candidate closest to the anchor wins; a distance tie
+    prefers the LARGER candidate (the bias budget shrinks and the
+    headroom grows with sv).
+    """
+    min_index = int(torch.argmin(sse).item())
+    min_value = float(sse[min_index].item())
+    if default_value == FIXED_SHIFT_VALUE_FP16_INT8_DEFAULT:
+        tie_limit = min_value * (1.0 + 1e-9)
+    else:
+        tie_limit = min_value
+    best_index = min_index
+    best_dist = -1
+    for index in range(len(candidates)):
+        if float(sse[index].item()) <= tie_limit:
+            distance = abs(candidates[index] - default_value)
+            if (
+                best_dist < 0
+                or distance < best_dist
+                or (
+                    distance == best_dist and candidates[index] > candidates[best_index]
+                )
+            ):
+                best_dist = distance
+                best_index = index
+    return best_index
 
 
 class ShiftValueSearchMixin:
@@ -42,10 +91,14 @@ class ShiftValueSearchMixin:
 
     The best candidate is the one whose fp16fixed forward output
     stays closest, in sum of squared error, to the fp32 reference output
-    over the calibration data (one batch or accumulated batches).
+    over the calibration data (one batch or accumulated batches); ties
+    resolve to the anchor (``default_value``), not to the smallest sv.
     """
 
     candidates = list(FIXED_SHIFT_VALUE_FP16_FP16_CANDIDATES)
+    # the tie anchor: the regime default (the S8 classes override with
+    # the int8 regime default)
+    default_value = FIXED_SHIFT_VALUE_FP16_FP16_DEFAULT
 
     def _forward_impl(self, x, fixed_shift_value):
         """fp16fixed forward with an explicit shift value."""
@@ -78,9 +131,15 @@ class ShiftValueSearchMixin:
                 sse[idx] = diff.pow(2).sum().to(torch.float64)
             return sse
 
+    def _select_index(self, sse):
+        """Argmin index with the anchor tie-break (the shared rule)."""
+        return select_index_with_anchor_tiebreak(
+            sse, self.candidates, self.default_value
+        )
+
     def search_fixed_shift_value(self, x):
         """Single shot search; writes the best candidate back to self."""
-        best_index = int(torch.argmin(self.compute_candidate_sse(x)).item())
+        best_index = self._select_index(self.compute_candidate_sse(x))
         self.fixed_shift_value = int(self.candidates[best_index])
         return self.fixed_shift_value
 
@@ -107,7 +166,7 @@ class ShiftValueSearchMixin:
                 'no SSE accumulated, call start_calibration() and '
                 'accumulate_sse(x) first'
             )
-        best_index = int(torch.argmin(self._sse_sum).item())
+        best_index = self._select_index(self._sse_sum)
         self.fixed_shift_value = int(self.candidates[best_index])
         self._sse_sum = None
         return self.fixed_shift_value

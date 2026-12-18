@@ -22,9 +22,9 @@ Scenarios:
   quantized layer untouched, fc gets a really searched
   fixed_shift_value from the fp16fixed kernel;
 - S2 auto + weight-only (arq_quantize{}, no acts -- the activation is
-  carried unquantized): fp16_int8 does NOT search (the board kernel
-  pins the fixed shift value 13 and ignores the passed value), conv gets the pinned
-  regime default 13, the record carries no activation factors and the
+  carried unquantized): fp16_int8 runs the search over the
+  sv_min-clamped candidate window and the ties resolve to the regime
+  default 13 anchor, the record carries no activation factors and the
   deploy graph feeds the raw input to the int8-weight operator;
 - S2b auto + act num_bits=16: the activation IS quantized, the layer
   never joins the sv calibration;
@@ -166,7 +166,8 @@ def _deploy_int8_weight(onnx_file, node_name):
 def _sv_deploy_topology(onnx_file, node_name):
     """The sv deploy-node topology check inputs as a dict:
     input_op  -- the producer op type of the node's first input
-    output_op -- the consumer op type of the node's first output"""
+    output_op -- the consumer op type of the node's first output
+    """
     model = onnx.load(onnx_file)
     producers = {out: n.op_type for n in model.graph.node for out in n.output}
     consumers = {}
@@ -317,13 +318,15 @@ class TestShiftValueEndToEnd(unittest.TestCase):
             torch.equal(deploy_weight, deploy_weight.round()),
             'the fp16_int8 operator weight values must be integers',
         )
-        # the fp16_int8 search is disabled (the board kernel pins
-        # the fixed shift value 13 and ignores the passed value): conv gets the regime
-        # default directly
+        # the fp16_int8 search runs (aligned with the amct-graph PR
+        # #97): conv gets a value from the {5..14} window -- the tie
+        # rule resolves ties to the anchor 13, a data dependent argmin
+        # may legitimately differ (this layer's budget keeps the whole
+        # window: no bias constraint)
         match = re.search(r'key: "conv".*?fixed_shift_value: (\d+)', record_text, re.S)
         self.assertIsNotNone(match)
         conv_shift_value = int(match.group(1))
-        self.assertEqual(conv_shift_value, 13)
+        self.assertIn(conv_shift_value, range(5, 15))
         self.assertNotEqual(result['deploy_attrs'], {})
         self.assertEqual(result['deploy_attrs'], {'conv': conv_shift_value})
         self.assertEqual(result['fakequant_attrs'], {})
@@ -348,7 +351,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
         layers in the shared singleton; a shift value write that
         replaced the singleton content wholesale lost them. A plain
         quantized layer calibrated BEFORE a shift wrapped layer must
-        keep its scale_d / offset_d in the final record."""
+        keep its scale_d / offset_d in the final record.
+        """
         result = self._run_flow(
             's12',
             'batch_num: 2\nenable_shift_value: "auto"\n'
@@ -389,7 +393,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
         and never goes through the Recorder counters -- the Recorder's
         flush criterion must therefore derive the shift layer count from
         the record content, otherwise fc's activation factors stay in
-        memory and the deploy graph loses AscendQuant / AscendDequant."""
+        memory and the deploy graph loses AscendQuant / AscendDequant.
+        """
         result = self._run_flow(
             's13',
             'batch_num: 2\nenable_shift_value: "auto"\n'
@@ -459,7 +464,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
         """Conv1d weight-only must be rejected: the module type comes
         from GraphQuerier.get_name_type_dict (torch class names), so
         Conv1d / Conv3d no longer fold onto Conv2d and silently export
-        an int8 weight without any fixed_shift_value."""
+        an int8 weight without any fixed_shift_value.
+        """
         with self.assertRaises(ValueError) as ctx:
             self._create_config_only(
                 's14_conv1d',
@@ -477,7 +483,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
         """Weight-only on a supported type but WITHOUT enable_shift_value
         must be rejected up front: without the fp16fixed search the layer
         never gets a fixed_shift_value and the int8 weight would feed the
-        raw operator (structurally valid, numerically wrong)."""
+        raw operator (structurally valid, numerically wrong).
+        """
         with self.assertRaises(ValueError) as ctx:
             self._create_config_only(
                 's15_no_esv',
@@ -498,7 +505,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
         mixed flush criterion and the layers_num fallback count must use
         the SAME pure-FP16-entry predicate: the skipped layer is counted
         on neither side, so fc's activation factors still flush and the
-        deploy graph keeps fc's AscendQuant / AscendDequant."""
+        deploy graph keeps fc's AscendQuant / AscendDequant.
+        """
         result = self._run_flow(
             's16',
             'batch_num: 2\nenable_shift_value: "auto"\nskip_layers: "conv2"\n'
@@ -545,10 +553,12 @@ class TestShiftValueEndToEnd(unittest.TestCase):
                 r'key: "conv2".*?fixed_shift_value: (\d+)', record_text, re.S
             ).group(1)
         )
-        # the fp16_int8 search is disabled (board kernel pins the fixed shift value 13):
-        # conv1 gets the regime default directly; conv2 (fp16_fp16)
-        # keeps its SSE search
-        self.assertEqual(conv1_shift, 13)
+        # the fp16_int8 search runs (aligned with the amct-graph PR
+        # #97): conv1 gets a value from the {5..14} window (the tie
+        # rule resolves to the anchor 13; the small-bias budget of this
+        # layer keeps the whole window); conv2 (fp16_fp16) keeps its
+        # SSE search
+        self.assertIn(conv1_shift, range(5, 15))
         self.assertIn(conv2_shift, range(34, 44))
         self.assertEqual(
             result['deploy_attrs'], {'conv1': conv1_shift, 'conv2': conv2_shift}
@@ -568,7 +578,12 @@ class TestShiftValueEndToEnd(unittest.TestCase):
 
     def test_s4_kernel_selection(self):
         def fake_compute(
-            input_tensor, weight, quant_regime, module, weight_quant_info=None
+            input_tensor,
+            weight,
+            quant_regime,
+            module,
+            weight_quant_info=None,
+            candidates=None,
         ):
             sse = torch.full((10,), 10.0)
             # candidate 37 is at index 3 of [34, ..., 43]
@@ -590,7 +605,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
     def test_s5_int6_weight_only_never_searched(self):
         """Weight-only (arq_quantize, no acts) with an INT6 weight: the
         fp16_int8 entry requires an 8-bit weight, an INT6 layer never
-        joins the sv calibration -- no fixed_shift_value at all."""
+        joins the sv calibration -- no fixed_shift_value at all.
+        """
         result = self._run_flow(
             's5_int6_fallback',
             'batch_num: 2\nenable_shift_value: "auto"\n'
@@ -628,14 +644,16 @@ class TestShiftValueEndToEnd(unittest.TestCase):
 
         # weight-only: no activation factors in the record
         self.assertNotIn('act_type: "INT16"', record_text)
-        # the fp16_int8 search is disabled (board kernel pins the fixed shift value 13):
-        # deconv gets the regime default directly
+        # the fp16_int8 search runs (aligned with the amct-graph PR
+        # #97): deconv gets a value from the {5..14} window -- the tie
+        # rule resolves ties to the anchor 13, a data dependent argmin
+        # may legitimately differ
         match = re.search(
             r'key: "deconv".*?fixed_shift_value: (\d+)', record_text, re.S
         )
         self.assertIsNotNone(match)
         deconv_shift_value = int(match.group(1))
-        self.assertEqual(deconv_shift_value, 13)
+        self.assertIn(deconv_shift_value, range(5, 15))
         self.assertEqual(result['deploy_attrs'], {'deconv': deconv_shift_value})
 
         # the rebuilt int8 weight is bit-exact with the deploy weight
@@ -660,7 +678,8 @@ class TestShiftValueEndToEnd(unittest.TestCase):
     def test_s2b_act16_activation_is_quantized_not_searched(self):
         """auto + act INT16: the activation IS quantized there (AscendQuant
         in the deploy graph), it does not match the unquantized-FP16-input
-        contract of fp16_int8 and must NOT join the search."""
+        contract of fp16_int8 and must NOT join the search.
+        """
         result = self._run_flow(
             's2b_act16',
             'batch_num: 2\nenable_shift_value: "auto"\n'

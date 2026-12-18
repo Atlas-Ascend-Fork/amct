@@ -26,12 +26,21 @@ import os
 import shutil
 import tempfile
 import unittest
+import warnings
+from unittest import mock
 
 import pytest
 
 import numpy as np
 import onnx
 import torch
+
+from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.quantization import (
+    shift_value_kernel,
+)
+from amct_pytorch.classic.graph_based.amct_pytorch.nn.module.quantization.shift_value_kernel import (
+    compute_bias_sv_min,
+)
 import torch.nn.functional as F
 
 from onnx import numpy_helper
@@ -243,5 +252,198 @@ class TestBiasNoSvSkipped(unittest.TestCase):
             shutil.rmtree(work, ignore_errors=True)
 
 
-if __name__ == '__main__':
+class TestComputeBiasSvMin(unittest.TestCase):
+    """Direct unit tests of the bias int32 budget (compute_bias_sv_min).
+
+    Covers the fp16 transit, the exact int32 bound, the clamp-margin and
+    fp16-range refusals, and the per-group shape check (the guard that
+    must fire on the ORIGINAL [S, N] shape, before any flatten).
+    """
+
+    def test_power_of_two_boundary_exact_bound(self):
+        # ratio exactly 2**11: sv=9 gives bias_int32 = 2**31 > 2**31-1,
+        # the strict bound yields 10
+        bias = torch.tensor([2.0**11])
+        self.assertEqual(compute_bias_sv_min(bias, [1.0]), 10)
+        # a non power-of-two ratio keeps the plain bound: 700 -> 8
+        bias = torch.tensor([700.0])
+        self.assertEqual(compute_bias_sv_min(bias, [1.0]), 8)
+        # the fp16 transit: 2047.6 rounds up to 2048 (the power-of-two
+        # boundary) -- sv_min 10, the raw ratio would give 9
+        bias = torch.tensor([2047.6])
+        self.assertEqual(compute_bias_sv_min(bias, [1.0]), 10)
+
+    def test_upper_bound_is_fourteen(self):
+        # ratio exactly 2**15: the (2**14, 2**15] band only warns, the
+        # power-of-two strict bound (plus the float32 re-check) gives 14
+        bias = torch.tensor([2.0**15])
+        self.assertEqual(compute_bias_sv_min(bias, [1.0]), 14)
+
+    def test_unconstrained_cases(self):
+        self.assertIsNone(compute_bias_sv_min(None, [1.0]))
+        self.assertIsNone(compute_bias_sv_min(torch.tensor([]), [1.0]))
+        self.assertIsNone(compute_bias_sv_min(torch.tensor([0.5]), [1.0]))
+        self.assertIsNone(compute_bias_sv_min(torch.tensor([1.0]), None))
+        # a non-positive bound sits below the window start
+        self.assertIsNone(compute_bias_sv_min(torch.tensor([7.9]), [2.0]))
+        # per-tensor single scale broadcasts
+        self.assertEqual(compute_bias_sv_min(torch.tensor([8.0, 8.0]), [2.0]), 1)
+
+    def test_per_group_refused_on_original_shape(self):
+        # [S, N] factors: the ValueError must fire (a flatten-first
+        # implementation would silently return None here)
+        with self.assertRaisesRegex(ValueError, "per-group"):
+            compute_bias_sv_min(torch.tensor([1.0]), torch.tensor([[1.0], [1.0]]))
+        # a 2-D tensor form of the same shape: same refusal
+        with self.assertRaisesRegex(ValueError, "per-group"):
+            compute_bias_sv_min(
+                torch.tensor([1.0, 2.0]), torch.ones(2, 2, dtype=torch.float64)
+            )
+
+    def test_fp16_range_and_clamp_tier_refusals(self):
+        # |bias| beyond the fp16 finite range (65504) becomes inf in the
+        # transit: refused
+        with self.assertRaisesRegex(ValueError, "not representable in fp16"):
+            compute_bias_sv_min(torch.tensor([65520.0]), [1.0])
+        # the tiered clamp: a ratio above 2**15 (the bias alone
+        # saturates the accumulator clamp at every sv) is refused
+        with self.assertRaisesRegex(ValueError, "alone saturates"):
+            compute_bias_sv_min(torch.tensor([2.0**15.9]), [1.0])
+
+    def test_zero_scale_on_biased_channel_refused(self):
+        """scale_w == 0 on a channel whose bias is NOT zero: the budget
+        ratio would be inf (a bare OverflowError from ceil before the
+        fix) -- refused as a ValueError the caller wraps with the layer
+        name, BEFORE the ratio is formed."""
+        with self.assertRaisesRegex(ValueError, 'non-positive'):
+            compute_bias_sv_min(torch.tensor([1.0]), [0.0], 'fc')
+
+    def test_zero_scale_dead_channel_is_legitimate(self):
+        """scale_w == 0 with a zero bias is a legitimate dead channel:
+        its ratio stays 0 and never drives the budget (the layer is
+        unconstrained when every other channel is safe)."""
+        bias = torch.tensor([0.0, 0.5])
+        scale = [0.0, 1.0]
+        self.assertIsNone(compute_bias_sv_min(bias, scale, 'fc'))
+
+    def test_fp16_underflow_bias_with_zero_scale_is_dead_channel(self):
+        """A bias that underflows to 0 in the fp16 transit (|bias| <
+        ~6e-8) with a zero scale is a dead channel, not a corrupted
+        record: the deployed ratio is 0, so the layer stays
+        unconstrained (no 'non-positive scale' refusal)."""
+        bias = torch.tensor([1e-9, 0.5])
+        self.assertIsNone(compute_bias_sv_min(bias, [0.0, 1.0], 'fc'))
+
+    def test_dead_channel_does_not_disable_the_fp32_recheck(self):
+        """A dead channel (scale_w == 0, bias == 0) must not poison the
+        whole-vector fp32 re-check: a sentinel scale underflows to 0.0
+        in fp32 and the dead channel evaluates 0/0 = nan, np.abs().max()
+        propagates the nan and `nan > bound` is always False -- the
+        +1 bump silently never fires for the whole layer. The dead
+        channel is excluded from the re-check vector instead."""
+        # the bound lands at 12 in float64; the fp32 re-check bumps it
+        # to 13 (the deploy division rounds above 2**31 - 1)
+        scale = 4096.0 / ((2.0**31 - 1) * 2.0**-17)
+        clean = compute_bias_sv_min(torch.tensor([4096.0]), [scale], 'fc')
+        self.assertEqual(clean, 13)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            # a dead channel in front must give the SAME answer
+            self.assertEqual(
+                compute_bias_sv_min(torch.tensor([0.0, 4096.0]), [0.0, scale], 'fc'),
+                13,
+            )
+            # the fp16-underflow dead channel form as well
+            self.assertEqual(
+                compute_bias_sv_min(torch.tensor([1e-9, 4096.0]), [0.0, scale], 'fc'),
+                13,
+            )
+
+    def test_all_dead_channel_layer_is_unconstrained(self):
+        """A layer whose every channel is dead (scale_w <= 0 with a
+        zero fp16-transit bias) has no bias budget: returns None (the
+        documented unconstrained contract) instead of a bare
+        RuntimeError from an empty ratio.max()."""
+        self.assertIsNone(
+            compute_bias_sv_min(torch.tensor([0.0, 0.0]), [0.0, 0.0], 'fc')
+        )
+        self.assertIsNone(
+            compute_bias_sv_min(torch.tensor([1e-9, 0.0]), [0.0, 0.0], 'fc')
+        )
+
+    def test_per_group_record_refused_by_strategy(self):
+        """Production per-group form: the record writer flattens the
+        [S, N] factors to 1-D, so the shape check never fires -- the
+        quantization_strategy field carried from the record refuses the
+        layer explicitly (with the layer name via the caller)."""
+        with self.assertRaisesRegex(ValueError, 'per-group'):
+            compute_bias_sv_min(
+                torch.tensor([1.0, 2.0]),
+                [0.5, 0.5, 0.5, 0.5],
+                'fc',
+                quantization_strategy='PER_GROUP',
+            )
+
+    def test_per_group_flattened_without_strategy_refused_by_count(self):
+        """A flattened per-group record without the strategy field: the
+        scale count matches neither the bias count nor a single
+        per-tensor scale -- refused instead of silently skipping the
+        bias budget (the pre-fix behaviour returned None here)."""
+        with self.assertRaisesRegex(ValueError, 'matches neither'):
+            compute_bias_sv_min(torch.tensor([1.0, 2.0]), [0.5, 0.5, 0.5, 0.5], 'fc')
+
+    def test_clamp_warn_band_passes(self):
+        # the (2**14, 2**15] band only warns (deployable, the real
+        # margin depends on the layer MAC magnitude -- board verified at
+        # one fp16 LSB); the board-verified field-report layer ratio
+        # 2.261e4 sits inside the band and must pass. The warning itself
+        # is part of the graded contract: mock LOGGER.logw and pin the
+        # call (layer name + ratio + the ShiftCalibrationModule tag) --
+        # a silently dropped logw branch would leave this green.
+        with mock.patch.object(
+            shift_value_kernel.LOGGER,
+            'logw',
+        ) as warn_log:
+            self.assertEqual(
+                compute_bias_sv_min(torch.tensor([2.261e4]), [1.0], layer_name='conv'),
+                13,
+            )
+        warn_log.assert_called_once()
+        call_args = ' '.join(str(a) for a in warn_log.call_args.args)
+        self.assertIn('conv', call_args)
+        self.assertIn('2.261e+04', call_args)
+        self.assertIn('ShiftCalibrationModule', call_args)
+
+
+class TestFp16Fp16BiasSvMin(unittest.TestCase):
+    """Direct unit tests of the fp16_fp16 regime bias bound.
+
+    The exact grid bound is bias * 2**(58 - sv) <= 2**31 - 1: a
+    power-of-two bias lands on 2**31 under the naive bound and needs
+    the float32 re-check bump (128 -> 35, 256 -> 36, 32768 -> 43);
+    65504 (the fp16 finite ceiling) still fits sv=43, the window end.
+    """
+
+    def test_exact_grid_bound(self):
+        kernel = shift_value_kernel
+        self.assertEqual(kernel._fp16_fp16_bias_sv_min(torch.tensor([100.0])), None)
+        # 128 * 2**24 = 2**31 > 2**31 - 1: the re-check bumps 34 -> 35
+        self.assertEqual(kernel._fp16_fp16_bias_sv_min(torch.tensor([128.0])), 35)
+        self.assertEqual(kernel._fp16_fp16_bias_sv_min(torch.tensor([256.0])), 36)
+        self.assertEqual(kernel._fp16_fp16_bias_sv_min(torch.tensor([32768.0])), 43)
+        # the fp16 finite ceiling still fits the window end (43)
+        self.assertEqual(kernel._fp16_fp16_bias_sv_min(torch.tensor([65504.0])), 43)
+        # 2047.6 transits to the fp16 value 2048 (a power of two), the
+        # re-check bumps the naive 38 to 39
+        self.assertEqual(kernel._fp16_fp16_bias_sv_min(torch.tensor([2047.6])), 39)
+        self.assertIsNone(kernel._fp16_fp16_bias_sv_min(None))
+        self.assertIsNone(kernel._fp16_fp16_bias_sv_min(torch.tensor([])))
+
+    def test_refusals(self):
+        kernel = shift_value_kernel
+        with self.assertRaisesRegex(ValueError, "not representable in fp16"):
+            kernel._fp16_fp16_bias_sv_min(torch.tensor([65520.0]))
+
+
+if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,7 @@ class Fp16FixedLinearS8(ShiftValueSearchMixin, torch.nn.Linear):
 
     # the S8 regime searches over {5, ..., 14}, not the F16xF16 range
     candidates = list(FIXED_SHIFT_VALUE_FP16_INT8_CANDIDATES)
+    default_value = FIXED_SHIFT_VALUE_FP16_INT8_DEFAULT
 
     def __init__(
         self,

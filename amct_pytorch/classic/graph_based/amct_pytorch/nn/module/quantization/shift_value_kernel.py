@@ -69,10 +69,14 @@ quantization is asymmetric (``offset_w != 0``: the F16xS8 MAC has no
 offset path) or the module type has no fp16fixed implementation.
 """
 
+import math
+
+import numpy as np
 import torch
 
 from ....custom_op.arq.arq import weight_quant_np
 from ....nn.module import fp16_fixed_point as fp16fixed_pkg
+from ....utils.log import LOGGER
 from ....utils.weight_quant_api import adjust_deconv_weight_shape
 from ....utils.vars import FIXED_SHIFT_VALUE_FP16_FP16_CANDIDATES
 from ....utils.vars import FIXED_SHIFT_VALUE_FP16_FP16_DEFAULT
@@ -98,7 +102,12 @@ WEIGHT_INT8_NUM_BITS = 8
 
 
 def compute_shift_value_sse(
-    input_tensor, weight, quant_regime, module, weight_quant_info=None
+    input_tensor,
+    weight,
+    quant_regime,
+    module,
+    weight_quant_info=None,
+    candidates=None,
 ):
     """Compute per-candidate sum of squared error of one calibration batch.
 
@@ -136,7 +145,9 @@ def compute_shift_value_sse(
     # buffers), so both regimes are device-consistent end to end.
     input_tensor = input_tensor.detach().to(module.weight.device)
     if quant_regime == 'fp16_int8':
-        return _compute_int8_regime_sse(input_tensor, module, weight_quant_info)
+        return _compute_int8_regime_sse(
+            input_tensor, module, weight_quant_info, candidates
+        )
     if quant_regime != 'fp16_fp16':
         raise NotImplementedError(
             "the fp16fixed implementation of the '{}' regime is not plugged "
@@ -152,10 +163,10 @@ def compute_shift_value_sse(
         )
     operator_cls = getattr(fp16fixed_pkg, class_name)
     fp16fixed_operator = operator_cls.from_module(module)
-    return fp16fixed_operator.compute_candidate_sse(input_tensor)
+    return _compute_windowed_sse(fp16fixed_operator, input_tensor, candidates)
 
 
-def _compute_int8_regime_sse(input_tensor, module, weight_quant_info):
+def _compute_int8_regime_sse(input_tensor, module, weight_quant_info, candidates=None):
     """fp16_int8 regime: rebuild the deployed int8 weight and search."""
     module_type = type(module).__name__
     class_name = _FP16FIXED_S8_OPERATORS.get(module_type)
@@ -173,7 +184,24 @@ def _compute_int8_regime_sse(input_tensor, module, weight_quant_info):
     int8_weight, weight_scale = _rebuild_int8_weight(module, weight_quant_info)
     operator_cls = getattr(fp16fixed_pkg, class_name)
     fp16fixed_operator = operator_cls.from_module(module, int8_weight, weight_scale)
-    return fp16fixed_operator.compute_candidate_sse(input_tensor)
+    return _compute_windowed_sse(fp16fixed_operator, input_tensor, candidates)
+
+
+def _compute_windowed_sse(fp16fixed_operator, input_tensor, candidates):
+    """SSE of the requested candidate window.
+
+    The operator's own candidate list stays the full regime window (its
+    class attribute, shared with the search mixin); the shift
+    calibration module clamps the window start with the bias int32
+    budget (sv_min, aligned with the amct-graph PR #97) and passes the
+    clamped list here. ``None`` keeps the full window.
+    """
+    if candidates is None:
+        return fp16fixed_operator.compute_candidate_sse(input_tensor)
+    full = fp16fixed_operator.compute_candidate_sse(input_tensor)
+    lookup = {sv: idx for idx, sv in enumerate(fp16fixed_operator.candidates)}
+    keep = [lookup[sv] for sv in candidates if sv in lookup]
+    return full[keep]
 
 
 def _rebuild_int8_weight(module, weight_quant_info, weight=None):
@@ -253,6 +281,179 @@ def _rebuild_int8_weight(module, weight_quant_info, weight=None):
         torch.tensor(scale_w, dtype=torch.float32),
     )
     return result
+
+
+def compute_bias_sv_min(bias, scale_w, layer_name=None, quantization_strategy=None):
+    """Lower sv bound from the deploy-side int32 bias representability.
+
+    Aligned with the amct-graph ShiftCalibration kernel (PR #97):
+
+    - the bias passes through the fp16 transit (RNE) before the division
+      (the board MOV_L1_TO_BT semantics);
+    - the exact int32 guard is |bias| * 2**(29 - sv) / scale_w <= 2**31 - 1,
+      i.e. sv >= ceil(29 + log2(ratio / (2**31 - 1))); the bound runs in
+      float64 while the deploy division runs in float32, so the exact
+      power-of-two boundary is re-checked with the deploy expression and
+      bumped one step when it does not hold;
+    - the accumulator clamp margin is tiered (the board clamps
+      acc + bias at +-2**(44 - sv), the ratio side is sv-independent):
+      a ratio above 2**15 saturates the clamp at every sv and the layer
+      is refused, the (2**14, 2**15] band only warns (the real margin
+      depends on the layer MAC magnitude, board verified at one fp16
+      LSB) -- the warn carries the layer name;
+    - per-group [S, N] factors have no bias budget semantics: refuse.
+
+    Returns None when unconstrained (no bias / trivially safe budget /
+    a non-positive bound swallowed by the window start).
+    """
+    if bias is None or bias.numel() == 0:
+        return None
+    if scale_w is None or len(scale_w) == 0:
+        return None
+    # the per-group check must run on the ORIGINAL shape: a reshape(-1)
+    # here would flatten [S, N] into a 1-D tensor and the check below
+    # would never fire (the layer would silently skip the budget clamp)
+    scale_raw = torch.as_tensor(scale_w, dtype=torch.float64)
+    if quantization_strategy == 'PER_GROUP' or scale_raw.dim() == 2:
+        raise ValueError(
+            'weight_compress_only with per-group weight factors is not '
+            'supported together with the shift value search: the bias '
+            'int32 budget has no per-group semantics'
+        )
+    scale = scale_raw.reshape(-1)
+    # the bias moves to the CPU: scale_w is a CPU tensor (read from the
+    # record file), and the budget arithmetic below mixes the two -- a
+    # CUDA bias would raise a device mismatch here (every other path of
+    # this module already moves the tensors to the CPU explicitly)
+    bias_np = bias.detach().to(device='cpu', dtype=torch.float32).reshape(-1)
+    if bias_np.numel() != scale.numel():
+        if scale.numel() == 1:
+            scale = scale.repeat(bias_np.numel())
+        else:
+            # neither per-channel nor per-tensor: the flattened per-group
+            # factors (scale.numel == S * N) land here -- refuse instead
+            # of silently skipping the bias budget
+            raise ValueError(
+                'weight scale_w count ({}) matches neither the bias '
+                'count ({}) nor a per-tensor single scale -- per-group '
+                'factors have no bias budget semantics'.format(
+                    scale.numel(), bias_np.numel()
+                )
+            )
+    dead = scale <= 0
+    with np.errstate(over='ignore'):
+        bias16 = bias_np.to(torch.float16).to(torch.float64)
+    # the dead-channel test reads the fp16-transit bias: a bias that
+    # underflows to 0 in fp16 (|bias| < ~6e-8) is a dead channel too
+    # (its deployed ratio is 0, harmless)
+    if bool((dead & (bias16 != 0)).any()):
+        # a non-positive weight scale on a channel whose bias is NOT
+        # zero makes the budget ratio meaningless (inf): the record
+        # writer never produces one, so it is a corrupted record --
+        # refuse explicitly (wrapped with the layer name by the caller)
+        # instead of a bare OverflowError from ceil(inf)
+        raise ValueError('weight scale_w is non-positive on a biased channel')
+    # a dead channel (scale_w == 0 with a zero bias) is legitimate:
+    # its ratio is 0 / 0 -> EXCLUDE it from every budget computation
+    # below (a sentinel scale would underflow to 0.0 in the fp32
+    # re-check and poison the whole-vector max with 0/0 = nan)
+    alive = ~dead
+    if not bool(torch.isfinite(bias16).all()):
+        raise ValueError(
+            'bias is not representable in fp16 (|bias| > 65504 becomes inf '
+            'in the deploy f16->s32 transit): weight-only quantization '
+            'cannot represent it.'
+        )
+    if not bool(alive.any()):
+        # an all-dead layer has no bias budget constraint at all -- an
+        # empty ratio tensor would make ratio.max() raise a bare
+        # RuntimeError the caller does not catch
+        return None
+    ratio = bias16[alive].abs() / scale[alive]
+    ratio_max = float(ratio.max())
+    if ratio_max <= 1.0:
+        return None
+    sv_min = int(math.ceil(29.0 + math.log2(ratio_max / (2.0**31 - 1.0))))
+    if sv_min <= 0:
+        return None
+    # the budget above runs in float64 while the deploy division runs
+    # in float32 (scale_w * 2**(sv-29)): a 1-ULP divergence at the exact
+    # power-of-two boundary could let the budget pass while the
+    # execution overflows one LSB -- re-check with the deploy expression
+    # the whole re-check division runs in float32 (the deploy domain):
+    # keeping only the divisor in fp32 while the float() on the
+    # numerator lifts the division back to float64 precision defeats
+    # the re-check -- near 2**31 the fp32 spacing is already 2**8.
+    # The WHOLE vector is re-checked, not only the float64 argmax
+    # channel: another channel with a slightly smaller float64 ratio
+    # can still round ABOVE the bound under fp32 division
+    # the SAME division the deploy side evaluates (no reciprocal +
+    # multiply -- a different rounding path, 1-2 ulp off at 2**31)
+    recheck = np.float32(bias16[alive].numpy()) / (
+        np.float32(scale[alive].numpy()) * np.float32(2.0 ** (sv_min - 29))
+    )
+    recheck_max = float(np.abs(recheck).max())
+    if recheck_max > 2.0**31 - 1.0:
+        sv_min += 1
+    # tiered clamp margin: hard refusal only when the bias ALONE
+    # saturates the clamp for every sv; the (2**14, 2**15] band depends
+    # on the layer MAC magnitude and is deployable (board verified at
+    # one fp16 LSB), so it gets a layer-named warning and passes
+    if ratio_max > 2.0**15:
+        raise ValueError(
+            'bias alone saturates the accumulator clamp: |bias|/scale_w = '
+            '{:.4g} > 2**15 (the board clamps acc + bias at 2**(44 - sv)), '
+            'weight-only quantization cannot represent it.'.format(ratio_max)
+        )
+    if ratio_max > 2.0**14:
+        LOGGER.logw(
+            "Layer {}: bias/scale_w = {:.4g} > 2**14: the bias leaves less "
+            "than half of the accumulator clamp for the MAC; allowed, but "
+            "verify the layer accuracy on the board.".format(layer_name, ratio_max),
+            'ShiftCalibrationModule',
+        )
+    return sv_min
+
+
+def _fp16_fp16_bias_sv_min(bias):
+    """Lower sv bound of the fp16_fp16 (non-quantized) regime.
+
+    The regime seeds the bias onto the int32 accumulator grid at
+    round(bias * 2**(58 - sv)) (out = acc * 2**(sv - 58)), so the exact
+    grid bound is bias * 2**(58 - sv) <= 2**31 - 1, i.e.
+    sv >= 58 - log2((2**31 - 1) / max|bias|). The naive
+    27 + log2(max|bias|) is one LOWER exactly when max|bias| is a power
+    of two (2**31 vs 2**31 - 1 -- the same pit as the fp16_int8 bound
+    in compute_bias_sv_min), so a float32 re-check bumps those one step.
+    The window start (34) covers |bias| < 128; a bias beyond that needs
+    a higher sv or the layer saturates on the board silently. The bound
+    covers the bias ALONE filling the grid: the MAC headroom of this
+    regime is NOT guarded here (the probe carries no bias term, so a
+    data-driven margin cannot be pre-computed) -- the tie-break rule
+    prefers larger sv precisely to buy headroom. Returns None when
+    unconstrained.
+    """
+    if bias is None or bias.numel() == 0:
+        return None
+    bias_np = bias.detach().to(torch.float32).reshape(-1)
+    with np.errstate(over='ignore'):
+        bias16 = bias_np.to(torch.float16).to(torch.float64)
+    if not bool(torch.isfinite(bias16).all()):
+        raise ValueError(
+            'bias is not representable in fp16 (|bias| > 65504 becomes inf '
+            'in the deploy f16->s32 transit): the fp16_fp16 fixed point '
+            'path cannot represent it.'
+        )
+    bias_max = float(bias16.abs().max())
+    if bias_max * 2.0**24 <= 2.0**31 - 1.0:
+        return None
+    sv_min = int(math.ceil(27.0 + math.log2(bias_max)))
+    # the exact-bound re-check (a power-of-two bias one step lower):
+    # re-verify with the deploy grid expression, bump when it overflows
+    recheck = bias_max * float(np.float32(2.0**58) / np.float32(2.0**sv_min))
+    if recheck > 2.0**31 - 1.0:
+        sv_min += 1
+    return sv_min
 
 
 def get_candidates(quant_regime):
