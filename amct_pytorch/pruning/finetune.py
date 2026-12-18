@@ -117,7 +117,8 @@ def prune_finetune(
             "prune_finetune(data=...) is required and must not be None. Pass a Mapping as "
             "one batch, or a list / tuple / DataLoader / generator of batches."
         )
-    batches: List[Any] = list(as_batch_sequence(data))
+    # Only cache the prefix needed for this run. The source may be unbounded.
+    batches: List[Any] = list(islice(as_batch_sequence(data), steps))
     if not batches:
         raise ValueError(
             "prune_finetune(data=...) must carry at least one training batch, got an empty "

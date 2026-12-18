@@ -775,6 +775,24 @@ def test_prune_finetune_empty_data_raises():
         prune_finetune(nn.Linear(2, 2), [], steps=1)
 
 
+def test_prune_finetune_leaves_unused_batches_for_next_call():
+    model = nn.Linear(1, 1, bias=False)
+    nn.init.zeros_(model.weight)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.25)
+    data = (torch.tensor([[value]]) for value in (1.0, 2.0, 4.0))
+
+    def loss_fn(module, batch):
+        return module(batch).sum()
+
+    for expected in (-0.25, -0.75):
+        result = prune_finetune(
+            model, data, steps=1, optimizer=optimizer, loss_fn=loss_fn, grad_clip=None
+        )
+        assert result["steps"] == 1
+        assert model.weight.item() == expected
+    assert next(data).item() == 4.0
+
+
 def test_prune_finetune_no_trainable_params_raises():
     model = nn.Linear(2, 2)
     for p in model.parameters():
