@@ -121,3 +121,19 @@ def test_activation_path_and_packing_stay_unchanged():
     )
     packed = pack_4bit(torch.tensor([[1, 2], [-1, -2]], dtype=torch.int8))
     torch.testing.assert_close(packed, torch.tensor([[-15, -30]], dtype=torch.int8))
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_fp16_activation_mixed_tokens_match_fp32(bits):
+    x = torch.tensor(
+        [[[65504.0, -65504.0, 0.0], [1e-5, 5e-6, 0.0], [0.0, 0.0, 0.0]]],
+        dtype=torch.float16,
+        requires_grad=True,
+    )
+    quant = QuantDequantInt(bits=bits, is_act=True)
+    result = quant(x)
+    reference = quant(x.detach().float()).half()
+    assert torch.isfinite(result).all()
+    torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    result.float().sum().backward()
+    assert torch.isfinite(x.grad).all()

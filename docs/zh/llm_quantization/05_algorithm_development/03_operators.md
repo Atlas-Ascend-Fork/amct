@@ -22,7 +22,7 @@ fake quant 将浮点输入量化后反量化，保留低比特格式带来的数
 | 路径 | 仓内模型示例与算子作用 |
 | --- | --- |
 | 权重量化 | Qwen3 MLP W4A8 的 `gate_proj` 对权重按输出通道计算 scale，模拟 INT4 舍入和反量化，再将浮点权重交给 `F.linear`。[Qwen3 MLP 常规适配](#41-qwen3-mlp-常规适配) |
-| 激活量化 | 同一 MLP 的 gate／up 投影共用一个输入量化点。INT8 fake quant 对输入的每个 token 动态求 scale，还原后的浮点激活供两个投影使用。[Qwen3 W4A8 样例图](01_overview.md#qwen3-int-w4a8-样例) |
+| 激活量化 | 同一 MLP 的 gate／up 投影共用一个输入量化点。INT8 fake quant 对输入的每个 token 动态求 scale，还原后的浮点激活供两个投影使用。输入为 FP16 时，使用 FP32 计算 scale、量化和反量化，最后转回 FP16，避免 scale 舍入使有限峰值溢出。[Qwen3 W4A8 样例图](01_overview.md#qwen3-int-w4a8-样例) |
 | KV Cache 量化 | Qwen3 Attention 使用 `attn-cache` 的 K8／V8 配置时，在 QK 和 PV 计算前分别对 K、V 做 INT8 fake quant，模拟低比特表示对 Attention 的影响。推理时 KV Cache 的写入、读取和存储 dtype 由运行时决定。[Qwen3 Attention 封装示例](#42-qwen3-attention-封装示例) |
 | PTQ 计算 | Qwen3 MLP W4A8 样例使用 LWC 和 LAC。观察态生成浮点参考输出，量化态让裁剪和 fake quant 产生的输出差异进入重构损失，用于更新裁剪系数。[PTQ 量化误差传导](#ptq-量化误差传导) |
 | 部署推理 | DeepSeek-V4.1-Flash 在 Atlas A3 的路径导出 INT8 权重及 scale，并声明 `W8A8_DYNAMIC`。vLLM-Ascend 加载产物，按该方案动态量化激活并选择运行时算子。[DeepSeek-V4.1 Atlas A3 部署样例](../../../../examples/models/deepseekv4.1/README.md) |

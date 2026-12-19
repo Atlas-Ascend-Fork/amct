@@ -54,6 +54,8 @@ AMCT LLM 文档围绕以下能力组织：
 
 ### 量化扩展
 
+FP16 激活在 INT8 模拟量化中的计算精度见[算子职责](05_algorithm_development/03_operators.md#11-模型中的算子职责)。
+
 ```text
 05_algorithm_development/01_overview.md
   ↓
