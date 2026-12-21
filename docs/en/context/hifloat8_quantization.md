@@ -37,7 +37,7 @@ HiFloat8 consists of four fields: **Sign**, **Dot**, **Exponent**, and **Mantiss
 
 ### Normal Encoding Mode
 
-![Normal encoding mode](../figures/hifloat8_normal_encoding.png)
+![Normal encoding mode](../figures/hifloat8_normal_encoding.svg)
 
 The normal encoding mode ensures that the exponent ranges corresponding to different exponent bit widths do not overlap, achieving **redundancy-free encoding**. HiFloat8 adopts the Sign-Magnitude encoding scheme, setting the most significant bit of the magnitude as an implicit bit that does not occupy storage space.
 
@@ -63,7 +63,7 @@ This tapered precision characteristic is the key reason HiFloat8 outperforms the
 
 ### Denormal Encoding Mode
 
-![Denormal encoding mode](../figures/hifloat8_denormal_encoding.png)
+![Denormal encoding mode](../figures/hifloat8_denormal_encoding.svg)
 
 To support a larger dynamic range, HiFloat8 adopts a Denormal scheme that differs from the IEEE 754 style.
 
@@ -160,12 +160,12 @@ Taking calibration data of 512 batches as an example:
 
 $$
 \begin{align*}
-&q_{max0} = batch_{max0} \\ 
-&q_{max1} = 0.99 \times q_{max0} + 0.01 \times batch_{max1} \\ 
-&q_{max2} = 0.99 \times q_{max1} + 0.01 \times batch_{max2} \\ 
-&... \\ 
-&q_{max511} = 0.99 \times q_{max510} + 0.01 \times batch_{max511} \\ 
-&scale_d = q_{max511} / 16 \\ 
+&q_{max0} = batch_{max0} \\
+&q_{max1} = 0.99 \times q_{max0} + 0.01 \times batch_{max1} \\
+&q_{max2} = 0.99 \times q_{max1} + 0.01 \times batch_{max2} \\
+&... \\
+&q_{max511} = 0.99 \times q_{max510} + 0.01 \times batch_{max511} \\
+&scale_d = q_{max511} / 16 \\
 &scale_w = max(|weight|) / 16
 \end{align*}
 $$

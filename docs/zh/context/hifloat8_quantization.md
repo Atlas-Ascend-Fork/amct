@@ -35,7 +35,7 @@ HiFloat8 由 **符号（Sign）**、**点位（Dot）**、**阶码（Exponent）
 
 ### Normal 编码模式
 
-![Normal编码模式](../figures/hifloat8_normal_encoding.png)
+![Normal编码模式](../figures/hifloat8_normal_encoding.svg)
 
 Normal（规格化）编码模式确保不同位宽阶码对应的指数范围互不重叠，实现**无冗余编码**。HiFloat8 采用 Sign-Magnitude 编码方案，将幅值最高位设为隐含位，不占用存储空间。
 
@@ -61,7 +61,7 @@ HiFloat8 采用大位宽 Dot 域匹配小位宽阶码域的设计，实现尾数
 
 ### Denormal 编码模式
 
-![Denormal编码模式](../figures/hifloat8_denormal_encoding.png)
+![Denormal编码模式](../figures/hifloat8_denormal_encoding.svg)
 
 为支持更大动态范围，HiFloat8 采用不同于 IEEE 754 风格的 Denormal 方案。
 
@@ -158,12 +158,12 @@ Quantile 算法考虑模型数值分布特征，通过分位数统计动态调�
 
 $$
 \begin{align*}
-&q_{max0} = batch_{max0} \\ 
-&q_{max1} = 0.99 \times q_{max0} + 0.01 \times batch_{max1} \\ 
-&q_{max2} = 0.99 \times q_{max1} + 0.01 \times batch_{max2} \\ 
-&... \\ 
-&q_{max511} = 0.99 \times q_{max510} + 0.01 \times batch_{max511} \\ 
-&scale_d = q_{max511} / 16 \\ 
+&q_{max0} = batch_{max0} \\
+&q_{max1} = 0.99 \times q_{max0} + 0.01 \times batch_{max1} \\
+&q_{max2} = 0.99 \times q_{max1} + 0.01 \times batch_{max2} \\
+&... \\
+&q_{max511} = 0.99 \times q_{max510} + 0.01 \times batch_{max511} \\
+&scale_d = q_{max511} / 16 \\
 &scale_w = max(|weight|) / 16
 \end{align*}
 $$
