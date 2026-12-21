@@ -116,8 +116,37 @@ def hifloat8_fake_quant(fp_tensor):
 # ---- HiF4 encode / pack ------------------------------------------------
 E6_OFFSET = 48
 E6M2_MBITS = 2
+E6M0_MBITS = 0
 N_FMT = 4
 NG = N_FMT - 2  # S1PNg, Ng=2 -> in-group code 3 bits
+
+HIF4_SCALE_FORMAT_E6M2 = "e6m2"
+HIF4_SCALE_FORMAT_E6M0 = "e6m0"
+HIF4_SCALE_FORMATS = (HIF4_SCALE_FORMAT_E6M2, HIF4_SCALE_FORMAT_E6M0)
+
+
+def scale_mbits_from_format(fmt: str) -> int:
+    """Map public ``hif4_scale_format`` string to L1 mantissa bit width."""
+    if fmt == HIF4_SCALE_FORMAT_E6M0:
+        return E6M0_MBITS
+    if fmt == HIF4_SCALE_FORMAT_E6M2:
+        return E6M2_MBITS
+    raise ValueError(
+        f"hif4_scale_format must be one of {HIF4_SCALE_FORMATS}, got {fmt!r}"
+    )
+
+
+def format_from_scale_mbits(scale_mbits: int) -> str:
+    """Inverse of ``scale_mbits_from_format`` for config serialization."""
+    if scale_mbits == E6M0_MBITS:
+        return HIF4_SCALE_FORMAT_E6M0
+    if scale_mbits == E6M2_MBITS:
+        return HIF4_SCALE_FORMAT_E6M2
+    raise ValueError(
+        f"Unsupported HiF4 L1 scale_mbits={scale_mbits}; expected "
+        f"{E6M0_MBITS} (e6m0) or {E6M2_MBITS} (e6m2)"
+    )
+
 
 # Bit-exact primitives (aligned with HiFloat4-private _exact.py)
 FP32_ABS_MASK = 0x7FFFFFFF
@@ -180,8 +209,17 @@ class Hif4Encoded(NamedTuple):
 
 
 @torch.no_grad()
-def hif4_encode(xg, ng=2, qdim=-1):
-    """HiF4 encode: 3-level block scale + S1P2 in-group code."""
+def hif4_encode(xg, ng=2, qdim=-1, scale_mbits=E6M2_MBITS):
+    """HiF4 encode: 3-level block scale + S1P2 in-group code.
+
+    ``scale_mbits`` selects the L1 shared-scale format: ``2`` for E6M2 (default)
+    and ``0`` for E6M0 (pure power-of-two).
+    """
+    if scale_mbits not in (E6M0_MBITS, E6M2_MBITS):
+        raise ValueError(
+            f"hif4_encode: scale_mbits must be {E6M0_MBITS} or {E6M2_MBITS}, "
+            f"got {scale_mbits}"
+        )
     finite_mask = torch.isfinite(xg)
     block_nan = (~finite_mask).flatten(start_dim=qdim - 2).any(dim=-1)
     xf = torch.where(finite_mask, xg, torch.zeros_like(xg))
@@ -196,8 +234,15 @@ def hif4_encode(xg, ng=2, qdim=-1):
     sf = _to_bf16(vmax * const_rec)
     sf_c = sf.clamp(2.0**-E6_OFFSET, 2.0**15 * 1.5)
     e_e6 = _floor_log2_fp32(sf_c)
-    q = torch.round(sf_c * _pow2(2.0 - e_e6))
-    e6m2_val = q * _pow2(e_e6 - 2.0)
+    if scale_mbits == E6M0_MBITS:
+        # Round to nearest power of two; store mantissa as 1.0.
+        mant = sf_c * _pow2(-e_e6)
+        e_e6 = torch.where(mant >= 1.5, e_e6 + 1.0, e_e6).clamp(-E6_OFFSET, 15.0)
+        q = torch.ones_like(e_e6)
+        e6m2_val = _pow2(e_e6)
+    else:
+        q = torch.round(sf_c * _pow2(float(scale_mbits) - e_e6))
+        e6m2_val = q * _pow2(e_e6 - float(scale_mbits))
     rec = _to_bf16(1.0 / e6m2_val)
 
     e1_8 = v8 * rec >= 4.0
@@ -257,8 +302,18 @@ def hif4_decode(sign_bit, e6m2, de, code, ng=2, block_nan=None, qdim=-1):
 
 
 @torch.no_grad()
-def hif4_pack(x):
-    """Pack [n_rows, n_cols] tensor to HiF4 bytes (scale, value)."""
+def hif4_pack(x, scale_mbits=E6M2_MBITS):
+    """Pack [n_rows, n_cols] tensor to HiF4 bytes (scale, value).
+
+    ``scale_mbits=2`` (default) packs L1 as E6M2:
+    ``byte0 = (e + 48) * 4 + (q - 4)``. ``scale_mbits=0`` packs L1 as E6M0:
+    ``byte0 = e + 48``. ``0xFF`` still marks a NaN block.
+    """
+    if scale_mbits not in (E6M0_MBITS, E6M2_MBITS):
+        raise ValueError(
+            f"hif4_pack: scale_mbits must be {E6M0_MBITS} or {E6M2_MBITS}, "
+            f"got {scale_mbits}"
+        )
     x = x.detach().to(torch.float32)
     if x.dim() != 2:
         raise RuntimeError(
@@ -272,14 +327,17 @@ def hif4_pack(x):
     gn = n_cols // 64
 
     xg = x.reshape(n_rows, gn, 8, 2, 4)
-    enc = hif4_encode(xg, ng=NG)
+    enc = hif4_encode(xg, ng=NG, scale_mbits=scale_mbits)
 
     nibble = (enc.sign_bit * 8 + enc.code).reshape(n_rows, n_cols // 2, 2)
     value = (nibble[..., 0] + nibble[..., 1] * 16).to(torch.uint8)
 
-    byte_e6m2 = (enc.e_e6 + E6_OFFSET).to(torch.int32) * (2**E6M2_MBITS) + (
-        enc.q.to(torch.int32) - 4
-    )
+    if scale_mbits == E6M0_MBITS:
+        byte_e6m2 = (enc.e_e6 + E6_OFFSET).to(torch.int32)
+    else:
+        byte_e6m2 = (enc.e_e6 + E6_OFFSET).to(torch.int32) * (2**scale_mbits) + (
+            enc.q.to(torch.int32) - (1 << scale_mbits)
+        )
     byte_e6m2 = torch.where(enc.block_nan, torch.full_like(byte_e6m2, 0xFF), byte_e6m2)
 
     pw8 = _pow2(torch.arange(7, -1, -1, device=x.device, dtype=torch.float32)).to(
@@ -296,8 +354,18 @@ def hif4_pack(x):
     return scale, value
 
 
-def hif4_unpack(scale, value):
-    """Reconstruct [n_rows, n_cols] from packed HiF4 (scale, value) bytes."""
+def hif4_unpack(scale, value, scale_mbits=E6M2_MBITS):
+    """Reconstruct [n_rows, n_cols] from packed HiF4 (scale, value) bytes.
+
+    ``scale_mbits`` must match the format used at pack time (``2``=E6M2,
+    ``0``=E6M0). Callers that load a checkpoint should resolve it from
+    ``quantization_config.hif4_scale_format`` (default ``e6m2``).
+    """
+    if scale_mbits not in (E6M0_MBITS, E6M2_MBITS):
+        raise ValueError(
+            f"hif4_unpack: scale_mbits must be {E6M0_MBITS} or {E6M2_MBITS}, "
+            f"got {scale_mbits}"
+        )
     if isinstance(scale, torch.Tensor):
         scale = scale.cpu().numpy()
     if isinstance(value, torch.Tensor):
@@ -312,9 +380,13 @@ def hif4_unpack(scale, value):
     b_l2_hi = scale[..., 2]
     b_l2_lo = scale[..., 3]
 
-    e = (b_e6m2 >> E6M2_MBITS) - E6_OFFSET
-    mant = b_e6m2 & ((1 << E6M2_MBITS) - 1)
-    e6m2 = torch.from_numpy(2.0**e * (1.0 + mant / (2**E6M2_MBITS))).float()
+    if scale_mbits == E6M0_MBITS:
+        e = b_e6m2 - E6_OFFSET
+        e6m2 = torch.from_numpy(2.0**e).float()
+    else:
+        e = (b_e6m2 >> scale_mbits) - E6_OFFSET
+        mant = b_e6m2 & ((1 << scale_mbits) - 1)
+        e6m2 = torch.from_numpy(2.0**e * (1.0 + mant / (2**scale_mbits))).float()
 
     a_idx = np.arange(8)
     e1_8 = torch.from_numpy(((b_l1[..., None] >> (7 - a_idx)) & 1).astype(np.float32))
@@ -344,21 +416,31 @@ def _load_amct_ops_hif4_cast():
 
 
 @torch.no_grad()
-def hifloat4_fake_quant(fp_tensor, qdim=-1):
-    """HiF4 fake-quant: NPU kernel when available, else pure-torch reference."""
+def hifloat4_fake_quant(fp_tensor, qdim=-1, scale_mbits=E6M2_MBITS):
+    """HiF4 fake-quant: NPU kernel when available, else pure-torch reference.
+
+    Both E6M2 (``scale_mbits=2``) and E6M0 (``scale_mbits=0``) use the Ascend C
+    kernel via ``amct_ops.hifloat4_cast`` when the tensor is on NPU. Falls back
+    to the pure-torch reference if the op is unavailable or the tensor is on CPU.
+    """
+    if scale_mbits not in (E6M0_MBITS, E6M2_MBITS):
+        raise ValueError(
+            f"hifloat4_fake_quant: scale_mbits must be {E6M0_MBITS} or "
+            f"{E6M2_MBITS}, got {scale_mbits}"
+        )
     if fp_tensor.device.type == "npu" and fp_tensor.dtype in (
         torch.float16,
         torch.bfloat16,
     ):
         _npu_fq = _load_amct_ops_hif4_cast()
         if _npu_fq is not None:
-            return _npu_fq(fp_tensor, qdim=qdim)
+            return _npu_fq(fp_tensor, qdim=qdim, scale_mbits=scale_mbits)
 
-    return _hif4_fake_quant_reference(fp_tensor, qdim)
+    return _hif4_fake_quant_reference(fp_tensor, qdim, scale_mbits=scale_mbits)
 
 
 @torch.no_grad()
-def _hif4_fake_quant_reference(fp_tensor, qdim=-1):
+def _hif4_fake_quant_reference(fp_tensor, qdim=-1, scale_mbits=E6M2_MBITS):
     """Pure-torch HiF4 fake-quant, aligned with HiFloat4-private quant_hifx."""
     dtype_ori = fp_tensor.dtype
     x = fp_tensor.to(torch.float32)
@@ -375,7 +457,7 @@ def _hif4_fake_quant_reference(fp_tensor, qdim=-1):
             "got {}".format(dim_len)
         )
 
-    out = _hif4_reference_quantize(x, qdim)
+    out = _hif4_reference_quantize(x, qdim, scale_mbits=scale_mbits)
 
     return out.to(dtype_ori)
 
@@ -450,14 +532,24 @@ _STE_PRIMS = _HifxPrims(
 )
 
 
-def _hifx_three_level_quantize(x, qdim, *, prims, k=None, v=None):
+def _hifx_three_level_quantize(
+    x, qdim, *, prims, k=None, v=None, scale_mbits=E6M2_MBITS
+):
     """quant_hifx three-level block quantization (HiFloat4-private QFuncs/hifx.py).
 
     Shared by the bit-exact reference (``prims=_EXACT_PRIMS``, k=v=None, matches
     the NPU kernel) and HiAutoRound's STE fake-quant (``prims=_STE_PRIMS`` with a
     learnable ``k`` per innermost 4-element group and ``v`` per element). ``qdim``
     must be negative and the quant-dim length a multiple of 64.
+
+    ``scale_mbits`` selects L1 format: ``2``=E6M2 (kernel-aligned default),
+    ``0``=E6M0 (pure power-of-two).
     """
+    if scale_mbits not in (E6M0_MBITS, E6M2_MBITS):
+        raise ValueError(
+            f"_hifx_three_level_quantize: scale_mbits must be {E6M0_MBITS} or "
+            f"{E6M2_MBITS}, got {scale_mbits}"
+        )
     x = x.to(torch.float32)
     xg = x.unflatten(qdim, (-1, 8, 2, 4))
     special_mask = ~torch.isfinite(xg)
@@ -481,9 +573,16 @@ def _hifx_three_level_quantize(x, qdim, *, prims, k=None, v=None):
     scale_factor = scale_factor.clamp(min=2.0 ** (-48), max=49152.0)
 
     e_sf = prims.floor_log2(scale_factor)
-    scale_factor = prims.mul_pow2(
-        prims.round(prims.mul_pow2(scale_factor, 2.0 - e_sf)), e_sf - 2.0
-    )
+    if scale_mbits == E6M0_MBITS:
+        mant = prims.mul_pow2(scale_factor, -e_sf)
+        e_sf = torch.where(mant >= 1.5, e_sf + 1.0, e_sf)
+        e_sf = prims.clamp(e_sf, -float(E6_OFFSET), 15.0)
+        scale_factor = prims.pow2(e_sf)
+    else:
+        scale_factor = prims.mul_pow2(
+            prims.round(prims.mul_pow2(scale_factor, float(scale_mbits) - e_sf)),
+            e_sf - float(scale_mbits),
+        )
     scale_factor = torch.where(
         zero_group, torch.full_like(scale_factor, 2.0 ** (-48)), scale_factor
     )
@@ -520,9 +619,11 @@ def _hifx_three_level_quantize(x, qdim, *, prims, k=None, v=None):
 
 
 @torch.no_grad()
-def _hif4_reference_quantize(x, qdim):
+def _hif4_reference_quantize(x, qdim, scale_mbits=E6M2_MBITS):
     """Bit-exact quant_hifx three-level block quantization on padded fp32 input."""
-    return _hifx_three_level_quantize(x, qdim, prims=_EXACT_PRIMS)
+    return _hifx_three_level_quantize(
+        x, qdim, prims=_EXACT_PRIMS, scale_mbits=scale_mbits
+    )
 
 
 # ---- HiF8 pack ---------------------------------------------------------

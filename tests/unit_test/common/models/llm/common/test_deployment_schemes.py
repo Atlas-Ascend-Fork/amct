@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+    DeploySelection,
     validate_deploy_cli_args,
 )
 from amct_pytorch.common.models.llm.common.deployment.schemes import (
@@ -24,6 +25,8 @@ from amct_pytorch.common.models.llm.common.deployment.schemes import (
     QuantSchemeKey,
     get_quant_scheme,
     resolve_deploy_platform,
+    validate_platform_quant_scheme,
+    validate_selection_quant_scheme,
 )
 
 
@@ -52,6 +55,7 @@ def test_missing_deploy_platform_defaults_to_a3():
         (QuantSchemeKey("mxfp", 8, 8), "W8A8_MXFP8"),
         (QuantSchemeKey("mxfp", 4, 4), "W4A4_MXFP4"),
         (QuantSchemeKey("hifp", 8, 8), "W8A8_HIFP8"),
+        (QuantSchemeKey("hifp", 4, 4), "W4A4_HIFP4"),
     ],
 )
 def test_supported_ascend_scheme_has_vllm_metadata(key, model_quant_type):
@@ -97,3 +101,9 @@ def test_cli_validator_does_not_require_global_quant_dtype(tmp_path):
     )
 
     validate_deploy_cli_args(args)
+
+
+def test_empty_selection_scheme_helpers_return_none():
+    empty = DeploySelection((), ())
+    assert validate_selection_quant_scheme(empty) is None
+    assert validate_platform_quant_scheme(empty, "ascend950") is None

@@ -254,8 +254,26 @@ For parameter details, see [Parameters](#parameters).
 
 `granularity=tensor` supports the following two workflows:
 
-- **Dequantization to BF16**. Pass the BF16 export configuration file with `--quant_layers_config`. For Inkling2 Mini, use `--quant_layers_config amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json` and omit `--quant_target`, `--quant_dtype`, and `--bit_config`.
-- Direct quantization: Explicitly selects the checkpoint modules to be quantized and ignored through `quant_layers_config`, and specifies the bit-width strategy through `bit_config`. The current general path supports INT W8A8.
+- **Dequantization to BF16**. Two configuration styles are supported:
+  - Adapter BF16 export: pass a `mode=dequantize` config with `--quant_layers_config` (for example Inkling2 Mini's `amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json`) and omit `--quant_target`, `--quant_dtype`, and `--bit_config`.
+  - General MXFP4/FP4 dequant: use an empty `quant_layers_config` (for example `configs/deploy/common/dequant_only.json`) with `--allow_quantized_source`. If you later convert to HiF4-E6M0, also pass `--keep_mxfp_scales` to keep the original E8M0 scales.
+- Direct quantization: Explicitly selects the checkpoint modules to quantize or ignore through `quant_layers_config`. The general path supports INT W8A8, and `hifp` W4A4 (HiF4; `--hif4_scale_format e6m2|e6m0`, default `e6m2`) on `--deploy_platform ascend950`. E6M0 requires source MXFP4 E8M0 scales (MXFP4 source or a BF16 intermediate from the previous step). The second step of a two-step MXFP4→BF16→HiF4-E6M0 chain also needs `--allow_quantized_source`, because step-1 output contains `quant_model_description.json` and the common source check treats it as an already-quantized checkpoint.
+
+Examples (MXFP4→HiF4, `configs/deploy/common/`):
+
+```bash
+# Pure dequant MXFP4 → BF16 (keep E8M0 for a later E6M0 step)
+python -m amct_pytorch.deploy --granularity tensor --model /path/mxfp4 \
+  --model_name qwen3_5 --quant_layers_config amct_pytorch/configs/deploy/common/dequant_only.json \
+  --allow_quantized_source --keep_mxfp_scales --output_dir /path/bf16_e8m0
+
+# BF16(+E8M0) → HiF4-E6M0 (step 2 still needs --allow_quantized_source)
+python -m amct_pytorch.deploy --granularity tensor --model /path/bf16_e8m0 \
+  --model_name qwen3_5 --deploy_platform ascend950 \
+  --quant_layers_config amct_pytorch/configs/deploy/common/hifp_w4a4_all_linear.json \
+  --hif4_scale_format e6m0 --allow_quantized_source --output_dir /path/hif4_e6m0
+```
+
 
 `quant_layers_config` is a JSON file. The module name uses the complete path in the checkpoint without the final parameter suffix, and supports case-sensitive glob:
 
@@ -291,9 +309,13 @@ The following parameters are used only for the `deploy` subcommand:
 
 | Parameter | Default Value | Description |
 | ------ | ------ | ------ |
-| `--deploy_platform` | `None` | Target deployment hardware. Required for DeepSeek V4.1, supporting `A3` and `ascend950`; for other models, whether it is used is determined by the corresponding adapter. |
+| `--deploy_platform` | `None` | Target deployment hardware. Required for DeepSeek V4.1, supporting `A3` and `ascend950` (on DeepSeek, `--quant_dtype hifp` re-encodes attention Linear to HiFloat8 W8A8, not HiF4). `--quant_dtype mxfp` on `ascend950` is for models such as Kimi-K3. HiF4 (`hifp` W4A4 via `quant_layers_config`) uses the general tensorwise path (e.g. `qwen3_5`). For other models, the adapter decides whether it is used. |
 | `--deploy_format` | `legacy` | Deployment artifact format. `legacy` uses the existing AMCT format; `ascend` generates W8A8 dynamic quantization artifacts compatible with vLLM-Ascend ModelSlim. |
-| `--quant_layers_config` | `None` | Required for `deploy --granularity tensor`. Specifies the JSON configuration file for direct quantization or dequantization to BF16. |
+| `--quant_layers_config` | `None` | Required for `deploy --granularity tensor`. Specifies the JSON configuration file for direct quantization or dequantization to BF16. Empty `quant_layers` means general MXFP4/FP4 dequantization. |
+| `--hif4_scale_format` | `e6m2` | HiF4 (`hifp` W4) L1 scale format: `e6m2` is derived from BF16; `e6m0` uses the original MXFP4 E8M0 scale (written to `quantization_config.hif4_scale_format`). |
+| `--allow_quantized_source` | Disabled by default | Allow tensorwise dequant/transcoding from an already-quantized checkpoint (MXFP4/FP8, or a BF16 intermediate with `quant_model_description.json`). Required on **both** steps of MXFP4→BF16→HiF4-E6M0. Does not bypass rotation checks. |
+| `--keep_mxfp_scales` | Disabled by default | When converting MXFP4→BF16, keep the original E8M0 `weight_scale` for a later HiF4-E6M0 step. |
+
 
 ### PPL Evaluation Parameters
 
@@ -317,7 +339,7 @@ Note:
 
 | Parameter | Default Value | Description |
 | ------ | ------ | ------ |
-| `--quant_dtype` | Empty string (**required** for blockwise export in `deploy`; must be explicitly specified when `eval_mode=quant`) | Data type after quantization, with values `int` / `mxfp` / `hifp`. For `deploy` blockwise export, it must be explicitly specified to ensure that the quantization declaration in `config.json` is consistent with the PTQ artifacts. When `eval_mode=quant`, the quantization module is built by selecting the quantization data type implementation based on this parameter; if it is missing, an error is reported at runtime. When `granularity=tensor`, pure dequantization does not use this parameter, but tensorwise direct quantization (for some model families) still requires it (currently supporting `int` / `mxfp`). |
+| `--quant_dtype` | Empty string (**required** for blockwise export in `deploy`; must be explicitly specified when `eval_mode=quant`) | Data type after quantization, with values `int` / `mxfp` / `hifp`. For `deploy` blockwise export, it must be explicitly specified to ensure that the quantization declaration in `config.json` is consistent with the PTQ artifacts. When `eval_mode=quant`, the quantization module is built by selecting the quantization data type implementation based on this parameter; if it is missing, an error is reported at runtime. When `granularity=tensor`, pure dequantization does not use this parameter, but tensorwise direct quantization (for some model families) still requires it (currently supporting `int` / `mxfp` / `hifp`). |
 | `--bit_config` | `None` | Path to a YAML-format configuration file that defines the specific bit-width strategy. If this parameter is not provided, the default `W16A16` configuration is used. |
 | `--algos` | `[]` | List of enabled quantization algorithms. Each algorithm is automatically applied to the model's weights, activations, or structure based on its registered `target`. |
 | `--is_per_tensor` | `False` | For the LAC (Learned Activation Clipping) algorithm, whether to use per-tensor statistics to determine the clipping range. |

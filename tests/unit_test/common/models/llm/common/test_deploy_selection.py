@@ -365,7 +365,6 @@ def test_reject_mixed_legacy_and_structured_quant_rules(tmp_path):
     [
         [],
         {},
-        {"quant_layers": []},
         {"quant_layers": "*"},
         {"quant_layers": [1]},
         {"quant_layers": [" "]},
@@ -379,6 +378,14 @@ def test_reject_invalid_schema(tmp_path, data):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="quant_layers|ignore_layers|fields|object"):
         load_deploy_selection(path)
+
+
+def test_empty_quant_layers_is_dequant_only_selection(tmp_path):
+    path = tmp_path / "dequant_only.json"
+    path.write_text(json.dumps({"quant_layers": [], "ignore_layers": []}))
+    selection = load_deploy_selection(path)
+    assert selection.quant_layers == ()
+    assert selection.uses_structured_rules is True
 
 
 def test_invalid_json_reports_source(tmp_path):
@@ -493,6 +500,23 @@ def test_structured_plan_resolves_per_module_quant_specs_without_bit_policy():
     }
     assert plan.module_bits == {q_proj: (8, 8), down_proj: (8, 8)}
     assert plan.quant_layers == {q_proj: 8, down_proj: 8}
+
+
+def test_structured_plan_accepts_weight_packed_mxfp4_modules():
+    up_proj = "model.layers.0.mlp.up_proj"
+    selection = DeploySelection(
+        (QuantLayerRule("*.mlp.up_proj", QuantSpec("hifp", 4, 4)),)
+    )
+    plan = build_tensor_deploy_plan(
+        {
+            up_proj + ".weight_packed": "one.safetensors",
+            up_proj + ".weight_scale": "one.safetensors",
+        },
+        selection,
+    )
+    assert plan.module_quant_specs == {up_proj: QuantSpec("hifp", 4, 4)}
+    assert plan.selected_weight_keys == {up_proj + ".weight"}
+    assert plan.selected_modules == {up_proj}
 
 
 def test_structured_plan_rejects_overlapping_quant_rules():

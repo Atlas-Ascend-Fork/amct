@@ -19,7 +19,9 @@
 import torch
 
 
-def hifloat4_fake_quant(x: torch.Tensor, qdim: int = -1) -> torch.Tensor:
+def hifloat4_fake_quant(
+    x: torch.Tensor, qdim: int = -1, scale_mbits: int = 2
+) -> torch.Tensor:
     """FP -> HiFloat4 -> FP fake-quant round trip on the NPU.
 
     HiFloat4 (hifx4) is a 4-bit block-scaling float: per element S1P2, plus a 3-level scale
@@ -31,14 +33,17 @@ def hifloat4_fake_quant(x: torch.Tensor, qdim: int = -1) -> torch.Tensor:
         qdim: Reduction/quant dim along which 64-element blocks are formed (default: last).
               Its length must be a multiple of 64, otherwise the op raises RuntimeError.
               The op moves it to the last axis internally.
+        scale_mbits: L1 shared-scale format. ``2`` = E6M2 (default), ``0`` = E6M0
+              (pure power-of-two). Other values raise at the dispatcher.
 
     Returns:
         Tensor of the same shape and dtype, fake-quantized to HiFloat4.
 
     Example:
         >>> from amct_ops.hifloat4_cast import hifloat4_fake_quant
-        >>> y = hifloat4_fake_quant(x)             # blocks along the last dim
+        >>> y = hifloat4_fake_quant(x)             # blocks along the last dim, E6M2
         >>> y = hifloat4_fake_quant(w, qdim=1)     # e.g. Linear weight [out, in] along in
-        >>> y = torch.ops.amct.hifloat4_fake_quant(x, -1)   # equivalent
+        >>> y = hifloat4_fake_quant(x, scale_mbits=0)  # E6M0 L1 scale
+        >>> y = torch.ops.amct.hifloat4_fake_quant(x, -1, 2)   # equivalent
     """
-    return torch.ops.amct.hifloat4_fake_quant(x, qdim)
+    return torch.ops.amct.hifloat4_fake_quant(x, qdim, scale_mbits)

@@ -577,6 +577,58 @@ def test_hif4_unpack_accepts_numpy_and_tensor_inputs():
     assert torch.equal(out_np, out_ts)
 
 
+# ---- HiF4 E6M0 L1 scale variant ----
+
+
+def test_scale_mbits_from_format_roundtrip():
+    assert hifp_impl.scale_mbits_from_format("e6m2") == hifp_impl.E6M2_MBITS
+    assert hifp_impl.scale_mbits_from_format("e6m0") == hifp_impl.E6M0_MBITS
+    assert hifp_impl.format_from_scale_mbits(hifp_impl.E6M2_MBITS) == "e6m2"
+    assert hifp_impl.format_from_scale_mbits(hifp_impl.E6M0_MBITS) == "e6m0"
+    with pytest.raises(ValueError, match="hif4_scale_format"):
+        hifp_impl.scale_mbits_from_format("e5m2")
+
+
+def test_hif4_e6m0_pack_unpack_roundtrip_matches_fake_quant():
+    torch.manual_seed(17)
+    x = torch.randn(3, 256, dtype=torch.bfloat16)
+    scale, value = hifp_impl.hif4_pack(x, scale_mbits=hifp_impl.E6M0_MBITS)
+    assert scale.shape == (3, 4, 4) and scale.dtype == torch.uint8
+    assert value.shape == (3, 128) and value.dtype == torch.uint8
+    # E6M0 byte0 is e+48 in [0, 63], except 0xFF for NaN blocks.
+    finite_bytes = scale[..., 0][scale[..., 0] != 0xFF]
+    assert (finite_bytes <= 63).all()
+    decoded = hifp_impl.hif4_unpack(scale, value, scale_mbits=hifp_impl.E6M0_MBITS)
+    ref = hifp_impl.hifloat4_fake_quant(x, scale_mbits=hifp_impl.E6M0_MBITS).float()
+    assert torch.equal(decoded, ref)
+
+
+def test_hif4_e6m0_pack_nan_block_writes_ff_and_unpacks_to_nan():
+    torch.manual_seed(19)
+    x = torch.randn(2, 256, dtype=torch.bfloat16)
+    x[0, 3] = float("nan")
+    x[1, 64 + 5] = float("inf")
+    scale, value = hifp_impl.hif4_pack(x, scale_mbits=hifp_impl.E6M0_MBITS)
+    assert scale[0, 0, 0].item() == 0xFF
+    assert scale[1, 1, 0].item() == 0xFF
+    decoded = hifp_impl.hif4_unpack(scale, value, scale_mbits=hifp_impl.E6M0_MBITS)
+    assert torch.isnan(decoded[0, :64]).all()
+    assert torch.isnan(decoded[1, 64:128]).all()
+    assert torch.isfinite(decoded[0, 64:128]).all()
+
+
+def test_hif4_e6m0_differs_from_e6m2_on_typical_weights():
+    torch.manual_seed(23)
+    x = torch.randn(2, 128, dtype=torch.bfloat16)
+    scale_m2, value_m2 = hifp_impl.hif4_pack(x, scale_mbits=hifp_impl.E6M2_MBITS)
+    scale_m0, value_m0 = hifp_impl.hif4_pack(x, scale_mbits=hifp_impl.E6M0_MBITS)
+    # L1 byte encoding must differ for at least some blocks on random data.
+    assert not torch.equal(scale_m2[..., 0], scale_m0[..., 0])
+    out_m2 = hifp_impl.hif4_unpack(scale_m2, value_m2, scale_mbits=hifp_impl.E6M2_MBITS)
+    out_m0 = hifp_impl.hif4_unpack(scale_m0, value_m0, scale_mbits=hifp_impl.E6M0_MBITS)
+    assert not torch.equal(out_m2, out_m0)
+
+
 # ---- amct_ops loader for HiF4 ----
 
 
@@ -705,15 +757,15 @@ def test_hifloat4_dispatch_uses_npu_kernel_for_bf16_on_npu():
     x = _FakeNpuTensor(inner)
     calls = []
 
-    def fq(tensor, qdim=-1):
-        calls.append((tensor, qdim))
+    def fq(tensor, qdim=-1, scale_mbits=hifp_impl.E6M2_MBITS):
+        calls.append((tensor, qdim, scale_mbits))
         return tensor
 
     with patch.object(hifp_impl, "_load_amct_ops_hif4_cast", return_value=fq):
         out = hifp_impl.hifloat4_fake_quant(x, qdim=0)
 
     assert out is x
-    assert calls == [(x, 0)]
+    assert calls == [(x, 0, hifp_impl.E6M2_MBITS)]
 
 
 def test_hifloat4_dispatch_falls_back_to_reference_when_kernel_missing():
@@ -734,3 +786,20 @@ def test_hifloat4_dispatch_skips_kernel_for_fp32_on_npu():
     ):
         out = hifp_impl.hifloat4_fake_quant(x)
     assert torch.equal(out, hifp_impl.hifloat4_fake_quant(inner))
+
+
+def test_hifloat4_fake_quant_e6m0_dispatches_npu_kernel():
+    """E6M0 must pass scale_mbits=0 into the Ascend C kernel (not force CPU)."""
+    inner = torch.randn(1, 64, dtype=torch.bfloat16)
+    x = _FakeNpuTensor(inner)
+    calls = []
+
+    def fq(tensor, qdim=-1, scale_mbits=hifp_impl.E6M2_MBITS):
+        calls.append((tensor, qdim, scale_mbits))
+        return tensor
+
+    with patch.object(hifp_impl, "_load_amct_ops_hif4_cast", return_value=fq):
+        out = hifp_impl.hifloat4_fake_quant(x, scale_mbits=hifp_impl.E6M0_MBITS)
+
+    assert out is x
+    assert calls == [(x, -1, hifp_impl.E6M0_MBITS)]

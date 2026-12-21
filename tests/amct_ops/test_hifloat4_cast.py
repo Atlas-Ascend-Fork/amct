@@ -25,7 +25,12 @@ import unittest
 
 import torch
 
-from amct_pytorch.quantization.dtypes.hifp_impl import hif4_pack, hifloat4_fake_quant
+from amct_pytorch.quantization.dtypes.hifp_impl import (
+    E6M0_MBITS,
+    E6M2_MBITS,
+    hif4_pack,
+    hifloat4_fake_quant,
+)
 
 
 def _npu_available():
@@ -37,9 +42,9 @@ def _npu_available():
         return False
 
 
-def _oracle(x):
-    """CPU reference: hif4_cast dequant round-trip."""
-    return hifloat4_fake_quant(x).float()
+def _oracle(x, scale_mbits=E6M2_MBITS):
+    """CPU reference: hif4_cast dequant round-trip (always on CPU tensor)."""
+    return hifloat4_fake_quant(x.cpu(), scale_mbits=scale_mbits).float()
 
 
 @unittest.skipUnless(_npu_available(), "requires an Ascend NPU")
@@ -57,6 +62,26 @@ class TestHiFloat4Kernel(unittest.TestCase):
     def test_kernel_fp16(self):
         torch.manual_seed(4)
         self._assert_kernel_matches_reference(torch.randn(8, 256, dtype=torch.float16))
+
+    def test_kernel_e6m0_bf16(self):
+        torch.manual_seed(8)
+        self._assert_kernel_matches_reference(
+            torch.randn(4, 512, dtype=torch.bfloat16), scale_mbits=E6M0_MBITS
+        )
+
+    def test_kernel_e6m0_fp16(self):
+        torch.manual_seed(9)
+        self._assert_kernel_matches_reference(
+            torch.randn(8, 256, dtype=torch.float16), scale_mbits=E6M0_MBITS
+        )
+
+    def test_kernel_bad_scale_mbits_raises(self):
+        from amct_ops.hifloat4_cast import hifloat4_fake_quant as npu_fake_quant
+
+        x = torch.randn(2, 128, dtype=torch.bfloat16).npu()
+        with self.assertRaises(RuntimeError) as ctx:
+            npu_fake_quant(x, scale_mbits=1)
+        self.assertIn("scale_mbits", str(ctx.exception))
 
     def test_kernel_fp32_raises(self):
         """Contract regression (issue #218): FP32 is not a supported input dtype.
@@ -125,11 +150,35 @@ class TestHiFloat4Kernel(unittest.TestCase):
         torch.npu.synchronize()
         self.assertFalse(torch.isnan(out2.cpu()).any())
 
-    def _assert_kernel_matches_reference(self, x):
+    def test_kernel_e6m0_nan_block_poison(self):
+        """E6M0 path must keep the same NaN-block poison + device-health contract."""
         from amct_ops.hifloat4_cast import hifloat4_fake_quant as npu_fake_quant
 
-        y_ref = _oracle(x.cpu()).float()
-        y_npu = npu_fake_quant(x.npu()).cpu().float()
+        torch.manual_seed(10)
+        x = torch.randn(4, 512, dtype=torch.bfloat16)
+        x[:, :64] = float("nan")
+        x[:, 64:128] = float("inf")
+
+        out = npu_fake_quant(x.npu(), scale_mbits=E6M0_MBITS).cpu()
+        self.assertTrue(torch.isnan(out[:, :128]).all())
+        self.assertFalse(torch.isnan(out[:, 128:]).any())
+        ref = _oracle(x, scale_mbits=E6M0_MBITS)
+        self.assertTrue(
+            torch.equal(
+                out[:, 128:].float().view(torch.uint32),
+                ref[:, 128:].view(torch.uint32),
+            )
+        )
+        x2 = torch.randn(2, 128, dtype=torch.bfloat16).npu()
+        out2 = npu_fake_quant(x2, scale_mbits=E6M0_MBITS)
+        torch.npu.synchronize()
+        self.assertFalse(torch.isnan(out2.cpu()).any())
+
+    def _assert_kernel_matches_reference(self, x, scale_mbits=E6M2_MBITS):
+        from amct_ops.hifloat4_cast import hifloat4_fake_quant as npu_fake_quant
+
+        y_ref = _oracle(x, scale_mbits=scale_mbits)
+        y_npu = npu_fake_quant(x.npu(), scale_mbits=scale_mbits).cpu().float()
         self.assertEqual(y_ref.shape, y_npu.shape)
         self.assertLess((y_ref - y_npu).abs().max().item(), self.TOL)
 

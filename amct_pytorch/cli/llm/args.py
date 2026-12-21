@@ -172,6 +172,38 @@ def parser_gen(command=None):
         choices=['int', 'mxfp', 'hifp', 'fp'],
         help='Quantization data type.',
     )
+    parser.add_argument(
+        "--hif4_scale_format",
+        type=str,
+        default="e6m2",
+        choices=["e6m2", "e6m0"],
+        help=(
+            "HiF4 L1 shared-scale format for tensorwise hifp W4 deploy. "
+            "e6m2 derives L1 from BF16; e6m0 requires original MXFP4 E8M0 scales "
+            "(source MXFP4 or BF16 intermediate with --keep_mxfp_scales). "
+            "Written to quantization_config.hif4_scale_format on deploy."
+        ),
+    )
+    parser.add_argument(
+        "--allow_quantized_source",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow tensorwise deploy from an already-quantized checkpoint "
+            "(MXFP4/FP8) or a BF16 intermediate that still has "
+            "quant_model_description.json. Required for MXFP4→BF16 dequant and "
+            "both steps of MXFP4→BF16→HiF4 E6M0. Does not bypass rotation checks."
+        ),
+    )
+    parser.add_argument(
+        "--keep_mxfp_scales",
+        action="store_true",
+        default=False,
+        help=(
+            "When dequantizing MXFP4→BF16, keep original E8M0 scale tensors so a "
+            "later HiF4 E6M0 deploy can consume them."
+        ),
+    )
 
     parser.add_argument(
         '--cali_bsz', type=int, default=4, help='Batch size default is 4.'

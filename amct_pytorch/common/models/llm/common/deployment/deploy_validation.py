@@ -323,14 +323,21 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
         if len(shape) != 2 or any(d <= 0 for d in shape):
             error("shape", f"Weight must be nonempty 2-D: {module}")
             continue
-        # Stored MXFP4 columns contain two logical weights per UINT8 element.
+        # Stored MXFP4/HiF4 columns contain two logical weights per UINT8 element.
         input_size = shape[1] * (8 // module_contract["weight_bits"])
         for suffix in module_contract["suffixes"][1:]:
             auxiliary = headers.get(module + suffix)
             expected_shape = [shape[0], 1]
             if module_contract["group_size"]:
                 expected_shape = [shape[0], input_size // module_contract["group_size"]]
-            if auxiliary is not None and auxiliary[1] != expected_shape:
+            # AMCT HiF4 packs a 4-byte group scale: [out, groups, 4].
+            if (
+                module_contract["quant_dtype"] == "hifp"
+                and module_contract["weight_bits"] == 4
+                and suffix == ".scale"
+            ):
+                expected_shape = expected_shape + [4]
+            if auxiliary is not None and list(auxiliary[1]) != expected_shape:
                 error(
                     "shape",
                     f"Auxiliary must have shape {expected_shape}: {module + suffix}",

@@ -61,10 +61,14 @@ class DeploySelection:
 
     @property
     def uses_structured_rules(self):
-        """Return whether every quant layer carries an explicit QuantSpec."""
-        return bool(self.quant_layers) and all(
-            isinstance(rule, QuantLayerRule) for rule in self.quant_layers
-        )
+        """Return whether every quant layer carries an explicit QuantSpec.
+
+        An empty ``quant_layers`` list is treated as a valid structured
+        dequant-only selection (no modules to requantize).
+        """
+        if not self.quant_layers:
+            return True
+        return all(isinstance(rule, QuantLayerRule) for rule in self.quant_layers)
 
 
 @dataclass(frozen=True)
@@ -162,7 +166,12 @@ def _prepare_tensor_deploy_args(args):
             "Configured tensor deployment JSON must use structured rules with "
             "pattern, quant_dtype, w_bits, and a_bits"
         )
-    validate_selection_quant_scheme(selection)
+    scheme = validate_selection_quant_scheme(selection)
+    if scheme is None and not getattr(args, "allow_quantized_source", False):
+        raise ValueError(
+            "Deployment requires a nonempty quantization scheme "
+            "(or pass --allow_quantized_source for MXFP4→BF16 dequant-only)"
+        )
     if getattr(args, "quant_target", None):
         logger.warning(
             "Tensor JSON selection replaces quant_target; quant_target is not used"
@@ -270,25 +279,53 @@ def log_mtp_selection(
     )
 
 
+def _module_name_from_tensor_key(key: str) -> str:
+    """Map a checkpoint tensor key to its logical module path.
+
+    Handles dense ``*.weight`` and compressed-tensors ``*.weight_packed``.
+    """
+    for suffix in (
+        ".weight_packed",
+        ".weight_scale_inv",
+        ".weight_scale",
+        ".weight_shape",
+        ".weight",
+        ".scale",
+        ".bias",
+    ):
+        if key.endswith(suffix):
+            return key[: -len(suffix)]
+    return key.rsplit(".", 1)[0]
+
+
 def build_tensor_deploy_plan(
     weight_map, selection, policy=None, *, config=None, quant_dtype="int"
 ):
     if not selection.uses_structured_rules:
         raise ValueError("Tensor deployment requires structured quant_layers rules")
-    names = {key.rsplit(".", 1)[0] for key in weight_map}
+    names = {_module_name_from_tensor_key(key) for key in weight_map}
     selected, counts = match_deploy_modules(names, selection)
     ignored = frozenset(
         name
         for name in names
         if any(fnmatchcase(name, p) for p in selection.ignore_layers)
     )
+    # Logical Linear modules may store dense BF16 as *.weight or MXFP4 as
+    # compressed-tensors *.weight_packed (+ *.weight_scale).
     weights = {
         key.removesuffix(".weight") for key in weight_map if key.endswith(".weight")
+    } | {
+        key.removesuffix(".weight_packed")
+        for key in weight_map
+        if key.endswith(".weight_packed")
     }
     report = _mtp_report(names, ignored, selected, config)
     log_mtp_selection(report)
     if missing := selected - weights:
-        raise ValueError(f"Selected modules have no .weight tensor: {sorted(missing)}")
+        raise ValueError(
+            f"Selected modules have no .weight / .weight_packed tensor: "
+            f"{sorted(missing)}"
+        )
     specs = {}
     for name in sorted(selected):
         try:
@@ -355,6 +392,11 @@ def validate_tensor_deploy_plan(plan, weight_map, adapter):
             )
     candidates = adapter.get_deploy_candidates(
         {key.removesuffix(".weight") for key in weight_map if key.endswith(".weight")}
+        | {
+            key.removesuffix(".weight_packed")
+            for key in weight_map
+            if key.endswith(".weight_packed")
+        }
     )
     if unsupported := plan.selected_modules - candidates:
         raise ValueError(f"Unsupported Deployment modules: {sorted(unsupported)}")
@@ -387,8 +429,10 @@ def load_deploy_selection(path: Path) -> DeploySelection:
     unknown = data.keys() - {"quant_layers", "ignore_layers"}
     if unknown:
         raise ValueError(f"{path}: unknown selection fields: {sorted(unknown)}")
-    if not data.get("quant_layers"):
-        raise ValueError(f"{path}: quant_layers must be a non-empty list")
+    if "quant_layers" not in data:
+        raise ValueError(f"{path}: quant_layers is required")
+    if not isinstance(data.get("quant_layers"), list):
+        raise ValueError(f"{path}: quant_layers must be a list")
 
     quant_layers = data["quant_layers"]
     if not isinstance(quant_layers, list):
@@ -480,7 +524,7 @@ def match_deploy_modules(
             "Modules matched multiple quant_layers patterns: "
             f"{dict(sorted(overlaps.items()))}"
         )
-    if not selected:
+    if not selected and selection.quant_layers:
         raise ValueError(
             "No modules selected after applying quant_layers and ignore_layers"
         )

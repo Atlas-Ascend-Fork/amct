@@ -119,17 +119,25 @@ class DeepSeekTensorwiseDeployCommon:
             )
 
             scheme = validate_selection_quant_scheme(selection)
-            if cli_dtype and cli_dtype != scheme.quant_dtype:
-                raise ValueError(
-                    f"{model_name} --quant_dtype does not match "
-                    "quant_layers_config: "
-                    f"{cli_dtype!r} != {scheme.quant_dtype!r}"
-                )
-            selected_dtype = scheme.quant_dtype
+            if scheme is None:
+                if not getattr(args, "allow_quantized_source", False):
+                    raise ValueError(
+                        f"{model_name} requires a nonempty quantization scheme "
+                        "(or pass --allow_quantized_source for dequant-only)"
+                    )
+                selected_dtype = cli_dtype or ""
+            else:
+                if cli_dtype and cli_dtype != scheme.quant_dtype:
+                    raise ValueError(
+                        f"{model_name} --quant_dtype does not match "
+                        "quant_layers_config: "
+                        f"{cli_dtype!r} != {scheme.quant_dtype!r}"
+                    )
+                selected_dtype = scheme.quant_dtype
         else:
             selected_dtype = cli_dtype
         args.quant_dtype = selected_dtype
-        if selected_dtype not in {"int", "hifp"}:
+        if selected_dtype and selected_dtype not in {"int", "hifp"}:
             raise NotImplementedError(
                 f"{model_name} tensor deployment with quant_dtype "
                 f"'{selected_dtype}' is temporarily unsupported"
@@ -244,7 +252,7 @@ class DeepSeekTensorwiseDeployCommon:
         self, source_file, model_dir, original_weight_map, quant_layers, loaded_files
     ):
         target_dtype = self.args.quant_dtype
-        if target_dtype not in {"int", "hifp"}:
+        if target_dtype and target_dtype not in {"int", "hifp"}:
             model_name = getattr(self.args, "model_name", type(self).__name__)
             raise NotImplementedError(
                 f"{model_name} tensor deployment does not support quant_dtype "
@@ -369,7 +377,7 @@ class DeepSeekTensorwiseDeployCommon:
     def _dequantize_source_weight(
         weight, scale, weight_name, original_weight_map, model_dir
     ):
-        # FP8 source: block size 128 for V4 and 32 for V4.1
+        # fp8, v4_block=128, v41_block=32
         if weight.dtype == torch.float8_e4m3fn and not torch.is_floating_point(scale):
             if scale.ndim != 2 or weight.ndim != 2:
                 raise ValueError(
@@ -388,7 +396,7 @@ class DeepSeekTensorwiseDeployCommon:
                 row_block, dim=0
             ).repeat_interleave(col_block, dim=1)
             return (weight.to(torch.float32) * dense_scale).to(torch.bfloat16)
-        # Otherwise treat it as mxfp4 MoE weights
+        # mxfp4 (moe)
         return convert_state_dict(
             weight,
             weight_name,

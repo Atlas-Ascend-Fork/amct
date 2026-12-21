@@ -20,6 +20,10 @@ try:
 
     if not hasattr(_glm_dsa_mod, "apply_rotary_pos_emb_interleave"):
         _glm_dsa_mod.apply_rotary_pos_emb_interleave = lambda *a, **kw: (a[0], a[1])
+    # transformers>=5.13 removed NeoX-style apply_rotary_pos_emb; Indexer uses
+    # the interleaved helper. Keep tests importable on either surface.
+    if not hasattr(_glm_dsa_mod, "apply_rotary_pos_emb"):
+        _glm_dsa_mod.apply_rotary_pos_emb = _glm_dsa_mod.apply_rotary_pos_emb_interleave
     if not hasattr(_glm_dsa_mod, "eager_attention_forward"):
         _glm_dsa_mod.eager_attention_forward = lambda *a, **kw: (None, None)
 except ImportError:

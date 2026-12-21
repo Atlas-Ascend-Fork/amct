@@ -17,7 +17,7 @@ HiFloat4（HiF4）是一种 4-bit 块缩放浮点格式：每个元素采用 S1P
 
 ## 接口说明
 
-### hifloat4_fake_quant(x: Tensor, qdim: int = -1) -> Tensor
+### hifloat4_fake_quant(x: Tensor, qdim: int = -1, scale_mbits: int = 2) -> Tensor
 
 将 FP16/BF16 张量沿 `qdim` 维度进行分块，每 64 个元素共享一个 scale 块，并执行一次 FP → HiF4 → FP 的 fake-quant 仿真。
 
@@ -25,6 +25,7 @@ HiFloat4（HiF4）是一种 4-bit 块缩放浮点格式：每个元素采用 S1P
 
 * `x`：输入张量，位于 NPU 设备上，dtype 为 `torch.float16` 或 `torch.bfloat16`，支持任意非空 shape
 * `qdim`：分块维度，默认值为 `-1`，即最后一维
+* `scale_mbits`：L1 scale 格式，`2`=E6M2（默认），`0`=E6M0
 
 返回：
 
@@ -34,15 +35,17 @@ HiFloat4（HiF4）是一种 4-bit 块缩放浮点格式：每个元素采用 S1P
 
 * `RuntimeError`：输入 dtype 不是 float16 / bfloat16，或输入张量不在 NPU 设备上
 * `RuntimeError`：`qdim` 维度长度不是 64 的倍数
+* `RuntimeError`：`scale_mbits` 不是 `2` 或 `0`
 
 示例：
 
 ```python
 from amct_ops.hifloat4_cast import hifloat4_fake_quant
 
-y = hifloat4_fake_quant(x)                      # 沿最后一维分块
-y = hifloat4_fake_quant(w, qdim=1)              # Linear 权重 [out, in] 沿 in
-y = torch.ops.amct.hifloat4_fake_quant(x, -1)   # torch.ops 等价调用
+y = hifloat4_fake_quant(x)                         # 沿最后一维分块，E6M2
+y = hifloat4_fake_quant(w, qdim=1)                 # Linear 权重 [out, in] 沿 in
+y = hifloat4_fake_quant(x, scale_mbits=0)          # E6M0 L1 scale
+y = torch.ops.amct.hifloat4_fake_quant(x, -1, 2)   # torch.ops 等价调用
 ```
 
 Host 侧会先将 `qdim` 移至最后一维；该维长度必须是 64 的倍数（否则报错）。随后补零至 512 的整数倍（补零不会影响块内 max）并调用 kernel，计算完成后截回原始长度并恢复原有维度顺序。

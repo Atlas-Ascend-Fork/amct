@@ -41,6 +41,11 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
     make_description_from_plan,
     quant_payload,
 )
+from amct_pytorch.quantization.dtypes.hifx4_convert import (
+    decode_mxfp4_to_bf16,
+    pack_bf16_to_hif4,
+    tensor_to_raw_u8,
+)
 from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     QuantSpec,
     build_tensor_deploy_plan,
@@ -210,16 +215,24 @@ class LlmDeployWorkflow:
         source = Path(self.model_path)
         with open(source / "config.json", encoding="utf-8") as f:
             config = json.load(f)
+        if not isinstance(config, dict):
+            raise ValueError(
+                "Deployment source must be an unquantized, unrotated BF16 checkpoint"
+            )
+        # Rotation checks always apply; --allow_quantized_source only skips
+        # "already quantized" markers (MXFP4/FP8 / prior deploy artifacts).
+        if config.get("is_rot_used") or (source / "rot.safetensors").exists():
+            raise ValueError(
+                "Deployment source must be an unquantized, unrotated BF16 checkpoint"
+            )
+        if getattr(self.args, "allow_quantized_source", False):
+            return
         markers = (
             "quant_model_description.json",
             "quant_model_weights.safetensors.index.json",
-            "rot.safetensors",
         )
-        if (
-            not isinstance(config, dict)
-            or config.get("quantization_config")
-            or config.get("is_rot_used")
-            or any((source / name).exists() for name in markers)
+        if config.get("quantization_config") or any(
+            (source / name).exists() for name in markers
         ):
             raise ValueError(
                 "Deployment source must be an unquantized, unrotated BF16 checkpoint"
@@ -297,18 +310,32 @@ class LlmDeployWorkflow:
             cache_scheme_fn = getattr(self.pipeline, "cache_scheme", None)
             cache_scheme = cache_scheme_fn() if callable(cache_scheme_fn) else None
             if tensor_plan is not None:
+                hif4_scale_format = None
+                specs = tuple(tensor_plan.module_quant_specs.values())
+                if (
+                    specs
+                    and specs[0].quant_dtype == "hifp"
+                    and specs[0].weight_bits == 4
+                ):
+                    hif4_scale_format = getattr(self.args, "hif4_scale_format", "e6m2")
                 quantization_config = generate_tensor_quant_config(
-                    tensor_plan, cache_scheme
+                    tensor_plan,
+                    cache_scheme,
+                    hif4_scale_format=hif4_scale_format,
                 )
             else:
                 bits_scheme_fn = getattr(self.pipeline, "bits_scheme", None)
                 bits_scheme = bits_scheme_fn() if callable(bits_scheme_fn) else None
+                hif4_scale_format = None
+                if self.is_hif:
+                    hif4_scale_format = getattr(self.args, "hif4_scale_format", "e6m2")
                 quantization_config = generate_quant_config(
                     cache_scheme,
                     quant_ignore_layers,
                     is_mx=self.is_mx,
                     bits_scheme=bits_scheme,
                     linear_bits=linear_bits,
+                    hif4_scale_format=hif4_scale_format,
                 )
             config['quantization_config'] = quantization_config
         else:
@@ -398,6 +425,14 @@ class LlmDeployWorkflow:
         updated_weight_map = {}
         model_dir = Path(self.model_path)
         loaded_files = {}
+        # Source MXFP4 E8M0 keys consumed while converting a weight shard; may live
+        # in a different shard and must be stripped after all shards are written.
+        self._discard_source_keys = set()
+        # Keys written by export payloads this run → owning output shard file name.
+        self._payload_key_files = {}
+        # Only consulted for same-name leftovers when weight_map already points
+        # at the payload shard (see _drop_discarded_source_keys).
+        self._original_weight_map_for_discard = original_weight_map
         convert_shard = getattr(self.pipeline, "convert_tensorwise_shard", None)
         if not callable(convert_shard):
             convert_shard = self._convert_tensorwise_shard
@@ -412,6 +447,7 @@ class LlmDeployWorkflow:
                     loaded_files,
                 )
             )
+        updated_weight_map = self._drop_discarded_source_keys(updated_weight_map)
         validate_result = getattr(self.pipeline, "validate_tensorwise_result", None)
         if callable(validate_result):
             self._quantized_modules = set(validate_result(plan))
@@ -421,9 +457,23 @@ class LlmDeployWorkflow:
             )
         dequantize = self._dequantize_to_bf16()
         extra_results = {}
-        if not dequantize:
+        if dequantize:
+            # Upstream BF16 dequant mode: no quant_model_description.json.
+            pass
+        else:
             describe = getattr(self.pipeline, "make_description", None)
-            if callable(describe):
+            if not plan.selected_modules:
+                # MXFP4→BF16 dequant-only (empty selection + allow_quantized_source).
+                description = {
+                    "version": "1.0.0",
+                    "model_quant_type": "FLOAT",
+                    "metadata": {"amct_chain": "dequant_to_bf16"},
+                    "group_size": 0,
+                }
+                description.update(
+                    {name: "FLOAT" for name in sorted(updated_weight_map)}
+                )
+            elif callable(describe):
                 description = describe(set(updated_weight_map), plan.selected_modules)
             else:
                 description = make_description_from_plan(set(updated_weight_map), plan)
@@ -439,13 +489,31 @@ class LlmDeployWorkflow:
         refresh = getattr(self.pipeline, "refresh_config", None)
         if callable(refresh):
             refresh(sorted(plan.ignored_modules), tensor_plan=plan)
+        elif not dequantize and not plan.selected_modules:
+            # Dequant-only (e.g. MXFP4→BF16): strip source quantization_config.
+            self.quant_dtype = None
+            self._refresh_config([])
+        elif not dequantize:
+            # Adapters without refresh_config (e.g. Qwen) used to keep the copied
+            # source config as-is. That omits quantization_config.hif4_scale_format,
+            # so unpack defaults to e6m2 and destroys E6M0 checkpoints (near-zero
+            # weights / PPL ~1e5). Always write the tensor plan config for HiF4.
+            specs = tuple(plan.module_quant_specs.values())
+            if specs and specs[0].quant_dtype == "hifp" and specs[0].weight_bits == 4:
+                self._refresh_config(sorted(plan.ignored_modules), tensor_plan=plan)
+        validation_path = Path(self.output_dir) / "deployment_validation.json"
         if dequantize:
             report = self.pipeline.validate_bf16_export(
                 Path(self.output_dir), original_index
             )
-        else:
+        elif plan.selected_modules:
             report = validate_artifacts(Path(self.output_dir), plan)
-        validation_path = Path(self.output_dir) / "deployment_validation.json"
+        else:
+            report = {
+                "status": "passed",
+                "selected_modules": 0,
+                "note": "dequant_only_skipped_scheme_validation",
+            }
         self._write_json_file(validation_path, report)
         if report["status"] != "passed":
             raise ValueError(
@@ -523,6 +591,66 @@ class LlmDeployWorkflow:
         )
         return self.tensor_deploy_plan
 
+    def _lookup_scale_tensor(
+        self, scale_name, original_weight_map, model_dir, loaded_files, local_tensors
+    ):
+        if scale_name in local_tensors:
+            return local_tensors[scale_name]
+        if scale_name not in original_weight_map:
+            return None
+        file_name = original_weight_map[scale_name]
+        if file_name not in loaded_files:
+            path = resolve_safetensors_path(
+                model_dir, file_name, self.get_safetensors_files()
+            )
+            loaded_files[file_name] = load_file(str(path), device="cpu")
+        return loaded_files[file_name].get(scale_name)
+
+    @staticmethod
+    def _looks_like_mxfp4_e8m0_scale(weight: torch.Tensor, scale: torch.Tensor) -> bool:
+        """True when scale is 2-D E8M0 with last_dim * 32 == weight K."""
+        if scale is None or weight.ndim != 2 or scale.ndim != 2:
+            return False
+        e8m0_dtypes = (torch.uint8, torch.int8)
+        float8_e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if float8_e8m0 is not None:
+            e8m0_dtypes = (*e8m0_dtypes, float8_e8m0)
+        if scale.dtype not in e8m0_dtypes:
+            return False
+        if weight.shape[0] != scale.shape[0]:
+            return False
+        return scale.shape[-1] * 32 == weight.shape[-1]
+
+    @classmethod
+    def _maybe_decode_mxfp4_weight(cls, weight, scale):
+        """Decode MXFP4 packed weight to BF16; return (bf16, e8m0_scale_or_none).
+
+        If ``weight`` is already floating (BF16 intermediate with ``--keep_mxfp_scales``),
+        still return the kept E8M0 scale so a later E6M0 HiF4 pack can consume it.
+        """
+        if scale is None or weight.ndim != 2:
+            return weight, None
+        if weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            if cls._looks_like_mxfp4_e8m0_scale(weight, scale):
+                return weight, scale
+            return weight, None
+        if weight.dtype not in (torch.int8, torch.uint8):
+            return weight, None
+        if scale.ndim != 2:
+            return weight, None
+        try:
+            decoded = decode_mxfp4_to_bf16(weight, scale)
+        except ValueError as exc:
+            logger.warning(
+                "MXFP4 decode failed (dtype={}, weight={}, scale={}): {}",
+                weight.dtype,
+                tuple(weight.shape),
+                tuple(scale.shape),
+                exc,
+            )
+            return weight, None
+        return decoded, scale
+
     def _convert_tensorwise_shard(
         self, source_file, model_dir, original_weight_map, quant_layers, loaded_files
     ):
@@ -540,34 +668,226 @@ class LlmDeployWorkflow:
             current_state_dict = checkpoint_layout.expand_tensors(
                 current_state_dict, selected_weight_keys
             )
+        keep_mxfp_scales = bool(getattr(self.args, "keep_mxfp_scales", False))
         new_state_dict = {}
+        consumed_keys = set()
+        # Keys written by this shard's export payloads; never pop these as "source".
+        payload_keys = set()
         for weight_name, weight in current_state_dict.items():
-            # Preserve original BF16 tensors and replace selected weights with
-            # the deployment weight, scale, and offset payload.
+            # compressed-tensors markers are rewritten in the packed pass below.
+            if weight_name.endswith((".weight_packed", ".weight_shape")):
+                continue
+
+            # Preserve original tensors; replace selected weights with payload.
             new_state_dict[weight_name] = weight
-            new_weight_name = weight_name.rsplit(".", 1)[0]
-            is_weight = weight_name.endswith(".weight")
-            if is_weight and new_weight_name in quant_layers:
-                quant_spec = quant_layers[new_weight_name]
+            if not weight_name.endswith(".weight"):
+                continue
+
+            module_name = weight_name.rsplit(".", 1)[0]
+            out_weight = weight
+            e8m0_scale = None
+            scale_name = None
+            if weight.ndim == 2:
+                prefix = module_name
+                for cand in (
+                    prefix + ".scale",
+                    prefix + ".weight_scale",
+                    prefix + ".weight_scale_inv",
+                    weight_name + "_scale",
+                ):
+                    scale = self._lookup_scale_tensor(
+                        cand,
+                        original_weight_map,
+                        model_dir,
+                        loaded_files,
+                        current_state_dict,
+                    )
+                    if scale is None:
+                        continue
+                    decoded, attached = self._maybe_decode_mxfp4_weight(weight, scale)
+                    if attached is None:
+                        continue
+                    out_weight = decoded
+                    e8m0_scale = attached
+                    scale_name = cand
+                    break
+
+            if module_name in quant_layers:
+                quant_spec = quant_layers[module_name]
+                if isinstance(quant_spec, QuantSpec) or self.quant_dtype in {
+                    "int",
+                    "mxfp",
+                    "hifp",
+                }:
+                    # Do not cast float32→bf16 here: invalid sources must fail in
+                    # _export_tensor_payload before quantization (upstream contract).
+                    state_dict = self._export_tensor_payload(
+                        weight_name,
+                        out_weight,
+                        quant_spec,
+                        e8m0_scale=e8m0_scale,
+                    )
+                    new_state_dict.update(state_dict)
+                    payload_keys.update(state_dict)
+                    if scale_name is not None:
+                        # Always register, including same-name INT/MXFP payload:
+                        # the source copy may still live in another shard.
+                        consumed_keys.add(scale_name)
+                    if hasattr(self, "_quantized_modules"):
+                        self._quantized_modules.add(module_name)
+            elif e8m0_scale is not None and out_weight is not weight:
+                # MXFP4 → BF16 for modules outside the quant selection.
+                new_state_dict[weight_name] = out_weight
+                if keep_mxfp_scales and scale_name is not None:
+                    new_state_dict[scale_name] = tensor_to_raw_u8(e8m0_scale)
+                    payload_keys.add(scale_name)
+                    consumed_keys.add(scale_name)
+                elif scale_name is not None:
+                    consumed_keys.add(scale_name)
+
+        # Decode compressed-tensors MXFP4 packed weights into logical *.weight.
+        for packed_name, packed in current_state_dict.items():
+            if not packed_name.endswith(".weight_packed"):
+                continue
+            prefix = packed_name.removesuffix(".weight_packed")
+            logical_weight_name = prefix + ".weight"
+            shape_name = prefix + ".weight_shape"
+            consumed_keys.add(packed_name)
+            if shape_name in current_state_dict:
+                consumed_keys.add(shape_name)
+            if logical_weight_name in current_state_dict:
+                # Dense *.weight already present; ignore packed twin.
+                continue
+            scale_name = prefix + ".weight_scale"
+            scale = self._lookup_scale_tensor(
+                scale_name,
+                original_weight_map,
+                model_dir,
+                loaded_files,
+                current_state_dict,
+            )
+            if scale is None:
+                raise KeyError(
+                    f"{packed_name} missing companion {scale_name} for MXFP4 decode"
+                )
+            out_weight, e8m0_scale = self._maybe_decode_mxfp4_weight(
+                tensor_to_raw_u8(packed), scale
+            )
+            if e8m0_scale is None:
+                raise ValueError(f"Failed to decode MXFP4 packed weight {packed_name}")
+            # Always register; same-name INT/MXFP payload may still leave a
+            # leftover source copy in another shard.
+            consumed_keys.add(scale_name)
+            module_name = prefix
+            if module_name in quant_layers:
+                quant_spec = quant_layers[module_name]
                 if isinstance(quant_spec, QuantSpec) or self.quant_dtype in {
                     "int",
                     "mxfp",
                     "hifp",
                 }:
                     state_dict = self._export_tensor_payload(
-                        weight_name, weight, quant_spec
+                        logical_weight_name,
+                        out_weight,
+                        quant_spec,
+                        e8m0_scale=e8m0_scale,
                     )
                     new_state_dict.update(state_dict)
+                    payload_keys.update(state_dict)
                     if hasattr(self, "_quantized_modules"):
-                        self._quantized_modules.add(new_weight_name)
+                        self._quantized_modules.add(module_name)
+            else:
+                new_state_dict[logical_weight_name] = out_weight
+                if keep_mxfp_scales:
+                    new_state_dict[scale_name] = tensor_to_raw_u8(e8m0_scale)
+                    payload_keys.add(scale_name)
+
+        for key in consumed_keys:
+            if key not in payload_keys:
+                new_state_dict.pop(key, None)
+
+        discard = getattr(self, "_discard_source_keys", None)
+        if discard is not None:
+            # Include same-name payload keys so cross-shard source copies drop.
+            discard.update(consumed_keys)
+        payload_files = getattr(self, "_payload_key_files", None)
+        if payload_files is not None:
+            for key in payload_keys:
+                payload_files[key] = source_file
+
         self._write_safetensor_file(source_file, new_state_dict)
         self._output_tensor_bytes = getattr(self, "_output_tensor_bytes", 0) + sum(
             tensor.numel() * tensor.element_size() for tensor in new_state_dict.values()
         )
         return {weight_name: source_file for weight_name in new_state_dict}
 
+    def _drop_discarded_source_keys(self, updated_weight_map: dict) -> dict:
+        """Remove consumed source keys that landed in another output shard.
+
+        Same-name keys (source E8M0 and INT/MXFP ``.weight_scale`` payload) are
+        kept only on the payload-owning shard; leftover copies elsewhere drop.
+        """
+        discard = getattr(self, "_discard_source_keys", None) or set()
+        if not discard:
+            return updated_weight_map
+        payload_files = getattr(self, "_payload_key_files", None) or {}
+        orig_map = getattr(self, "_original_weight_map_for_discard", None) or {}
+        by_file: dict[str, list[str]] = defaultdict(list)
+        for key in discard:
+            payload_file = payload_files.get(key)
+            mapped = updated_weight_map.get(key)
+            candidates = set()
+            # Prefer the live index: leftover source shards overwrite weight_map
+            # after the payload shard and show up here.
+            if mapped is not None and mapped != payload_file:
+                candidates.add(mapped)
+            elif payload_file is not None:
+                # Same-name case where weight_map already points at the payload:
+                # the original source shard may still hold a stale copy. Do not
+                # consult orig_map for keys without a payload (e.g. weight_packed),
+                # or every cleaned shard would be re-loaded for a no-op.
+                orig = orig_map.get(key)
+                if orig is not None and orig != payload_file:
+                    candidates.add(orig)
+            for file_name in candidates:
+                by_file[file_name].append(key)
+        for file_name, keys in by_file.items():
+            path = Path(self.output_dir) / file_name
+            if not path.exists():
+                for key in keys:
+                    if payload_files.get(key) is None:
+                        updated_weight_map.pop(key, None)
+                continue
+            tensors = load_file(str(path), device="cpu")
+            removed_bytes = 0
+            for key in keys:
+                tensor = tensors.pop(key, None)
+                if payload_files.get(key) is None:
+                    updated_weight_map.pop(key, None)
+                if tensor is not None:
+                    removed_bytes += tensor.numel() * tensor.element_size()
+            if not removed_bytes:
+                continue
+            self._output_tensor_bytes = max(
+                0, getattr(self, "_output_tensor_bytes", 0) - removed_bytes
+            )
+            if tensors:
+                self._write_safetensor_file(file_name, tensors)
+            elif path.exists():
+                # Shard held only discarded source keys; remove empty leftover.
+                path.unlink()
+        for key, payload_file in payload_files.items():
+            if key in discard:
+                updated_weight_map[key] = payload_file
+        return updated_weight_map
+
     def _export_tensor_payload(
-        self, weight_name: str, weight: torch.Tensor, bit: int | QuantSpec
+        self,
+        weight_name: str,
+        weight: torch.Tensor,
+        bit: int | QuantSpec,
+        *,
+        e8m0_scale: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if (
             not weight_name.endswith(".weight")
@@ -590,6 +910,26 @@ class LlmDeployWorkflow:
             raise ValueError(
                 f"MXFP weight {weight_name} input size must be divisible by 32"
             )
+        if quant_dtype == "hifp" and weight_bits == 4:
+            if weight.shape[1] % 64 != 0:
+                raise ValueError(
+                    f"HiF4 weight {weight_name} input size must be divisible by 64"
+                )
+            hif4_scale_format = getattr(self.args, "hif4_scale_format", "e6m2")
+            value, scale, _recon = pack_bf16_to_hif4(
+                weight,
+                hif4_scale_format=hif4_scale_format,
+                e8m0_scale=e8m0_scale,
+            )
+            prefix = weight_name.removesuffix(".weight")
+            payload = {weight_name: value, prefix + ".scale": scale}
+            return adapt_payload(
+                weight_name,
+                payload,
+                quant_dtype=quant_dtype,
+                weight_bits=weight_bits,
+                activation_bits=activation_bits,
+            )
         quant_cls = DTYPE_REGISTRY.get(quant_dtype)
         payload = quant_payload(
             quant_cls,
@@ -598,6 +938,7 @@ class LlmDeployWorkflow:
             weight_bits,
             block_size_col=getattr(self.args, "block_size_col", 128),
             scale_dtype=getattr(self.args, "scale_dtype", "fp32"),
+            hif4_scale_format=getattr(self.args, "hif4_scale_format", "e6m2"),
         )
         payload = adapt_payload(
             weight_name,

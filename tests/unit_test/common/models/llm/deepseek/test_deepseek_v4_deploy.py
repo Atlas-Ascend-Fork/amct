@@ -261,6 +261,25 @@ def test_validate_deploy_args_requires_a3_structured_int_json(tmp_path):
     assert args.deploy_selection.uses_structured_rules
 
 
+def test_validate_deploy_args_empty_scheme_allows_dequant_only(tmp_path):
+    path = tmp_path / "dequant_only.json"
+    path.write_text(
+        json.dumps({"quant_layers": [], "ignore_layers": []}), encoding="utf-8"
+    )
+    blocked = _args(quant_layers_config=str(path), quant_dtype="")
+    with pytest.raises(ValueError, match="allow_quantized_source"):
+        DeepseekV4.validate_deploy_args(blocked)
+
+    args = _args(
+        quant_layers_config=str(path),
+        quant_dtype="",
+        allow_quantized_source=True,
+    )
+    DeepseekV4.validate_deploy_args(args)
+    assert args.quant_dtype == ""
+    assert args.deploy_selection.uses_structured_rules
+
+
 def test_prepare_plan_allows_mtp_selection(tmp_path):
     selection = DeploySelection((_rule(PACKED), _rule(MTP)))
     model = _bare_model(tmp_path, selection)

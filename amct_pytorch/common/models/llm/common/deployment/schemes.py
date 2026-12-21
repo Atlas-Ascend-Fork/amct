@@ -61,6 +61,7 @@ _MXFP_W8A8 = QuantSchemeKey("mxfp", 8, 8)
 _MXFP_W4A8 = QuantSchemeKey("mxfp", 4, 8)
 _MXFP_W4A4 = QuantSchemeKey("mxfp", 4, 4)
 _HIFP_W8A8 = QuantSchemeKey("hifp", 8, 8)
+_HIFP_W4A4 = QuantSchemeKey("hifp", 4, 4)
 
 QUANT_SCHEMES = {
     _INT_W8A8: QuantScheme(
@@ -138,6 +139,22 @@ QUANT_SCHEMES = {
             ("optional", {}),
         ),
     ),
+    _HIFP_W4A4: QuantScheme(
+        key=_HIFP_W4A4,
+        model_quant_type="W4A4_HIFP4",
+        group_size=64,
+        # AMCT HiF4 blockwise layout: packed uint8 weight + 4-byte group scale.
+        tensor_suffixes=(".weight", ".scale"),
+        weight_dtype="U8",
+        scale_dtype="U8",
+        global_fields=(
+            ("version", "1.0.0"),
+            ("model_quant_type", "W4A4_HIFP4"),
+            ("metadata", {}),
+            ("group_size", 64),
+            ("optional", {}),
+        ),
+    ),
 }
 
 PLATFORM_QUANT_DTYPES = {
@@ -163,7 +180,7 @@ def get_quant_scheme(key: QuantSchemeKey) -> QuantScheme:
             f"{getattr(key, 'weight_bits', None)!r}, "
             f"{getattr(key, 'activation_bits', None)!r}); "
             "supported schemes are int/W8A8, mxfp/W8A8, mxfp/W4A8, "
-            "mxfp/W4A4, hifp/W8A8"
+            "mxfp/W4A4, hifp/W8A8, hifp/W4A4"
         ) from exc
 
 
@@ -177,18 +194,24 @@ def _selection_schemes(selection):
         keys.add(
             QuantSchemeKey(spec.quant_dtype, spec.weight_bits, spec.activation_bits)
         )
-    if not keys:
-        raise ValueError("Deployment requires a nonempty quantization scheme")
     return keys
 
 
-def validate_selection_quant_scheme(selection) -> QuantScheme:
-    """Validate that a JSON selection contains supported deployment schemes."""
+def validate_selection_quant_scheme(selection) -> QuantScheme | None:
+    """Validate that a JSON selection contains supported deployment schemes.
+
+    Empty ``quant_layers`` is allowed for dequant-only tensorwise conversion
+    (e.g. MXFP4 → BF16); callers must opt in via ``--allow_quantized_source``.
+    """
     keys = _selection_schemes(selection)
+    if not keys:
+        return None
     return get_quant_scheme(next(iter(keys)))
 
 
-def validate_platform_quant_scheme(selection, deploy_platform: str) -> QuantScheme:
+def validate_platform_quant_scheme(
+    selection, deploy_platform: str
+) -> QuantScheme | None:
     """Validate the JSON scheme against the requested Deployment platform."""
     try:
         allowed = PLATFORM_QUANT_DTYPES[deploy_platform]
@@ -197,6 +220,8 @@ def validate_platform_quant_scheme(selection, deploy_platform: str) -> QuantSche
             f"Unsupported Deployment platform: {deploy_platform!r}"
         ) from exc
     scheme = validate_selection_quant_scheme(selection)
+    if scheme is None:
+        return None
     rules = getattr(selection, "quant_layers", None)
     for rule in rules:
         spec = getattr(rule, "quant_spec", None)
@@ -205,5 +230,6 @@ def validate_platform_quant_scheme(selection, deploy_platform: str) -> QuantSche
         if spec.quant_dtype not in allowed:
             raise ValueError(
                 f"Deployment platform {deploy_platform} does not support quant_dtype "
+                f"{spec.quant_dtype!r}"
             )
     return scheme

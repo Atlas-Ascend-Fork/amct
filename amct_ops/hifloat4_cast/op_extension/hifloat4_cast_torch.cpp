@@ -22,10 +22,14 @@
 
 // Host launchers defined in op_kernel/hifloat4_cast_kernel.cpp (compiled with the ASC
 // compiler, extern "C" linkage). They quantize a contiguous [M, N] buffer along N,
-// with 64-element blocks.
+// with 64-element blocks. E6M2 vs E6M0 use separate entry points (template E6MX).
 extern "C" void run_hifx_kernel(
     uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit);
 extern "C" void run_hifx_kernel_bf16(
+    uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit);
+extern "C" void run_hifx_kernel_e6m0(
+    uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit);
+extern "C" void run_hifx_kernel_bf16_e6m0(
     uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit);
 
 namespace {
@@ -33,6 +37,8 @@ constexpr int HIF4_MANT_BIT = 3; // hifx4: S1P2 element format, man_bits = 3
 constexpr uint32_t HIF4_BLOCK_DIM = 40;
 // Quant reduction block along qdim; must match SEG_ELEMS in hifloat4_cast_kernel.cpp.
 constexpr int64_t HIF4_QUANT_BLOCK = 64;
+constexpr int64_t HIF4_SCALE_MBITS_E6M2 = 2;
+constexpr int64_t HIF4_SCALE_MBITS_E6M0 = 0;
 } // namespace
 
 namespace AscendKernel {
@@ -81,7 +87,11 @@ at::Tensor Unpermute(const at::Tensor &output, const std::vector<int64_t> &perm)
 
 // The kernel quantizes along the last dim (blocks of 64). dtype/device are validated
 // at the dispatcher entry (register.cpp).
-at::Tensor Hifloat4CastTorch(const at::Tensor &input, int64_t qdim) {
+at::Tensor Hifloat4CastTorch(const at::Tensor &input, int64_t qdim, int64_t scale_mbits) {
+    TORCH_CHECK(scale_mbits == HIF4_SCALE_MBITS_E6M2 || scale_mbits == HIF4_SCALE_MBITS_E6M0,
+        "hifloat4_fake_quant: scale_mbits must be 2 (E6M2) or 0 (E6M0), got ", scale_mbits);
+    const bool use_e6m0 = (scale_mbits == HIF4_SCALE_MBITS_E6M0);
+
     int64_t nd = input.dim();
     TORCH_CHECK(nd > 0, "hifloat4_fake_quant: input rank must be greater than 0, but got ", nd);
     int64_t qd = qdim >= 0 ? qdim : qdim + nd;
@@ -109,12 +119,20 @@ at::Tensor Hifloat4CastTorch(const at::Tensor &input, int64_t qdim) {
     void *acl_stream = stream.stream();
     auto *xptr = reinterpret_cast<uint8_t *>(xin.data_ptr());
     auto *optr = reinterpret_cast<uint8_t *>(output.data_ptr());
+    const int m_i = static_cast<int>(m);
+    const int n_i = static_cast<int>(xin.size(-1));
     if (in_dtype == at::kBFloat16) {
-        run_hifx_kernel_bf16(
-            HIF4_BLOCK_DIM, acl_stream, xptr, optr, static_cast<int>(m), static_cast<int>(xin.size(-1)), HIF4_MANT_BIT);
+        if (use_e6m0) {
+            run_hifx_kernel_bf16_e6m0(HIF4_BLOCK_DIM, acl_stream, xptr, optr, m_i, n_i, HIF4_MANT_BIT);
+        } else {
+            run_hifx_kernel_bf16(HIF4_BLOCK_DIM, acl_stream, xptr, optr, m_i, n_i, HIF4_MANT_BIT);
+        }
     } else {
-        run_hifx_kernel(
-            HIF4_BLOCK_DIM, acl_stream, xptr, optr, static_cast<int>(m), static_cast<int>(xin.size(-1)), HIF4_MANT_BIT);
+        if (use_e6m0) {
+            run_hifx_kernel_e6m0(HIF4_BLOCK_DIM, acl_stream, xptr, optr, m_i, n_i, HIF4_MANT_BIT);
+        } else {
+            run_hifx_kernel(HIF4_BLOCK_DIM, acl_stream, xptr, optr, m_i, n_i, HIF4_MANT_BIT);
+        }
     }
 
     // Slice off the pad, restoring the original N.

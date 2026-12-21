@@ -484,3 +484,41 @@ def test_validation_reads_only_auxiliary_tensor_values(artifacts, monkeypatch):
     monkeypatch.setattr(module, "safe_open", HeaderOnlyWeights)
     assert validate(path)["status"] == "passed"
     assert set(reads) == {"x.weight_scale", "x.weight_offset"}
+
+
+def test_hif4_scale_expects_trailing_group_dim(tmp_path):
+    module = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
+    )
+    # Wrong rank-2 scale should fail; expected HiF4 shape is [out, groups, 4].
+    tensors = {
+        "x.weight": torch.zeros(2, 32, dtype=torch.uint8),
+        "x.scale": torch.zeros(2, 1, dtype=torch.uint8),
+    }
+    description = {
+        "version": "1.0.0",
+        "model_quant_type": "W4A4_HIFP4",
+        "metadata": {},
+        "group_size": 64,
+        "optional": {},
+        "x.weight": "W4A4_HIFP4",
+        "x.scale": "W4A4_HIFP4",
+    }
+    index = {
+        "metadata": {"total_size": 66},
+        "weight_map": dict.fromkeys(tensors, "one.safetensors"),
+    }
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    save_file(tensors, str(tmp_path / "one.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
+    report = module.validate_artifacts(
+        tmp_path,
+        SimpleNamespace(
+            module_quant_specs={"x": QuantSpec("hifp", 4, 4)},
+            selected_modules=frozenset({"x"}),
+        ),
+    )
+    assert report["status"] == "failed"
+    assert report["error_counts"]["shape"] == 1
+    assert any("[2, 1, 4]" in msg for msg in report["errors"])

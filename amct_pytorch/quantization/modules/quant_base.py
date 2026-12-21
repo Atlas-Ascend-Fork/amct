@@ -93,6 +93,7 @@ class ActivationQuantizer(torch.nn.Module):
             True,
             getattr(args, "block_size_col", 128),
             getattr(args, "scale_dtype", "fp32"),
+            getattr(args, "hif4_scale_format", "e6m2"),
         )
         self.is_observe = False
 
@@ -136,6 +137,7 @@ class WeightQuantizer(torch.nn.Module):
             False,
             getattr(args, "block_size_col", 128),
             getattr(args, "scale_dtype", "fp32"),
+            getattr(args, "hif4_scale_format", "e6m2"),
         )
         self.is_observe = False
 

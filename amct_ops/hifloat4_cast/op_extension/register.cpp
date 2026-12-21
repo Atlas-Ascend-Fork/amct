@@ -21,24 +21,26 @@ namespace {
 // ── Schema ──────────────────────────────────────────────────────────────────
 // FP -> HiF4 -> FP fake-quant. FP16/BF16 in, same shape/dtype out (FP16 runs on the FP32
 // kernel via an up-convert/down-convert in the host impl; FP32 input is not part of the
-// contract). 64-element shared-scale blocks are formed along `qdim` (default: last). The op
-// is self-describing (qdim is a schema arg); the layout work lives in the host impl, not in
-// python.
+// contract). 64-element shared-scale blocks are formed along `qdim` (default: last).
+// `scale_mbits` selects L1 scale format: 2=E6M2 (default), 0=E6M0. Default keeps the
+// pre-E6M0 call sites binary-compatible.
 
 TORCH_LIBRARY_FRAGMENT(amct, m) {
-    m.def("hifloat4_fake_quant(Tensor input, int qdim=-1) -> Tensor");
+    m.def("hifloat4_fake_quant(Tensor input, int qdim=-1, int scale_mbits=2) -> Tensor");
 }
 
 // ── PrivateUse1 (NPU) implementation ─────────────────────────────────────────
 // dtype/device validation lives here (the dispatcher entry), with the actual values printed.
 
-static at::Tensor Hifloat4FakeQuantImpl(const at::Tensor &input, int64_t qdim) {
+static at::Tensor Hifloat4FakeQuantImpl(const at::Tensor &input, int64_t qdim, int64_t scale_mbits) {
     TORCH_CHECK(input.device().type() == c10::DeviceType::PrivateUse1,
         "hifloat4_fake_quant: input must be on NPU device, got ", input.device());
     auto dtype = input.scalar_type();
     TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16, "hifloat4_fake_quant: expected float16 or bfloat16, got ",
         input.dtype());
-    return AscendKernel::Hifloat4CastTorch(input, qdim);
+    TORCH_CHECK(scale_mbits == 2 || scale_mbits == 0,
+        "hifloat4_fake_quant: scale_mbits must be 2 (E6M2) or 0 (E6M0), got ", scale_mbits);
+    return AscendKernel::Hifloat4CastTorch(input, qdim, scale_mbits);
 }
 
 TORCH_LIBRARY_IMPL(amct, PrivateUse1, m) {
@@ -48,8 +50,9 @@ TORCH_LIBRARY_IMPL(amct, PrivateUse1, m) {
 // ── Meta (shape-only) implementation ─────────────────────────────────────────
 // Output has the same shape/dtype as the input, so shape inference is the identity.
 
-static at::Tensor Hifloat4FakeQuantMeta(const at::Tensor &input, int64_t qdim) {
+static at::Tensor Hifloat4FakeQuantMeta(const at::Tensor &input, int64_t qdim, int64_t scale_mbits) {
     (void)qdim;
+    (void)scale_mbits;
     return at::empty(input.sizes(), input.options());
 }
 

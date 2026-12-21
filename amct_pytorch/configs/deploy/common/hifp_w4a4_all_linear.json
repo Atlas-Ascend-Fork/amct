@@ -1,0 +1,29 @@
+{
+  "quant_layers": [
+    {
+      "pattern": "*.mlp.*_proj",
+      "quant_dtype": "hifp",
+      "w_bits": 4,
+      "a_bits": 4
+    },
+    {
+      "pattern": "*.self_attn.*_proj",
+      "quant_dtype": "hifp",
+      "w_bits": 4,
+      "a_bits": 4
+    },
+    {
+      "pattern": "*.linear_attn.in_proj_*",
+      "quant_dtype": "hifp",
+      "w_bits": 4,
+      "a_bits": 4
+    },
+    {
+      "pattern": "*.linear_attn.out_proj",
+      "quant_dtype": "hifp",
+      "w_bits": 4,
+      "a_bits": 4
+    }
+  ],
+  "ignore_layers": []
+}

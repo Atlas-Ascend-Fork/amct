@@ -25,6 +25,7 @@ namespace AscendKernel {
 // blocks are formed along `qdim`. The host moves qdim to the last axis, pads it to a multiple
 // of 64, runs the flat block kernel, then slices/permutes back. Returns a tensor of the same
 // shape/dtype as `input`.
-at::Tensor Hifloat4CastTorch(const at::Tensor &input, int64_t qdim);
+// `scale_mbits`: L1 scale format — 2 = E6M2 (default), 0 = E6M0 (pure power-of-two).
+at::Tensor Hifloat4CastTorch(const at::Tensor &input, int64_t qdim, int64_t scale_mbits = 2);
 
 } // namespace AscendKernel

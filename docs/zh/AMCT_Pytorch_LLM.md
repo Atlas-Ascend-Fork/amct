@@ -256,8 +256,26 @@ python -m amct_pytorch.deploy \
 
 `granularity=tensor` 支持以下两类流程：
 
-- **纯反量化为 BF16**。通过 `--quant_layers_config` 指定 BF16 导出配置。以 Inkling2 Mini 为例，使用 `--quant_layers_config amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json`，并省略 `--quant_target`、`--quant_dtype` 和 `--bit_config`。
-- 直转量化：通过 `quant_layers_config` 显式选择需要量化和忽略的 checkpoint 模块，并通过 `bit_config` 指定位宽策略。当前通用路径支持 INT W8A8。
+- **纯反量化为 BF16**。支持两类配置：
+  - 适配器 BF16 导出：通过 `--quant_layers_config` 指定 `mode=dequantize` 配置（如 Inkling2 Mini 的 `amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json`），并省略 `--quant_target`、`--quant_dtype` 和 `--bit_config`。
+  - MXFP4/FP4 通用反量化：使用空的 `quant_layers_config`（如 `configs/deploy/common/dequant_only.json`），并需 `--allow_quantized_source`；若后续还要转 HiF4-E6M0，请同时加 `--keep_mxfp_scales` 保留原始 E8M0 scale。
+- 直转量化：通过 `quant_layers_config` 显式选择需要量化和忽略的 checkpoint 模块。通用路径支持 INT W8A8，以及在 `--deploy_platform ascend950` 上的 `hifp` W4A4（HiF4；`--hif4_scale_format e6m2|e6m0`，默认 `e6m2`）。E6M0 要求源侧带有 MXFP4 E8M0 scale（MXFP4 源或上一步 BF16 中间态）。两步链路的第二步（BF16+E8M0 → HiF4-E6M0）同样需要 `--allow_quantized_source`：第一步产物含 `quant_model_description.json`，通用源校验会将其视为已量化 checkpoint。
+
+示例（MXFP4→HiF4，通用配置见 `configs/deploy/common/`）：
+
+```bash
+# 纯反量化 MXFP4 → BF16（保留 E8M0，供后续 E6M0）
+python -m amct_pytorch.deploy --granularity tensor --model /path/mxfp4 \
+  --model_name qwen3_5 --quant_layers_config amct_pytorch/configs/deploy/common/dequant_only.json \
+  --allow_quantized_source --keep_mxfp_scales --output_dir /path/bf16_e8m0
+
+# BF16(+E8M0) → HiF4-E6M0（第二步仍需 --allow_quantized_source）
+python -m amct_pytorch.deploy --granularity tensor --model /path/bf16_e8m0 \
+  --model_name qwen3_5 --deploy_platform ascend950 \
+  --quant_layers_config amct_pytorch/configs/deploy/common/hifp_w4a4_all_linear.json \
+  --hif4_scale_format e6m0 --allow_quantized_source --output_dir /path/hif4_e6m0
+```
+
 
 直转量化配置中的模块名使用 checkpoint 中不含最终参数后缀的完整路径，并支持大小写敏感的 glob：
 
@@ -268,7 +286,7 @@ python -m amct_pytorch.deploy \
 }
 ```
 
-`deploy_format=legacy` 输出 AMCT 既有部署格式；tensorwise 量化导出输出 vLLM-Ascend ModelSlim 兼容的量化权重和描述文件。BF16 纯反量化输出解码后的浮点权重和 BF16 专用校验报告，不生成 `quant_model_description.json`。DeepSeek V4.1 的 A3/Ascend 950 输入要求、完整命令及产物说明请参见 [DeepSeek V4.1 部署说明](../../examples/models/deepseekv4.1/README.md)。
+`deploy_format=legacy` 输出 AMCT 既有部署格式；tensorwise 量化导出输出 vLLM-Ascend ModelSlim 兼容的量化权重和描述文件。适配器 `mode=dequantize` 的 BF16 纯反量化输出解码后的浮点权重和 BF16 专用校验报告，不生成 `quant_model_description.json`；空 `quant_layers` 的 MXFP4 通用反量化仍会写出 `model_quant_type=FLOAT` 的描述文件（供后续 HiF4-E6M0 识别中间态）。DeepSeek V4.1 的 A3/Ascend 950 输入要求、完整命令及产物说明请参见 [DeepSeek V4.1 部署说明](../../examples/models/deepseekv4.1/README.md)。
 
 ## 参数说明
 
@@ -293,8 +311,12 @@ python -m amct_pytorch.deploy \
 
 | 参数 | 默认值 | 含义 |
 | ------ | ------ | ------ |
-| `--deploy_platform` | `None` | 目标部署硬件。DeepSeek V4.1 必填，支持 `A3` 和 `ascend950`（`ascend950` 上 `--quant_dtype` 取 `mxfp` 保留源位宽、取 `hifp` 将注意力 Linear 重编码为 HiFloat8）；其他模型由对应适配器决定是否使用。 |
-| `--quant_layers_config` | `None` | `deploy --granularity tensor` 必填。指定直转量化或 BF16 纯反量化的 JSON 配置文件。 |
+| `--deploy_platform` | `None` | 目标部署硬件。DeepSeek V4.1 必填，支持 `A3` 和 `ascend950`（DeepSeek 上 `--quant_dtype hifp` 将注意力 Linear 重编码为 HiFloat8 W8A8，不是 HiF4）。`ascend950` 上 `--quant_dtype mxfp` 适用于 Kimi-K3 等模型。HiF4（`quant_layers_config` 指定 `hifp` W4A4）走通用 tensorwise 路径（如 `qwen3_5`）。其他模型由对应适配器决定是否使用。 |
+| `--quant_layers_config` | `None` | `deploy --granularity tensor` 必填。指定直转量化或 BF16 纯反量化的 JSON 配置文件；空 `quant_layers` 表示 MXFP4 等通用反量化。 |
+| `--hif4_scale_format` | `e6m2` | HiF4（`hifp` W4）L1 scale 格式：`e6m2` 从 BF16 推导；`e6m0` 使用原始 MXFP4 E8M0 scale（写入 `quantization_config.hif4_scale_format`）。 |
+| `--allow_quantized_source` | 默认关闭 | 允许从已量化 checkpoint（如 MXFP4/FP8，或上一步带 `quant_model_description.json` 的 BF16 中间态）做 tensorwise 反量化或转码。两步 MXFP4→BF16→HiF4-E6M0 时**两步都需要**。 |
+| `--keep_mxfp_scales` | 默认关闭 | MXFP4→BF16 时保留原始 E8M0 `weight_scale`，供后续 HiF4-E6M0 使用。 |
+
 
 ### PPL 评估参数
 

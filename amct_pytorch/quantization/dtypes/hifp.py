@@ -7,7 +7,7 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-
+#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -22,9 +22,11 @@ from torch import Tensor
 
 from amct_pytorch.quantization.dtypes import DTYPE_REGISTRY
 from amct_pytorch.quantization.dtypes.hifp_impl import (
+    HIF4_SCALE_FORMAT_E6M2,
+    format_from_scale_mbits,
     hifloat8_fake_quant,
     hifloat4_fake_quant,
-    hif4_pack,
+    scale_mbits_from_format,
 )
 
 
@@ -36,6 +38,11 @@ class QuantDequantHifp(torch.nn.Module):
         self.is_act = is_act
         self.is_observe = False
         self._deploy_mod = False
+        # Optional trailing args from WeightQuantizer / quant_payload:
+        # (block_size_col, scale_dtype, hif4_scale_format)
+        hif4_scale_format = args[2] if len(args) >= 3 else HIF4_SCALE_FORMAT_E6M2
+        self.scale_mbits = scale_mbits_from_format(hif4_scale_format)
+        self.hif4_scale_format = format_from_scale_mbits(self.scale_mbits)
 
     def fake_quant(self, x: Tensor, v: Tensor = 0.0) -> Tensor:
         if self.bits == 8:
@@ -47,7 +54,9 @@ class QuantDequantHifp(torch.nn.Module):
                 if x.dtype in (torch.float16, torch.bfloat16)
                 else torch.bfloat16
             )
-            dq = hifloat4_fake_quant(x.to(quant_dtype)).to(x.dtype)
+            dq = hifloat4_fake_quant(
+                x.to(quant_dtype), scale_mbits=self.scale_mbits
+            ).to(x.dtype)
             return dq.detach() + (x - x.detach())
         else:
             raise ValueError(f"HiFloat {self.bits}-bit not supported.")
@@ -70,7 +79,17 @@ class QuantDequantHifp(torch.nn.Module):
 
     def deploy(self, x: Tensor, qdim: int = -1, v: Tensor | float = 0.0):
         if self.bits == 4:
+            if self.scale_mbits == 0:
+                raise NotImplementedError(
+                    "HiF4 E6M0 deploy requires original MXFP4 E8M0 scales; "
+                    "use tensorwise deploy with --hif4_scale_format e6m0 "
+                    "(see amct_pytorch.quantization.dtypes.hifx4_convert)."
+                )
+            from amct_pytorch.quantization.dtypes.hifp_impl import hif4_pack
+
+            # Quantize in fp32 (same as pre-pack_bf16 path); avoid truncating
+            # rare fp32 Linear weights to bf16 before hif4_pack.
             mat = x.reshape(-1, x.shape[-1]).to(torch.float32)
-            scale, value = hif4_pack(mat)
+            scale, value = hif4_pack(mat, scale_mbits=self.scale_mbits)
             return value.contiguous().cpu(), scale.contiguous().cpu()
         raise NotImplementedError(f"HiFloat-{self.bits} deploy is not supported yet.")

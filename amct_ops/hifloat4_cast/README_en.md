@@ -17,13 +17,14 @@ Only FP16/BF16 inputs are accepted (FP32 is out of scope and raises `RuntimeErro
 
 ## Interface Description
 
-### hifloat4_fake_quant(x: Tensor, qdim: int = -1) -> Tensor
+### hifloat4_fake_quant(x: Tensor, qdim: int = -1, scale_mbits: int = 2) -> Tensor
 
 Blocks the FP16/BF16 tensor along `qdim`, with one shared scale per 64 elements, and performs a single FP → HiF4 → FP fake-quant simulation.
 
 Parameters:
 - `x`: Input tensor on an NPU device, dtype is `torch.float16` or `torch.bfloat16`, any non-empty shape
 - `qdim`: Block dimension, default `-1` (the last dimension)
+- `scale_mbits`: L1 scale format — `2`=E6M2 (default), `0`=E6M0
 
 Returns:
 - Tensor with the same shape and dtype, containing HiFloat4 quantization error
@@ -31,13 +32,15 @@ Returns:
 Exceptions:
 - `RuntimeError`: dtype is not float16 / bfloat16, or input tensor is not on an NPU device
 - `RuntimeError`: the `qdim` length is not a multiple of 64
+- `RuntimeError`: `scale_mbits` is not `2` or `0`
 
 Example:
 ```python
 from amct_ops.hifloat4_cast import hifloat4_fake_quant
-y = hifloat4_fake_quant(x)                      # blocks along the last dim
-y = hifloat4_fake_quant(w, qdim=1)              # Linear weight [out, in] along in
-y = torch.ops.amct.hifloat4_fake_quant(x, -1)   # equivalent torch.ops call
+y = hifloat4_fake_quant(x)                         # blocks along the last dim, E6M2
+y = hifloat4_fake_quant(w, qdim=1)                 # Linear weight [out, in] along in
+y = hifloat4_fake_quant(x, scale_mbits=0)          # E6M0 L1 scale
+y = torch.ops.amct.hifloat4_fake_quant(x, -1, 2)   # equivalent torch.ops call
 ```
 
 The host moves `qdim` to the last axis; its length must be a multiple of 64 (otherwise the op raises). It then zero-pads to a multiple of 512 (zeros don't affect the block max), calls the kernel, and slices back to the original length, restoring the dimension order.

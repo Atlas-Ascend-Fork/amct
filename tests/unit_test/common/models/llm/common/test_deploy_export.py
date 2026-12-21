@@ -588,7 +588,7 @@ def test_quant_payload_basic():
     # scale_dtype="e8m0"; the fp32 default would raise).
     assert captured["bits"] == 8
     assert captured["is_act"] is False
-    assert captured["extra"] == (1, "e8m0")
+    assert captured["extra"] == (1, "e8m0", "e6m2")
 
 
 def test_quant_payload_skips_none_extras():
@@ -690,4 +690,175 @@ def test_convert_state_dict_mxfp8_bad_scale_tiling_raises():
     with pytest.raises(ValueError, match="does not tile"):
         convert_state_dict(
             w8, "mod.weight", "mod.weight_scale", weight_map, "", loaded_files, 32
+        )
+
+
+def test_generate_quant_config_writes_hif4_scale_format():
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        generate_quant_config,
+    )
+
+    cfg = generate_quant_config(None, [], hif4_scale_format="e6m0")
+    assert cfg["hif4_scale_format"] == "e6m0"
+    cfg_default = generate_quant_config(None, [])
+    assert "hif4_scale_format" not in cfg_default
+
+
+def test_read_hif4_scale_mbits_defaults_and_reads_config(tmp_path):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        read_hif4_scale_mbits,
+    )
+    from amct_pytorch.quantization.dtypes.hifp_impl import E6M0_MBITS, E6M2_MBITS
+
+    assert read_hif4_scale_mbits(tmp_path) == E6M2_MBITS
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        '{"quantization_config": {"hif4_scale_format": "e6m0"}}', encoding="utf-8"
+    )
+    assert read_hif4_scale_mbits(tmp_path) == E6M0_MBITS
+
+
+def test_convert_state_dict_hif4_e6m0_reads_config_format(tmp_path):
+    """HiF4 packed with E6M0 must unpack using quantization_config.hif4_scale_format."""
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        convert_state_dict,
+    )
+    from amct_pytorch.quantization.dtypes.hifp_impl import (
+        E6M0_MBITS,
+        hif4_pack,
+        hif4_unpack,
+    )
+
+    torch.manual_seed(29)
+    bf16 = torch.randn(2, 64, dtype=torch.bfloat16)
+    scale, value = hif4_pack(bf16, scale_mbits=E6M0_MBITS)
+    expected = hif4_unpack(scale, value, scale_mbits=E6M0_MBITS)
+
+    (tmp_path / "config.json").write_text(
+        '{"quantization_config": {"hif4_scale_format": "e6m0"}}', encoding="utf-8"
+    )
+    loaded_files = {"shard.safetensors": {"mod.scale": scale}}
+    weight_map = {"mod.scale": "shard.safetensors"}
+    out = convert_state_dict(
+        value, "mod.weight", "mod.scale", weight_map, str(tmp_path), loaded_files, 64
+    )
+    assert torch.equal(out.float(), expected.float())
+
+
+def test_read_hif4_scale_mbits_rejects_non_object_config(tmp_path):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        read_hif4_scale_mbits,
+    )
+    from amct_pytorch.quantization.dtypes.hifp_impl import E6M2_MBITS
+
+    (tmp_path / "config.json").write_text("[]", encoding="utf-8")
+    assert read_hif4_scale_mbits(tmp_path) == E6M2_MBITS
+    (tmp_path / "config.json").write_text(
+        '{"quantization_config": []}', encoding="utf-8"
+    )
+    assert read_hif4_scale_mbits(tmp_path) == E6M2_MBITS
+
+
+def test_generate_tensor_quant_config_hifp_w4_defaults_e6m2():
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        generate_tensor_quant_config,
+    )
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        DeploySelection,
+        QuantLayerRule,
+        QuantSpec,
+        build_tensor_deploy_plan,
+    )
+
+    plan = build_tensor_deploy_plan(
+        {"m.weight": "a.safetensors"},
+        DeploySelection((QuantLayerRule("m", QuantSpec("hifp", 4, 4)),), ()),
+    )
+    cfg = generate_tensor_quant_config(plan)
+    assert cfg["hif4_scale_format"] == "e6m2"
+    assert cfg["model_quant_type"] == "W4A4_HIFP4"
+    assert cfg["group_size"] == 64
+    assert "quant_method" not in cfg
+    assert "format" not in cfg
+    assert "config_groups" not in cfg
+    cfg0 = generate_tensor_quant_config(plan, hif4_scale_format="e6m0")
+    assert cfg0["hif4_scale_format"] == "e6m0"
+    plan_int = build_tensor_deploy_plan(
+        {"m.weight": "a.safetensors"},
+        DeploySelection((QuantLayerRule("m", QuantSpec("int", 8, 8)),), ()),
+    )
+    cfg_int = generate_tensor_quant_config(plan_int, hif4_scale_format="e6m0")
+    assert "hif4_scale_format" not in cfg_int
+    assert cfg_int["format"] == "int-quantized"
+
+
+def test_convert_state_dict_decodes_official_mxfp4():
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        convert_state_dict,
+    )
+    from amct_pytorch.quantization.dtypes.hifx4_convert import decode_mxfp4_to_bf16
+
+    rows, k = 2, 64
+    packed = torch.randint(0, 256, (rows, k // 2), dtype=torch.uint8)
+    e8 = torch.full((rows, k // 32), 127, dtype=torch.uint8)
+    expected = decode_mxfp4_to_bf16(packed, e8)
+    loaded_files = {"shard.safetensors": {"mod.weight_scale": e8}}
+    weight_map = {"mod.weight_scale": "shard.safetensors"}
+    out = convert_state_dict(
+        packed,
+        "mod.weight",
+        "mod.weight_scale",
+        weight_map,
+        "",
+        loaded_files,
+        32,
+    )
+    assert torch.equal(out, expected)
+
+
+def test_adapt_payload_hif4_validates_weight_and_scale():
+    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+        adapt_payload,
+    )
+
+    w = torch.zeros(2, 32, dtype=torch.uint8)  # 64 logical cols
+    scale = torch.zeros(2, 1, 4, dtype=torch.uint8)
+    ok = adapt_payload(
+        "m.weight",
+        {"m.weight": w, "m.scale": scale},
+        quant_dtype="hifp",
+        weight_bits=4,
+        activation_bits=4,
+    )
+    assert set(ok) == {"m.weight", "m.scale"}
+
+    with pytest.raises(ValueError, match="only weight and scale"):
+        adapt_payload(
+            "m.weight",
+            {"m.weight": w, "m.scale": scale, "m.extra": scale},
+            quant_dtype="hifp",
+            weight_bits=4,
+            activation_bits=4,
+        )
+    with pytest.raises(ValueError, match="UINT8 packed weight"):
+        adapt_payload(
+            "m.weight",
+            {
+                "m.weight": torch.zeros(2, 32, dtype=torch.int8),
+                "m.scale": scale,
+            },
+            quant_dtype="hifp",
+            weight_bits=4,
+            activation_bits=4,
+        )
+    with pytest.raises(ValueError, match="UINT8 scale shape"):
+        adapt_payload(
+            "m.weight",
+            {
+                "m.weight": w,
+                "m.scale": torch.zeros(2, 1, dtype=torch.uint8),
+            },
+            quant_dtype="hifp",
+            weight_bits=4,
+            activation_bits=4,
         )

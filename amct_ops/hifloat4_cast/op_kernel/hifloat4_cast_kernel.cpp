@@ -17,18 +17,21 @@
 /*
  * HiFloat4 (hifx4) FP -> HiF4 -> FP fake-quant kernel, hand-written AscendC.
  *
- * Per 64-element block: scale_factor = round_E6M2(bf16(max/7)) clamped to [2^-48, 49152];
- * per-8 / per-4 micro exponents in {1, 2}; S1P2 in-group codes with round-half-up.
- * BATCH = 512 per iteration; the host pads N to a multiple of 512, so the in-kernel tail
- * path is dead code kept only as a safety net. Non-finite handling is bit-identical to
- * the HiFloat4 numpy golden: NaN/+-Inf elements are masked to 0 for the block max, and a
- * block containing any non-finite element dequantizes to NaN as a whole.
+ * Per 64-element block: scale_factor = round_E6MX(bf16(max/7)) clamped to [2^-48, 49152]
+ * (E6M2) or further to [2^-48, 2^15] after power-of-two round (E6M0); per-8 / per-4 micro
+ * exponents in {1, 2}; S1P2 in-group codes with round-half-up.
+ * Template param E6MX selects L1 scale mantissa bits: 2=E6M2 (default), 0=E6M0 (pure
+ * power-of-two). BATCH = 512 per iteration; the host pads N to a multiple of 512, so the
+ * in-kernel tail path is dead code kept only as a safety net. Non-finite handling is
+ * bit-identical to the HiFloat4 numpy golden: NaN/+-Inf elements are masked to 0 for the
+ * block max, and a block containing any non-finite element dequantizes to NaN as a whole.
  *
  * The compute is split into small stage methods (LoadInput / PrepareSignAbs /
- * HandleNonFinite / ReduceBlockMax / PoisonBlock / RoundScaleE6M2 / ComputeExp1 /
+ * HandleNonFinite / ReduceBlockMax / PoisonBlock / RoundScaleE6MX / ComputeExp1 /
  * Exp2PartMax / Exp2Select / ComputeMantissa / Reconstruct / StoreOutput) driven by
- * Compute(). The host launchers (run_hifx_kernel / run_hifx_kernel_bf16) are `extern "C"`.
- * Kernel body guarded by __DAV_C220_VEC__ (Ascend A2/A3, dav-2201); validate on the NPU.
+ * Compute(). Host launchers: run_hifx_kernel / run_hifx_kernel_bf16 (E6M2) and
+ * run_hifx_kernel_e6m0 / run_hifx_kernel_bf16_e6m0 (E6M0). Kernel body guarded by
+ * __DAV_C220_VEC__ (Ascend A2/A3, dav-2201); validate on the NPU.
  */
 #include "tensorutils.h"
 
@@ -155,7 +158,7 @@ public:
         HandleNonFinite();
         ReduceBlockMax();
         PoisonBlock();
-        RoundScaleE6M2();
+        RoundScaleE6MX();
         ComputeExp1();
         Exp2PartMax();
         Exp2Select();
@@ -298,8 +301,8 @@ public:
         pipe_barrier(PIPE_V);
     }
 
-    aifunc void RoundScaleE6M2() {
-        // convert scale factor to e6m2
+    aifunc void RoundScaleE6MX() {
+        // Round L1 scale to E6MX: E6M2 (mantissa ulp 0.25), E6M1 (0.5), or E6M0 (pure 2^e).
         vand((__ubuf__ uint16_t *)sfexpbuf.ptr(), (__ubuf__ uint16_t *)expmask.ptr(),
             (__ubuf__ uint16_t *)exp0buf.ptr(), BATCH / SEG_ELEMS, 1, 1, 1, VEC_REP_ELEMS, 0, VEC_REP_ELEMS);
         pipe_barrier(PIPE_V);
@@ -308,6 +311,7 @@ public:
         } else if constexpr (E6MX == 1) {
             vmuls(sfexpbuf.ptr(), sfexpbuf.ptr(), 0.5f, BATCH / SEG_ELEMS, 1, 1, VEC_REP_ELEMS, VEC_REP_ELEMS);
         } else {
+            // E6M0: leave sfexpbuf as 2^e (no mantissa ulp shrink).
         }
         pipe_barrier(PIPE_V);
         vdiv(exp0buf.ptr(), exp0buf.ptr(), sfexpbuf.ptr(), BATCH / SEG_ELEMS, 1, 1, 1, VEC_REP_ELEMS, VEC_REP_ELEMS,
@@ -318,6 +322,16 @@ public:
         vmul(exp0buf.ptr(), exp0buf.ptr(), sfexpbuf.ptr(), BATCH / SEG_ELEMS, 1, 1, 1, VEC_REP_ELEMS, VEC_REP_ELEMS,
             VEC_REP_ELEMS);
         pipe_barrier(PIPE_V);
+        if constexpr (E6MX == 0) {
+            // Match Python: e clamped to [-48, 15] after round-to-nearest pow2, so max is
+            // 2^15. Without this, 1.5*2^15 (49152) would round to 2^16.
+            vmins(exp0buf.ptr(), exp0buf.ptr(), 32768.0f, BATCH / SEG_ELEMS, 1, 1, VEC_REP_ELEMS, VEC_REP_ELEMS);
+            pipe_barrier(PIPE_V);
+            uint32_t twopowneg48_int = 0x27800000;
+            float twopowneg48 = *(float *)&twopowneg48_int;
+            vmaxs(exp0buf.ptr(), exp0buf.ptr(), twopowneg48, BATCH / SEG_ELEMS, 1, 1, VEC_REP_ELEMS, VEC_REP_ELEMS);
+            pipe_barrier(PIPE_V);
+        }
     }
 
     aifunc void ComputeExp1() {
@@ -547,6 +561,26 @@ extern "C" __global__ __aicore__ void hifx_kernel_bf16(GM_ADDR xmtx, GM_ADDR out
     }
 }
 
+extern "C" __global__ __aicore__ void hifx_kernel_e6m0(GM_ADDR xmtx, GM_ADDR out, int M, int N, int mant_bit) {
+    if ASCEND_IS_AIV {
+#ifdef __DAV_C220_VEC__
+        Hifv14Kernel<float, 0> vec;
+        vec.Init(xmtx, out, M, N, mant_bit);
+        vec.Process();
+#endif
+    }
+}
+
+extern "C" __global__ __aicore__ void hifx_kernel_bf16_e6m0(GM_ADDR xmtx, GM_ADDR out, int M, int N, int mant_bit) {
+    if ASCEND_IS_AIV {
+#ifdef __DAV_C220_VEC__
+        Hifv14Kernel<bfloat16_t, 0> vec;
+        vec.Init(xmtx, out, M, N, mant_bit);
+        vec.Process();
+#endif
+    }
+}
+
 extern "C" void run_hifx_kernel(
     uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit) {
     hifx_kernel<<<40, nullptr, stream>>>(xmtx, out, M, N, mant_bit);
@@ -555,4 +589,14 @@ extern "C" void run_hifx_kernel(
 extern "C" void run_hifx_kernel_bf16(
     uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit) {
     hifx_kernel_bf16<<<40, nullptr, stream>>>(xmtx, out, M, N, mant_bit);
+}
+
+extern "C" void run_hifx_kernel_e6m0(
+    uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit) {
+    hifx_kernel_e6m0<<<40, nullptr, stream>>>(xmtx, out, M, N, mant_bit);
+}
+
+extern "C" void run_hifx_kernel_bf16_e6m0(
+    uint32_t blockDim, void *stream, uint8_t *xmtx, uint8_t *out, int M, int N, int mant_bit) {
+    hifx_kernel_bf16_e6m0<<<40, nullptr, stream>>>(xmtx, out, M, N, mant_bit);
 }

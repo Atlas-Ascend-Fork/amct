@@ -14,6 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+import json
+from pathlib import Path
+
 import torch
 from loguru import logger
 from safetensors.torch import load_file
@@ -25,6 +28,11 @@ from amct_pytorch.common.models.llm.common.weight_path_validation import (
     resolve_safetensors_path,
 )
 from amct_pytorch.quantization.dtypes.fp_impl import weight_dequant
+from amct_pytorch.quantization.dtypes.hifp_impl import (
+    E6M2_MBITS,
+    HIF4_SCALE_FORMAT_E6M2,
+    scale_mbits_from_format,
+)
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
 from .schemes import QuantSchemeKey, get_quant_scheme
@@ -78,10 +86,20 @@ def _default_bits_scheme():
 
 
 def generate_quant_config(
-    cache_scheme, ignores, is_mx=False, bits_scheme=None, *, linear_bits=None
+    cache_scheme,
+    ignores,
+    is_mx=False,
+    bits_scheme=None,
+    *,
+    linear_bits=None,
+    hif4_scale_format=None,
 ):
     """
     Generate a quantization configuration dictionary based on the specified parameters.
+
+    When ``hif4_scale_format`` is set (``e6m2`` / ``e6m0``), it is written to
+    ``quantization_config.hif4_scale_format`` so later unpack can tell E6M2
+    apart from E6M0 HiF4 checkpoints.
     """
     if bits_scheme is None:
         bits_scheme = _default_bits_scheme()
@@ -124,10 +142,30 @@ def generate_quant_config(
         quant_config.update(cache_scheme)
     if is_mx:
         quant_config["weight_block_size"] = [1, 32]
+    if hif4_scale_format is not None:
+        # Validate early so bad CLI values fail before writing a checkpoint.
+        scale_mbits_from_format(hif4_scale_format)
+        quant_config["hif4_scale_format"] = hif4_scale_format
     return quant_config
 
 
-def generate_tensor_quant_config(plan, cache_scheme=None):
+def read_hif4_scale_mbits(model_dir) -> int:
+    """Read ``hif4_scale_format`` from ``config.json``; default E6M2 for old ckpts."""
+    config_path = Path(model_dir) / "config.json"
+    if not config_path.is_file():
+        return E6M2_MBITS
+    with open(config_path, encoding="utf-8") as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        return E6M2_MBITS
+    quant_config = config.get("quantization_config") or {}
+    if not isinstance(quant_config, dict):
+        return E6M2_MBITS
+    fmt = quant_config.get("hif4_scale_format", HIF4_SCALE_FORMAT_E6M2)
+    return scale_mbits_from_format(fmt)
+
+
+def generate_tensor_quant_config(plan, cache_scheme=None, hif4_scale_format=None):
     """Describe the actual tensor plan without model-specific selection methods.
 
     User ignore rules and all other unselected weight modules must be FLOAT
@@ -149,11 +187,26 @@ def generate_tensor_quant_config(plan, cache_scheme=None):
             "Tensor quantization config requires one quantization scheme per model"
         )
     scheme = get_quant_scheme(next(iter(keys)))
+    if scheme.quant_dtype == "hifp" and scheme.weight_bits == 4:
+        # Lean HiF4 config: do not reuse the INT8 compressed-tensors template
+        # (format/quant_method/config_groups disagree with W4A4_HIFP4 weights).
+        if hif4_scale_format is None:
+            hif4_scale_format = "e6m2"
+        scale_mbits_from_format(hif4_scale_format)
+        quant_config = {
+            "ignore": ignores,
+            **scheme.globals_dict(),
+            "hif4_scale_format": hif4_scale_format,
+        }
+        if cache_scheme is not None:
+            quant_config.update(cache_scheme)
+        return quant_config
     return generate_quant_config(
         cache_scheme,
         ignores,
         is_mx=scheme.quant_dtype == "mxfp",
         bits_scheme=_default_bits_scheme(),
+        hif4_scale_format=None,
     )
 
 
@@ -284,7 +337,7 @@ def convert_state_dict(
             safetensors_files,
         )[0]
 
-        # HiF4
+        # HiF4 (L1 scale format from quantization_config.hif4_scale_format)
         if (
             weight.dtype == torch.uint8
             and scale_inv.dtype == torch.uint8
@@ -293,12 +346,34 @@ def convert_state_dict(
         ):
             from amct_pytorch.quantization.dtypes.hifp_impl import hif4_unpack
 
-            weight = hif4_unpack(scale_inv, weight)
+            weight = hif4_unpack(
+                scale_inv, weight, scale_mbits=read_hif4_scale_mbits(model_dir)
+            )
 
-        # MXFP4 (E2M1 packed into int8, E8M0 block scale)
+        # Official MXFP4: packed E2M1 (int8/uint8) + 2-D E8M0 scale
+        # (scale_last * 32 == packed_last * 2).
+        elif (
+            weight.dtype in (torch.int8, torch.uint8)
+            and scale_inv.ndim == 2
+            and scale_inv.dtype in (torch.uint8, torch.int8)
+            and weight.ndim == 2
+            and weight.shape[0] == scale_inv.shape[0]
+            and scale_inv.shape[-1] * 32 == weight.shape[-1] * 2
+        ):
+            from amct_pytorch.quantization.dtypes.hifx4_convert import (
+                decode_mxfp4_to_bf16,
+            )
+
+            weight = decode_mxfp4_to_bf16(weight, scale_inv)
+
+        # Legacy packed MX path (int8 weight + floating / other block scale).
         elif weight.dtype == torch.int8:
             weight = weight_dequant(
-                weight, scale_inv, block_size=block_size, is_mx=True, is_packed=True
+                weight,
+                scale_inv,
+                block_size=block_size,
+                is_mx=True,
+                is_packed=True,
             )
 
         # MXFP8 (FP8 weight, E8M0 block scale). An integer scale marks MX; the last-dim
@@ -330,9 +405,17 @@ def convert_state_dict(
 
 
 def quant_payload(
-    quant_cls, weight_name, weight, bit, block_size_col=128, scale_dtype="fp32"
+    quant_cls,
+    weight_name,
+    weight,
+    bit,
+    block_size_col=128,
+    scale_dtype="fp32",
+    hif4_scale_format="e6m2",
 ):
-    quant_obj = quant_cls(int(bit), False, block_size_col, scale_dtype)
+    quant_obj = quant_cls(
+        int(bit), False, block_size_col, scale_dtype, hif4_scale_format
+    )
     payload = quant_obj.export_deploy(weight)
     tensors = {weight_name: payload["qweight"]}
     for extra_name, extra_tensor in payload.items():
@@ -354,19 +437,52 @@ def adapt_payload(
     if not weight_name.endswith(".weight"):
         raise ValueError(f"Deployment payload requires a .weight key: {weight_name}")
     prefix = weight_name.removesuffix(".weight")
+    scheme = get_quant_scheme(QuantSchemeKey(quant_dtype, weight_bits, activation_bits))
+    if scheme.quant_dtype == "hifp" and scheme.weight_bits == 4:
+        scale_name = prefix + ".scale"
+        if set(payload) != {weight_name, scale_name}:
+            raise ValueError(
+                f"Deployment HiF4 payload for {weight_name} must contain only "
+                "weight and scale"
+            )
+        weight = payload[weight_name]
+        scale = payload[scale_name]
+        if (
+            weight.dtype != torch.uint8
+            or weight.ndim != 2
+            or weight.numel() == 0
+            or weight.shape[1] % (scheme.group_size // 2) != 0
+        ):
+            raise ValueError(
+                f"Deployment {scheme.model_quant_type} payload {weight_name} requires a "
+                f"nonempty 2-D UINT8 packed weight with last dim divisible by "
+                f"{scheme.group_size // 2}; got {weight.dtype} shape {tuple(weight.shape)}"
+            )
+        groups = weight.shape[1] * 2 // scheme.group_size
+        expected_scale = (weight.shape[0], groups, 4)
+        if (
+            scale.dtype != torch.uint8
+            or scale.ndim != 3
+            or scale.shape != expected_scale
+        ):
+            raise ValueError(
+                f"Deployment {scheme.model_quant_type} payload {weight_name} requires "
+                f"UINT8 scale shape {list(expected_scale)}; got {scale.dtype} "
+                f"shape {tuple(scale.shape)}"
+            )
+        return dict(payload)
+    if scheme.quant_dtype == "hifp":
+        raise ValueError(
+            "Shared payload adapter does not support hifp W8; "
+            "use the adapter-specific HiFloat8 exporter"
+        )
     scale_name = prefix + ".weight_scale"
     if set(payload) != {weight_name, scale_name}:
         raise ValueError(
             f"Deployment payload for {weight_name} must contain only weight and weight_scale"
         )
-    scheme = get_quant_scheme(QuantSchemeKey(quant_dtype, weight_bits, activation_bits))
     weight = payload[weight_name]
     scale = payload[scale_name]
-    if scheme.quant_dtype == "hifp":
-        raise ValueError(
-            "Shared payload adapter does not support hifp; "
-            "use the adapter-specific HiFloat8 exporter"
-        )
     if scheme.quant_dtype == "mxfp":
         weight_dtype = torch.uint8 if scheme.weight_bits == 4 else torch.float8_e4m3fn
         # MXFP4 stores two E2M1 values per byte along the input dimension.
