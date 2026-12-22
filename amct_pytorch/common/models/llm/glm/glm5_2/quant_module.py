@@ -48,6 +48,8 @@ class QuantGlmMoeDsaAttention(nn.Module):
         ensure_bit_policy(args)
         self.enable_attn_linear = "attn-linear" in args.quant_target
         self.enable_attn_cache = "attn-cache" in args.quant_target
+        self.q_input_transform = None
+        self.o_output_transform = None
         use_quant = self.enable_attn_linear or self.enable_attn_cache
 
         self._copy_attn_dimensions(attn_module)
@@ -81,10 +83,13 @@ class QuantGlmMoeDsaAttention(nn.Module):
         q_resid = self.q_a_layernorm(
             self.q_a_proj(hidden_states, structure_transform=None)
         )
+        q_resid_orig = q_resid
         if self.enable_attn_linear and self.q_input_transform is not None:
             q_resid = self.q_input_transform(q_resid)
         q_resid = self.q_b_proj_afq(q_resid)
-        query_states = self.q_b_proj(q_resid, structure_transform=None)
+        query_states = self.q_b_proj(
+            q_resid, structure_transform=self.q_input_transform
+        )
         query_states = query_states.view(
             batch_size, seq_length, -1, self.qk_head_dim
         ).transpose(1, 2)
@@ -126,7 +131,11 @@ class QuantGlmMoeDsaAttention(nn.Module):
                 attention_mask[:, 0, :, :] if attention_mask is not None else None
             )
             topk_indices = self.indexer(
-                hidden_states, q_resid, position_embeddings, indexer_mask, position_ids
+                hidden_states,
+                q_resid_orig,
+                position_embeddings,
+                indexer_mask,
+                position_ids,
             )
         else:
             topk_indices = prev_topk_indices
@@ -164,7 +173,9 @@ class QuantGlmMoeDsaAttention(nn.Module):
         if self.enable_attn_linear and self.o_output_transform is not None:
             attn_output = self.o_output_transform(attn_output)
         attn_output = self.o_proj_afq(attn_output)
-        attn_output = self.o_proj(attn_output, structure_transform=None)
+        attn_output = self.o_proj(
+            attn_output, structure_transform=self.o_output_transform
+        )
         return attn_output, None, topk_indices
 
     def _build_cache_quantizers(self, args):

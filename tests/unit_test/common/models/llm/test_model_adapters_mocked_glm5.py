@@ -823,6 +823,50 @@ class TestQuantGlmMoeDsaAttention:
         assert out.shape == (2, 4, 64)
         assert topk is fake_topk
 
+    def test_forward_pairs_input_and_output_transforms(self, monkeypatch):
+        """q_b_proj/o_proj receive the same transform applied to activations."""
+        _register_dtype_once()
+        self._patch_structure_transforms(monkeypatch)
+        self._mock_rotary_and_attention(monkeypatch)
+
+        args = _make_quant_args(quant_target=["attn-linear"])
+        attn_module = _make_mock_attn_module(with_indexer=True)
+        quant_attn = QuantGlmMoeDsaAttention(args, attn_module)
+
+        q_input_transform = MagicMock(side_effect=lambda x, inv_t=False, name=None: x)
+        o_output_transform = MagicMock(side_effect=lambda x, inv_t=False, name=None: x)
+        quant_attn.q_input_transform = q_input_transform
+        quant_attn.o_output_transform = o_output_transform
+
+        recorded = {}
+
+        class _RecordingProjection(nn.Module):
+            def __init__(self, module, key, sink):
+                super().__init__()
+                self.module = module
+                self.key = key
+                self.sink = sink
+
+            def forward(self, x, structure_transform=None):
+                self.sink[self.key] = structure_transform
+                return self.module(x, structure_transform=structure_transform)
+
+        quant_attn.q_b_proj = _RecordingProjection(
+            quant_attn.q_b_proj, "q_b_proj", recorded
+        )
+        quant_attn.o_proj = _RecordingProjection(quant_attn.o_proj, "o_proj", recorded)
+        quant_attn.indexer.forward = MagicMock(
+            return_value=torch.zeros(2, 4, 2, dtype=torch.long)
+        )
+
+        hidden = torch.randn(2, 4, 64)
+        pos_emb = (torch.randn(2, 4, 16), torch.randn(2, 4, 16))
+        mask = torch.zeros(2, 1, 4, 4)
+        quant_attn.forward(hidden, pos_emb, attention_mask=mask)
+
+        assert recorded["q_b_proj"] is q_input_transform
+        assert recorded["o_proj"] is o_output_transform
+
     def test_forward_shared_layer(self, monkeypatch):
         """forward without indexer uses prev_topk_indices."""
         _register_dtype_once()
@@ -1373,3 +1417,108 @@ def test_glm_deploy_activation_bits_follow_policy_without_cli_defaults(
         assert target not in ignored
         assert bits[target] == (weight_bits, 8)
         assert groups[target]["input_activations"]["num_bits"] == 8
+
+
+def _make_no_quant_args(quant_target=("attn-linear",)):
+    """attn-linear args with all projections at 16 bits (quantization bypassed)."""
+    bits = {"w_bits": 16, "a_bits": 16}
+    cfg = {
+        "w_bits": 16,
+        "a_bits": 16,
+        "attn-linear": {
+            "q_a_proj": dict(bits),
+            "q_b_proj": dict(bits),
+            "kv_a_proj_with_mqa": dict(bits),
+            "o_proj": dict(bits),
+            "wq_b": dict(bits),
+            "wk": dict(bits),
+        },
+    }
+    return SimpleNamespace(
+        quant_target=list(quant_target),
+        bit_policy=BitPolicy(cfg),
+        algos=[],
+        device="cpu",
+        w_bits=16,
+        a_bits=16,
+        quant_dtype="int",
+        k_size=128,
+    )
+
+
+class _ScalingTransform:
+    """Non-identity transform: activation * scale, weight / scale on inverse."""
+
+    def __init__(self, scale):
+        self.scale = scale
+
+    def __call__(self, tensor, inv_t=False, name=None):
+        return tensor / self.scale if inv_t else tensor * self.scale
+
+
+def _run_glm_attn_forward(quant_attn, topk_width=2):
+    hidden = torch.randn(2, 4, 64)
+    pos_emb = (torch.randn(2, 4, 16), torch.randn(2, 4, 16))
+    mask = torch.zeros(2, 1, 4, 4)
+    quant_attn.indexer.forward = MagicMock(
+        return_value=torch.zeros(2, 4, topk_width, dtype=torch.long)
+    )
+    out, _, _ = quant_attn.forward(hidden, pos_emb, attention_mask=mask)
+    return out
+
+
+def test_forward_passes_untransformed_q_resid_to_indexer(monkeypatch):
+    """indexer receives q_a_layernorm output before the structure transform."""
+    _register_dtype_once()
+    TestQuantGlmMoeDsaAttention._patch_structure_transforms(monkeypatch)
+    TestQuantGlmMoeDsaAttention._mock_rotary_and_attention(monkeypatch)
+
+    quant_attn = QuantGlmMoeDsaAttention(
+        _make_quant_args(quant_target=["attn-linear"]),
+        _make_mock_attn_module(with_indexer=True),
+    )
+    quant_attn.q_input_transform = _ScalingTransform(2.0)
+    quant_attn.o_output_transform = _ScalingTransform(2.0)
+
+    layernorm_out = {}
+    quant_attn.q_a_layernorm.register_forward_hook(
+        lambda module, args, output: layernorm_out.__setitem__("v", output)
+    )
+
+    _run_glm_attn_forward(quant_attn)
+
+    indexer_qr = quant_attn.indexer.forward.call_args[0][1]
+    assert indexer_qr is layernorm_out["v"]
+
+
+def test_forward_no_quant_equivalence_under_non_identity_transform(monkeypatch):
+    """With quantization disabled, a non-identity transform cancels out."""
+    _register_dtype_once()
+    TestQuantGlmMoeDsaAttention._patch_structure_transforms(monkeypatch)
+    TestQuantGlmMoeDsaAttention._mock_rotary_and_attention(monkeypatch)
+
+    quant_attn = QuantGlmMoeDsaAttention(
+        _make_no_quant_args(quant_target=["attn-linear"]),
+        _make_mock_attn_module(with_indexer=True),
+    )
+    quant_attn.q_b_proj_afq = nn.Identity()
+    quant_attn.o_proj_afq = nn.Identity()
+
+    quant_attn.input_transform = None
+    quant_attn.out_transform = None
+    hidden = torch.randn(2, 4, 64)
+    pos_emb = (torch.randn(2, 4, 16), torch.randn(2, 4, 16))
+    mask = torch.zeros(2, 1, 4, 4)
+    quant_attn.indexer.forward = MagicMock(
+        return_value=torch.zeros(2, 4, 2, dtype=torch.long)
+    )
+    plain_out, _, _ = quant_attn.forward(hidden, pos_emb, attention_mask=mask)
+
+    quant_attn.q_input_transform = _ScalingTransform(3.0)
+    quant_attn.o_output_transform = _ScalingTransform(3.0)
+    quant_attn.indexer.forward = MagicMock(
+        return_value=torch.zeros(2, 4, 2, dtype=torch.long)
+    )
+    transformed_out, _, _ = quant_attn.forward(hidden, pos_emb, attention_mask=mask)
+
+    assert torch.allclose(transformed_out, plain_out, atol=1e-5)
