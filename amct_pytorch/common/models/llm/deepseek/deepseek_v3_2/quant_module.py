@@ -95,7 +95,7 @@ class QuantIndexer(torch.nn.Module):
         if self.input_transform is not None:
             qr = self.input_transform(qr)
         qr = self.wq_b_afq(qr)
-        q = self.wq_b(qr)
+        q = self.wq_b(qr, structure_transform=self.input_transform)
         q = q.view(bsz, seqlen, self.n_heads, self.head_dim)
         q_pe, q_nope = torch.split(
             q, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
@@ -146,6 +146,13 @@ class QuantDeepseekV3Attention(nn.Module):
         self.enable_attn_cache = "attn-cache" in quant_args.quant_target
         self.q_lora_rank = module.q_lora_rank
         self.value_dim = module.n_heads * module.v_head_dim
+        self.n_local_heads = module.n_local_heads
+        self.qk_nope_head_dim = module.qk_nope_head_dim
+        self.qk_rope_head_dim = module.qk_rope_head_dim
+        self.qk_head_dim = module.qk_head_dim
+        self.kv_lora_rank = module.kv_lora_rank
+        self.v_head_dim = module.v_head_dim
+        self.softmax_scale = module.softmax_scale
         self.q_a_proj = module.q_a_proj
         self.q_a_layernorm = module.q_a_layernorm
         self.q_b_proj = (
@@ -175,6 +182,8 @@ class QuantDeepseekV3Attention(nn.Module):
         )
         self.freqs_cis = module.freqs_cis
         self.indexer = QuantIndexer(quant_args, module.indexer)
+        self.input_transform = None
+        self.out_transform = None
 
         if self.enable_attn_linear:
             self._init_structure_transforms()
@@ -194,10 +203,11 @@ class QuantDeepseekV3Attention(nn.Module):
         )
         freqs_cis = self.freqs_cis[start_pos:end_pos]
         qr = self.q_a_layernorm(self.q_a_proj(x))
+        qr_orig = qr
         if self.input_transform is not None:
             qr = self.input_transform(qr)
         qr = self.q_b_proj_afq(qr)
-        q = self.q_b_proj(qr)
+        q = self.q_b_proj(qr, structure_transform=self.input_transform)
         q = q.view(bsz, seqlen, self.n_local_heads, self.qk_head_dim)
         q_nope, q_pe = torch.split(
             q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -217,7 +227,7 @@ class QuantDeepseekV3Attention(nn.Module):
         scores = torch.einsum("bshd,bthd->bsht", q, k).mul_(self.softmax_scale)
 
         # indexer
-        topk_indices = self.indexer(x, qr, start_pos, freqs_cis, mask)
+        topk_indices = self.indexer(x, qr_orig, start_pos, freqs_cis, mask)
         index_mask = torch.full(
             (bsz, seqlen, seqlen), float("-inf"), device=x.device
         ).scatter_(-1, topk_indices, 0)
@@ -230,7 +240,7 @@ class QuantDeepseekV3Attention(nn.Module):
         if self.out_transform is not None:
             x = self.out_transform(x)
         x = self.o_proj_afq(x)
-        x = self.o_proj(x)
+        x = self.o_proj(x, structure_transform=self.out_transform)
         return x
 
     def _init_structure_transforms(self):
