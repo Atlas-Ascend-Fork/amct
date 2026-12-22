@@ -88,7 +88,10 @@ class GreedySearch(SearchChannelBase):
                 compress_ratio = ori_bit / new_bit
                 if compress_ratio < target_compress_ratio:
                     LOGGER.logw(
-                        "No more channels to prune, maybe your acceleration target is too high."
+                        "No more channels to prune, the current compress ratio {:.4f} is still "
+                        "less than the target {:.4f}, maybe your acceleration target is too high.".format(
+                            compress_ratio, target_compress_ratio
+                        )
                     )
                 break
 

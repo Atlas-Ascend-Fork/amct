@@ -103,7 +103,7 @@ class ReplaceQuantPass(BaseFusionPass):
         graph.remove_node(object_node)
 
         LOGGER.logd(
-            "Replace quant layer '{}' to fake quant layer '{}' success!".format(
+            "Replace quant layer '{}' with fake quant layer '{}' successfully!".format(
                 object_node.name, object_node.name + '.fakequant'
             ),
             'ReplaceQuantPass',

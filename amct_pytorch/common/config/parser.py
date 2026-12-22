@@ -392,8 +392,8 @@ def check_quant_op_constraint(
     support_quant_dtype_comb = ['float8_e4m3fn float4_e2m1']
     if quant_data_comb in support_quant_dtype_comb and mod.weight.shape[1] % 64 != 0:
         LOGGER.logw(
-            "layer:{} cannot be quantized, act_dtype and wts dtype {} has a shape requirement: "
-            "the cin length {} is not an integer multiple of 64".format(
+            "layer:{} cannot be quantized, the act_dtype and wts dtype combination {} has a shape "
+            "requirement: the cin length {} is not an integer multiple of 64".format(
                 layer_name, quant_data_comb, mod.weight.shape[1]
             )
         )
@@ -401,8 +401,8 @@ def check_quant_op_constraint(
     # npu op check no bias
     if quant_data_comb in support_quant_dtype_comb and mod.bias is not None:
         LOGGER.logw(
-            "layer:{} cannot be quantized, act_dtype and wts dtype {} has a shape requirement: "
-            "bias is not supported".format(layer_name, quant_data_comb)
+            "layer:{} cannot be quantized, the act_dtype and wts dtype combination {} has a shape "
+            "requirement: bias is not supported".format(layer_name, quant_data_comb)
         )
         return False
 
@@ -412,8 +412,8 @@ def check_quant_op_constraint(
         and ((mod.weight.shape[1] + 31) // 32) % 2 != 0
     ):
         LOGGER.logw(
-            "layer:{} cannot be quantized, act_dtype and wts dtype {} has a shape requirement: "
-            "ceildiv(cin={}, 32)={} is not an even number".format(
+            "layer:{} cannot be quantized, the act_dtype and wts dtype combination {} has a shape "
+            "requirement: ceildiv(cin={}, 32)={} is not an even number".format(
                 layer_name,
                 quant_data_comb,
                 mod.weight.shape[1],
@@ -426,8 +426,8 @@ def check_quant_op_constraint(
     if quant_data_comb in ['NOT_QUANTIZE mxfp4_e2m1', 'NOT_QUANTIZE float4_e2m1']:
         if mod.weight.shape[1] % 64 != 0 or mod.weight.shape[0] % 64 != 0:
             LOGGER.logw(
-                "layer:{} cannot be quantized, act_dtype and wts dtype {} has shape requirement "
-                "cin {} and cout {} are not integer multiples of 64".format(
+                "layer:{} cannot be quantized, the act_dtype and wts dtype combination {} has a shape "
+                "requirement: cin {} and cout {} are not integer multiples of 64".format(
                     layer_name,
                     quant_data_comb,
                     mod.weight.shape[1],
@@ -439,8 +439,8 @@ def check_quant_op_constraint(
     if quant_data_comb in ['NOT_QUANTIZE int4', 'int8 int4']:
         if mod.weight.shape[0] % 8 != 0 or mod.weight.shape[1] % 8 != 0:
             LOGGER.logw(
-                "layer:{} cannot be quantized, act_dtype and wts dtype {} has a shape requirement:"
-                " cin {} and cout {} are not integer multiples of 8".format(
+                "layer:{} cannot be quantized, the act_dtype and wts dtype combination {} has a "
+                "shape requirement: cin {} and cout {} are not integer multiples of 8".format(
                     layer_name,
                     quant_data_comb,
                     mod.weight.shape[1],
@@ -521,8 +521,8 @@ def _is_layer_supported(mod, name, layer_types, quant_type_comb, quant_config):
         return False
     if type(mod).__name__ == 'Conv2d' and mod.padding_mode != 'zeros':
         LOGGER.logd(
-            "layer:{} cannot be quantized, act_dtype and wts dtype {} has requirement "
-            "on padding_mode of conv2d, padding_mode is {}, but should be zeros.".format(
+            "layer:{} cannot be quantized, the act_dtype and wts dtype combination {} has a "
+            "requirement on padding_mode of conv2d, padding_mode is {}, but should be zeros.".format(
                 name, quant_type_comb, mod.padding_mode
             )
         )

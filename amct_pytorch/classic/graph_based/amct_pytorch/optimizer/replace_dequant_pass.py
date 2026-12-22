@@ -101,7 +101,7 @@ class ReplaceDequantPass(BaseFusionPass):
         self._delete_ascend_dequant_node(graph, object_node)
 
         LOGGER.logd(
-            "Replace dequant layer '{}' to fake dequant layer '{}' success!".format(
+            "Replace dequant layer '{}' with fake dequant layer '{}' successfully!".format(
                 object_node.name,
                 '.'.join(object_node.name.split('.')[0:-1]) + '.fakedequant',
             ),

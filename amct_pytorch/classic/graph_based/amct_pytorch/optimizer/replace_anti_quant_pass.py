@@ -88,8 +88,8 @@ class ReplaceAntiQuantPass(BaseFusionPass):
         graph.remove_node(object_node)
 
         LOGGER.logd(
-            "Replace anti-quant layer '{}' to fake anti-quant "
-            "layer '{}' success!".format(
+            "Replace anti-quant layer '{}' with fake anti-quant "
+            "layer '{}' successfully!".format(
                 object_node.name, object_node.name + '.fakequant'
             ),
             'ReplaceAntiQuantPass',

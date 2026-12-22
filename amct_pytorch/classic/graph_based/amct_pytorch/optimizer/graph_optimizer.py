@@ -57,7 +57,7 @@ class GraphOptimizer:
         Return: None
         """
         for graph_pass in self.__passes:
-            LOGGER.logi('Do {}'.format(type(graph_pass)), 'Optimizer')
+            LOGGER.logd('Do {}'.format(type(graph_pass)), 'Optimizer')
             params = inspect.signature(graph_pass.run).parameters
             if 'model' in params:
                 graph_pass.run(model=model, graph=graph)

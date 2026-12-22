@@ -135,7 +135,7 @@ class ReplaceBiasQuantPass(BaseFusionPass):
         bias_helper.set_data(float_bias.reshape(-1), 'FLOAT')
 
         LOGGER.logd(
-            "Replace bias quant layer '{}' to fake weight quant layer success!".format(
+            "Replace bias quant layer '{}' with fake weight quant layer successfully!".format(
                 object_node.name
             ),
             'ReplaceBiasQuantPass',

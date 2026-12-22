@@ -131,7 +131,7 @@ class ReplaceWeightQuantPass(BaseFusionPass):
         graph.remove_node(offset_node)
 
         LOGGER.logd(
-            "Replace weight quant layer '{}' to fake weight quant layer success!".format(
+            "Replace weight quant layer '{}' with fake weight quant layer successfully!".format(
                 object_node.name
             ),
             'ReplaceWeightQuantPass',
