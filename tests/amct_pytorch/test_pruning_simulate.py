@@ -118,6 +118,117 @@ class MaskedTrialMatchesRealPrune(unittest.TestCase):
             gap / scale, rtol, f"masked output differs by {gap} (scale {scale})"
         )
 
+    def test_keyword_consumer_matches_real_prune(self):
+        class KeywordConsumer(nn.Sequential):
+            def forward(self, x):
+                return self[2](input=self[1](self[0](x)))
+
+        for domain, method, first, last, shape in (
+            ("dense", "low_variance", nn.Linear(4, 64), nn.Linear(64, 2), (4, 4)),
+            (
+                "cnn",
+                "variance_channel",
+                nn.Conv2d(4, 64, 1),
+                nn.Conv2d(64, 2, 1),
+                (2, 4, 4, 4),
+            ),
+        ):
+            with self.subTest(domain=domain):
+                model = KeywordConsumer(first, nn.ReLU(), last).eval()
+                with torch.no_grad():
+                    for param in model.parameters():
+                        param.fill_(1.0)
+                cfg = {
+                    "methods": {
+                        domain: {"name": method, "kwargs": {"prune_ratio": 0.5}}
+                    }
+                }
+                self._check(model, cfg, [torch.ones(shape), torch.full(shape, 2.0)])
+
+    def test_conv1d_keyword_matches_real_prune(self):
+        class Conv1D(nn.Module):
+            def __init__(self, nf, nx):
+                super().__init__()
+                self.nf = nf
+                self.weight = nn.Parameter(torch.ones(nx, nf))
+                self.bias = nn.Parameter(torch.zeros(nf))
+
+            def forward(self, x):
+                return x @ self.weight + self.bias
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.c_fc = Conv1D(64, 16)
+                self.c_proj = Conv1D(16, 64)
+
+            def forward(self, x):
+                return self.c_proj(x=self.c_fc(x).relu())
+
+        cfg = {
+            "methods": {
+                "dense": {"name": "low_variance", "kwargs": {"prune_ratio": 0.5}}
+            }
+        }
+        self._check(
+            Block().eval(), cfg, [torch.ones(2, 4, 16), torch.full((2, 4, 16), 2.0)]
+        )
+
+    def test_non_divisible_flattened_input_rejects_mask(self):
+        hook = simulate._consumer_mask_hook(torch.ones(3))
+        with self.assertRaises(simulate.MaskUnsupported):
+            hook(nn.Linear(7, 2), (), {"input": torch.ones(2, 7)})
+
+    def test_unknown_consumer_keyword_retries_on_copy(self):
+        from amct_pytorch.pruning.accuracy_based_auto_prune import _make_trial_fn
+
+        class Consumer(nn.Linear):
+            def forward(self, *, hidden):
+                return super().forward(hidden)
+
+        class Block(nn.Sequential):
+            def forward(self, x):
+                hidden = self[1](self[0](x))
+                # A real cut replaces the custom consumer with a plain Linear.
+                if isinstance(self[2], Consumer):
+                    return self[2](hidden=hidden)
+                return self[2](hidden)
+
+        model = Block(nn.Linear(4, 64), nn.ReLU(), Consumer(64, 2)).eval()
+        data = [torch.ones(4, 4), torch.full((4, 4), 2.0)]
+        cfg = {
+            "methods": {
+                "dense": {"name": "low_variance", "kwargs": {"prune_ratio": 0.5}}
+            }
+        }
+        with self.assertRaises(simulate.MaskUnsupported):
+            _masked_run(model, cfg, data)
+
+        evaluated = []
+
+        def quality(candidate):
+            evaluated.append(candidate)
+            return candidate(data[0]).sum().item()
+
+        trial = _make_trial_fn(
+            model,
+            cfg,
+            count_parameters(model),
+            data=data,
+            batch_adapter=None,
+            finetune_fn=None,
+            quant_fn=None,
+            quality_fn=quality,
+            baseline_quality=0.0,
+            accept_fn=lambda drop, params: True,
+            warn_tag="test",
+        )
+        result = trial(0.5)
+        self.assertTrue(result.accepted)
+        self.assertIs(evaluated[0], model)
+        self.assertIsNot(evaluated[1], model)
+        self.assertLess(result.params_after, count_parameters(model))
+
     def test_dense_low_variance(self):
         model, _ = create_mini_mlp()
         model.eval()

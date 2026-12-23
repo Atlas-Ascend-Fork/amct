@@ -93,34 +93,27 @@ def _channel_mask(total: int, keep: List[int], device, dtype) -> torch.Tensor:
     return mask
 
 
-def _mask_last_dim_hook(mask: torch.Tensor):
-    """Zero the removed channels of a Linear-like consumer's input."""
+def _consumer_mask_hook(mask: torch.Tensor):
+    """Mask the activation whether passed positionally or by keyword."""
 
-    def hook(module: nn.Module, args: tuple):
-        _ = module
-        if not args or not torch.is_tensor(args[0]):
-            return None
-        x = args[0]
+    def hook(module: nn.Module, args: tuple, kwargs: dict):
+        name = "x" if is_conv1d_like(module) else "input"
+        x = args[0] if args else kwargs.get(name)
+        if not torch.is_tensor(x):
+            raise MaskUnsupported("Cannot identify the consumer input to mask.")
         m = mask.to(device=x.device, dtype=x.dtype)
-        if x.shape[-1] != m.shape[0]:
+        if isinstance(module, nn.Conv2d):
+            m = m.view(1, -1, 1, 1)
+        elif x.shape[-1] != m.shape[0]:
             # A Linear consuming a flattened conv map: one channel spans a whole block.
-            block = x.shape[-1] // m.shape[0]
-            m = m.repeat_interleave(block)
-        return (x * m,) + args[1:]
-
-    return hook
-
-
-def _mask_channel_dim_hook(mask: torch.Tensor):
-    """Zero the removed channels of a Conv2d consumer's input (N, C, H, W)."""
-
-    def hook(module: nn.Module, args: tuple):
-        _ = module
-        if not args or not torch.is_tensor(args[0]):
-            return None
-        x = args[0]
-        m = mask.to(device=x.device, dtype=x.dtype).view(1, -1, 1, 1)
-        return (x * m,) + args[1:]
+            if not m.shape[0] or x.shape[-1] % m.shape[0]:
+                raise MaskUnsupported(
+                    "Flattened input width must be a multiple of the channel count."
+                )
+            m = m.repeat_interleave(x.shape[-1] // m.shape[0])
+        if args:
+            return (x * m,) + args[1:], kwargs
+        return args, {**kwargs, name: x * m}
 
     return hook
 
@@ -761,12 +754,11 @@ class SimulationSession:
         device = weight.device if weight is not None else torch.device("cpu")
         dtype = weight.dtype if weight is not None else torch.float32
         mask = _channel_mask(total, keep, device, dtype)
-        hook = (
-            _mask_channel_dim_hook(mask)
-            if isinstance(consumer, nn.Conv2d)
-            else _mask_last_dim_hook(mask)
+        self._hooks.append(
+            consumer.register_forward_pre_hook(
+                _consumer_mask_hook(mask), with_kwargs=True
+            )
         )
-        self._hooks.append(consumer.register_forward_pre_hook(hook))
 
     def cut(self, module: nn.Module, axis: str, kept: int, total: int) -> None:
         """Record that ``module`` loses an axis, so the param count can compose the cuts.
