@@ -99,7 +99,7 @@ class MinMaxQuant(QuantResultSupportMixin, BaseQuantizeModule):
 
         if self.act_type == FLOAT8_E4M3FN and self.wts_type == FLOAT4_E2M1:
             self.scale_w1, self.scale_w2 = calculate_progressive_weights_scale_factor(
-                self.ori_module.weight.data
+                self.ori_module.weight.data, group_size=self.group_size
             )
         else:
             self.scale_w, self.offset_w = (

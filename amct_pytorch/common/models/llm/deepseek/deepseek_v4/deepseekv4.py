@@ -147,6 +147,33 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
                 if sub is target:
                     hook.io_same_device = True
 
+    #: Attention is called ``attn`` on V4's block, not ``self_attn``.
+    _UNIT_TARGET_MARKERS = (
+        ("expert", "moe"),
+        ("self_attn", "attn-linear"),
+        ("linear_attn", "attn-linear"),
+        ("attn.", "attn-linear"),
+    )
+
+    #: ``wo_a`` stays a raw ``nn.Linear``; it has no per-Linear unit.
+    _RAW_ATTN_PROJECTIONS = frozenset({"attn.wo_a"})
+
+    #: The quant expert facade renames the checkpoint projections.
+    _EXPERT_BLOCK_PATHS = {
+        ".w1": ".gate_proj",
+        ".w3": ".up_proj",
+        ".w2": ".down_proj",
+    }
+
+    def layerwise_unit_filter(self, layer_idx, relative_name):
+        return relative_name not in self._RAW_ATTN_PROJECTIONS
+
+    def layerwise_block_path(self, relative_name, layer_idx):
+        for checkpoint_suffix, block_suffix in self._EXPERT_BLOCK_PATHS.items():
+            if relative_name.endswith(checkpoint_suffix):
+                return relative_name[: -len(checkpoint_suffix)] + block_suffix
+        return relative_name
+
     def apply_quant_attn(self, decoder_layer):
         decoder_layer.attn = QuantV4Attention(self.args, decoder_layer.attn)
         return decoder_layer
@@ -197,12 +224,13 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
             enable_quant=enable_quant,
         )
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
+        dtype = self.model_dtype if dtype is None else dtype
         outs = []
         self.load_embed_state_dict()
 
         layers = self.model.layers
-        layers[0] = self.block(0).bfloat16()
+        layers[0] = self.block(0).to(dtype)
         layers[0] = Catcher(layers[0], outs)
         embed = self.model.embed
         hc_mult = self.model.hc_mult
@@ -253,7 +281,7 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
             model = AutoModelForCausalLM.from_config(
                 self.config,
                 trust_remote_code=self.trust_remote_code,
-                torch_dtype=torch.bfloat16,
+                torch_dtype=self.model_dtype,
             )
         from amct_pytorch.common.models.llm.deepseek.deepseek_v4.modeling.modeling_deepseek_v4 import (
             precompute_freqs_cis,

@@ -15,7 +15,9 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-import torch
+from copy import copy
+
+import torch.nn as nn
 from compressed_tensors.utils.safetensors_load import get_weight_mappings
 from transformers.models.qwen3_next.modeling_qwen3_next import (
     Qwen3NextDecoderLayer,
@@ -24,13 +26,15 @@ from amct_pytorch.common.models.llm.common.base import BaseModel, PtqUnit
 from amct_pytorch.common.models.llm.common.moe_unpack import find_moe_module
 from amct_pytorch.common.models.llm.common.quant_apply import (
     apply_quant_to_attn,
-    build_no_algo_args,
+    shared_expert_args,
 )
 from amct_pytorch.common.models.llm.qwen.moe_common import (
     QuantGatedExperts,
     is_packed_experts,
     pack_gated_expert_weights,
 )
+from amct_pytorch.common.utils.log import LOGGER
+from amct_pytorch.quantization.bit_policy import ensure_bit_policy
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.common.models import MODEL_REGISTRY
 from amct_pytorch.common.models.llm.qwen.qwen3_next.quant_module import (
@@ -83,10 +87,10 @@ class Qwen3Next(BaseModel):
         decoder_layer = self.cls(self.config, layer_idx)
         state_dict = self.load_layer_weight(self.get_layer_weight_prefix(layer_idx))
         decoder_layer.load_state_dict(state_dict, strict=True)
-        decoder_layer.eval().bfloat16()
+        decoder_layer.eval().to(self.model_dtype)
         return decoder_layer
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(
@@ -118,21 +122,50 @@ class Qwen3Next(BaseModel):
             if quant_moe is not None:
                 experts = getattr(quant_moe, "experts", None)
                 if experts is not None and is_packed_experts(experts):
-                    quant_moe.experts = QuantGatedExperts(
-                        self.args, experts, group="moe.routed"
-                    )
+                    if getattr(self.args, "layerwise", False):
+                        LOGGER.logi(
+                            "layer {}: routed MoE experts are packed 3D parameters "
+                            "(no per-Linear module); layerwise quantization leaves "
+                            "them in float.".format(layer_idx),
+                            "layerwise",
+                        )
+                    else:
+                        quant_moe.experts = QuantGatedExperts(
+                            self.args, experts, group="moe.routed"
+                        )
                 shared_expert = getattr(quant_moe, "shared_expert", None)
                 if shared_expert is not None and not isinstance(
                     shared_expert, QuantQwen3NextMLP
                 ):
-                    shared_expert_args = build_no_algo_args(self.args)
                     quant_moe.shared_expert = QuantQwen3NextMLP(
-                        shared_expert_args, shared_expert, group="moe.shared"
+                        shared_expert_args(self.args),
+                        shared_expert,
+                        group="moe.shared",
+                    )
+                shared_gate = getattr(quant_moe, "shared_expert_gate", None)
+                if getattr(self.args, "layerwise", False) and isinstance(
+                    shared_gate, nn.Linear
+                ):
+                    policy = ensure_bit_policy(self.args)
+                    gate_w, gate_a = policy.linear_bits(
+                        name="shared_expert_gate", group="moe.shared"
+                    )
+                    gate_args = copy(self.args)
+                    gate_args.w_size = tuple(shared_gate.weight.shape)
+                    quant_moe.shared_expert_gate = QuantLinear(
+                        gate_args,
+                        shared_gate,
+                        w_bits=gate_w,
+                        a_bits=gate_a,
+                        name="shared_expert_gate",
                     )
         return decoder_layer
 
     def apply_quant_attn(self, decoder_layer):
-        layer_type = decoder_layer.layer_type
+        # transformers >= 5.20 renamed ``layer_type`` to ``block_type``.
+        layer_type = getattr(decoder_layer, "layer_type", None) or getattr(
+            decoder_layer, "block_type", None
+        )
         if layer_type == "linear_attention":
             attn_cls = QuantQwen3NextLinearAttn
             quant_attn = getattr(decoder_layer, "linear_attn", None)

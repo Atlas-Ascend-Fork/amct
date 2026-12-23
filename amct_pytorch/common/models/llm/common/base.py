@@ -57,10 +57,67 @@ class BaseModel(metaclass=ABCMeta):
     attn_norm_name = "input_layernorm"
     ffn_norm_name = "post_attention_layernorm"
 
+    #: ``(marker, quant_target)`` pairs that classify a unit from its module
+    #: path, checked in order. A unit matching none of them belongs to the FFN.
+    #: Adapters whose attention attribute is not the HuggingFace ``self_attn``
+    #: override this so the marker follows the name they actually use.
+    _UNIT_TARGET_MARKERS = (
+        ("expert", "moe"),
+        ("self_attn", "attn-linear"),
+        ("linear_attn", "attn-linear"),
+    )
+
+    def unit_target_markers(self):
+        """Return the ``(marker, quant_target)`` pairs this adapter's units use."""
+        return self._UNIT_TARGET_MARKERS
+
+    def layerwise_unit_filter(self, layer_idx, relative_name):
+        """Whether a selected Linear is actually wrapped by ``build_quant_block``."""
+        return True
+
+    def layerwise_block_path(self, relative_name, layer_idx):
+        """Map a float-model relative path to the module path in the quant block."""
+        return relative_name
+
+    def validate_layerwise_recipe(self, algorithm_names):
+        """Refuse a recipe this adapter's quant block cannot carry."""
+        return None
+
+    def source_model_type(self, raw_model_config):
+        """Return the model_type the reload side will compute for this model."""
+        adapter_config = getattr(getattr(self, 'model', None), 'config', None)
+        model_type = getattr(adapter_config, 'model_type', None)
+        if not isinstance(model_type, str) or not model_type.strip():
+            model_type = (
+                raw_model_config.get('model_type')
+                if isinstance(raw_model_config, dict)
+                else None
+            )
+        return model_type
+
+    def embed_prefix(self, kind):
+        """Checkpoint prefix of one of the three modules outside the layers."""
+        base = self._embed_base_prefix()
+        if kind == 'embed_tokens':
+            return base + 'embed_tokens.'
+        if kind == 'norm':
+            return base + 'norm.'
+        if kind == 'lm_head':
+            tie = bool(getattr(self.config, 'tie_word_embeddings', False))
+            return base + 'embed_tokens.' if tie else 'lm_head.'
+        raise ValueError(
+            'kind must be one of embed_tokens/norm/lm_head, got {!r}.'.format(kind)
+        )
+
     def __init__(self, args):
         self.args = args
         self.quant_target = args.quant_target
         self.quant_dtype = args.quant_dtype
+        # Source weights dtype. The layerwise pipeline passes the dtype the
+        # checkpoint declares (the full pipeline selects layers against the
+        # real weight dtype, e.g. fp16-only W4A8); the CLI leaves it unset and
+        # keeps its historical bf16 load.
+        self.model_dtype = getattr(args, 'model_dtype', None) or torch.bfloat16
         self.position_ids = None
         self.attention_mask = None
         self.position_embeddings = None
@@ -106,7 +163,7 @@ class BaseModel(metaclass=ABCMeta):
         model = AutoModelForCausalLM.from_pretrained(
             self.model_path,
             trust_remote_code=self.trust_remote_code,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=self.model_dtype,
         )
         return model
 
@@ -115,7 +172,7 @@ class BaseModel(metaclass=ABCMeta):
             model = AutoModelForCausalLM.from_config(
                 self.config,
                 trust_remote_code=self.trust_remote_code,
-                torch_dtype=torch.bfloat16,
+                torch_dtype=self.model_dtype,
             )
         return model
 
@@ -139,13 +196,10 @@ class BaseModel(metaclass=ABCMeta):
         is safer than silently loading the wrong tensor).
         Adapters that need extra entries can extend `super().get_embed_load_specs()`.
         """
-        base = self._embed_base_prefix()
-        tie = bool(getattr(self.config, "tie_word_embeddings", False))
-        lm_head_prefix = f"{base}embed_tokens." if tie else "lm_head."
         return [
-            (self.model.model.embed_tokens, f"{base}embed_tokens."),
-            (self.model.model.norm, f"{base}norm."),
-            (self.model.lm_head, lm_head_prefix),
+            (self.model.model.embed_tokens, self.embed_prefix('embed_tokens')),
+            (self.model.model.norm, self.embed_prefix('norm')),
+            (self.model.lm_head, self.embed_prefix('lm_head')),
         ]
 
     def load_embed_state_dict(self):
@@ -183,7 +237,7 @@ class BaseModel(metaclass=ABCMeta):
         decoder_layer = self.cls(self.config, layer_idx)
         state_dict = self.load_layer_weight(self.get_layer_weight_prefix(layer_idx))
         decoder_layer.load_state_dict(state_dict, strict=True)
-        decoder_layer.eval().bfloat16()
+        decoder_layer.eval().to(self.model_dtype)
         return decoder_layer
 
     def get_block_forward_kwargs(self):
@@ -209,12 +263,13 @@ class BaseModel(metaclass=ABCMeta):
         )
         save_ptq_inps(act_stat, hook_name, save_target, layer_idx, self.args.data_dir)
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
+        dtype = self.model_dtype if dtype is None else dtype
         outs = []
         self.load_embed_state_dict()
         layers = self.model.model.layers
         layers[0] = self.block(0)
-        layers[0] = layers[0].bfloat16()
+        layers[0] = layers[0].to(dtype)
         layers[0] = Catcher(layers[0], outs)
         with torch.no_grad():
             for bs, inputs in tqdm(
@@ -316,6 +371,26 @@ class BaseModel(metaclass=ABCMeta):
     def get_layer_weight_prefix(self, layer_idx: int) -> str:
         pass
 
+    def module_prefix(self, layer_idx: int) -> str:
+        """Prefix of this layer's *module* path in the float model, trailing dot."""
+        prefix = self.get_layer_weight_prefix(layer_idx)
+        if not isinstance(prefix, str) or not prefix:
+            raise NotImplementedError(
+                "{} must implement get_layer_weight_prefix() or "
+                "module_prefix() to support layerwise quantization.".format(
+                    type(self).__name__
+                )
+            )
+        return prefix
+
+    def quant_module_path(self, relative_name: str, layer_idx: int) -> str:
+        """Map a block-relative module name to its full path in the float model."""
+        if not isinstance(relative_name, str) or not relative_name:
+            raise ValueError(
+                "relative_name must be a non-empty str, got {!r}.".format(relative_name)
+            )
+        return self.module_prefix(layer_idx) + relative_name
+
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         """Yield training units, or runtime parameter destinations for loading.
 
@@ -324,7 +399,9 @@ class BaseModel(metaclass=ABCMeta):
         Overrides must accept and forward this flag when delegating to super().
         """
         if "attn-linear" in self.quant_target or "attn-cache" in self.quant_target:
-            layer_type = getattr(block, "layer_type", None)
+            layer_type = getattr(block, "layer_type", None) or getattr(
+                block, "block_type", None
+            )
             attn_name = (
                 "linear_attn" if layer_type == "linear_attention" else "self_attn"
             )
@@ -341,6 +418,11 @@ class BaseModel(metaclass=ABCMeta):
                 experts = experts.iter_ptq_expert_modules()
             elif hasattr(experts, "expert_modules"):
                 experts = experts.expert_modules
+            elif getattr(self.args, "layerwise", False) and not hasattr(
+                experts, "__iter__"
+            ):
+                # Packed 3D experts stay in float under layerwise.
+                return
             yield from iter_indexed_units(
                 kind="moe",
                 name_prefix="expert",
@@ -429,7 +511,9 @@ class BaseModel(metaclass=ABCMeta):
     def _build_block_for_forward(self, layer_idx, use_quant_block=False):
         if use_quant_block:
             block = self.build_quant_block(layer_idx)
-            self.load_selected_layer_ptq_params(layer_idx, block, strict=False)
+            # Layerwise solves blocks online and has no PTQ params to load.
+            if not getattr(self.args, 'layerwise', False):
+                self.load_selected_layer_ptq_params(layer_idx, block, strict=False)
             return block
         return self.block(layer_idx)
 

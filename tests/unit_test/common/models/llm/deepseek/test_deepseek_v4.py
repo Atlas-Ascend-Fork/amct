@@ -57,6 +57,7 @@ def test_empty_weights_model_uses_trust_remote_code_from_args(monkeypatch):
     model = DeepseekV4.__new__(DeepseekV4)
     model.config = SimpleNamespace()
     model.trust_remote_code = True
+    model.model_dtype = torch.bfloat16
     monkeypatch.setattr(deepseekv4, "init_empty_weights", lambda **_: nullcontext())
 
     with patch.object(deepseekv4.AutoModelForCausalLM, "from_config") as loader:
@@ -127,3 +128,24 @@ def test_iter_ptq_units_for_load_preserves_v4_module_paths(target, attr, tmp_pat
     result = model.load_layer_ptq_params(0, block, str(tmp_path), strict=True)
     assert result == {"loaded": [train_unit.name], "missing": []}
     torch.testing.assert_close(module.weight, expected)
+
+
+def test_layerwise_filter_drops_wo_a_and_maps_expert_block_paths():
+    adapter = DeepseekV4.__new__(DeepseekV4)
+    assert adapter.layerwise_unit_filter(0, 'attn.wo_a') is False
+    assert adapter.layerwise_unit_filter(0, 'attn.wq_b') is True
+    assert adapter.layerwise_block_path('ffn.experts.0.w1', 0) == (
+        'ffn.experts.0.gate_proj'
+    )
+    assert adapter.layerwise_block_path('ffn.experts.0.w3', 0) == (
+        'ffn.experts.0.up_proj'
+    )
+    assert adapter.layerwise_block_path('ffn.experts.0.w2', 0) == (
+        'ffn.experts.0.down_proj'
+    )
+    assert adapter.layerwise_block_path('attn.wq_b', 0) == 'attn.wq_b'
+
+
+def test_unit_markers_classify_the_attn_attribute():
+    markers = DeepseekV4._UNIT_TARGET_MARKERS
+    assert ('attn.', 'attn-linear') in markers

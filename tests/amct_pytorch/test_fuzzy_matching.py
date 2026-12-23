@@ -456,7 +456,7 @@ class TestInputsCfgFieldAdditional(TestCast):
         self.assertEqual(value[KEY_STRATEGY], STRATEGY_TENSOR)
 
     def test_get_fuzzy_config_inputs(self):
-        """Test getting inputs fuzzy config"""
+        """Fuzzy inputs keys belong under quant_cfg; top-level keys are refused."""
         config = {
             PATTERN_STAR_Q_PROJ_INPUTS: {
                 KEY_TYPE: QUANT_TYPE_INT8,
@@ -471,13 +471,9 @@ class TestInputsCfgFieldAdditional(TestCast):
         }
         torch.Tensor.npu = mock_npu
         model = copy.deepcopy(self.test_model).to(torch.bfloat16)
-        try:
+        with self.assertRaises(ValueError) as ctx:
             quantize(model, config)
-        except ValueError as e:
-            assert (
-                'Configuration must include at least one weights configuration'
-                in str(e)
-            )
+        self.assertIn('does not support 2 field(s)', str(ctx.exception))
 
     def test_validate_weights_config_with_weights(self):
         """Test validation with weights config"""

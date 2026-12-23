@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import re
 
-import torch
 from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3Config,
     Qwen3DecoderLayer,
@@ -132,7 +131,7 @@ class Qwen3(BaseModel):
     def block(self, layer_idx):
         return super().block(layer_idx)
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(

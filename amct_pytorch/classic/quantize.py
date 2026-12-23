@@ -16,6 +16,8 @@
 # ----------------------------------------------------------------------------
 __all__ = ['algorithm_register', 'convert', 'quantize', 'sequential_calibrate']
 
+import os
+
 import torch
 from torch import nn
 
@@ -37,29 +39,100 @@ from amct_pytorch.classic.quant_result import (
     validate_quant_result_dir,
 )
 from amct_pytorch.common.config import parse_config, set_default_config
+from amct_pytorch.common.config.parser import resolve_pipeline
 from amct_pytorch.common.config.utils import get_alg_name_from_config
 from amct_pytorch.common.utils.check_params import check_params
 from amct_pytorch.common.utils.log import LOGGER
 from amct_pytorch.quantize_op.base_quant_module import BaseQuantizeModule
 
 
+def _resolve_pipeline(model, config):
+    """Return the calibration pipeline the call asks for."""
+    return resolve_pipeline(model, config)
+
+
+def _resolve_checkpoint_dtype(model):
+    """Return the source dtype the checkpoint's config.json declares."""
+    from amct_pytorch.classic.quantize_layerwise.config import resolve_model_dtype
+
+    config_path = os.path.join(model, 'config.json')
+    if not os.path.isfile(config_path):
+        return torch.bfloat16
+    import json
+
+    with open(config_path, 'r', encoding='utf-8') as handle:
+        model_config = json.load(handle)
+    if model_config.get('torch_dtype') is None and model_config.get('dtype') is None:
+        return torch.bfloat16
+    return resolve_model_dtype(model_config, allow_float32=True)
+
+
+def _materialize_model(model, config):
+    """Return the ``nn.Module`` to calibrate, loading a checkpoint directory."""
+    if not isinstance(model, str):
+        return model
+    trust_remote_code = config.get('trust_remote_code', False)
+    if not isinstance(trust_remote_code, bool):
+        raise TypeError(
+            'config.trust_remote_code must be bool, got {}.'.format(
+                type(trust_remote_code).__name__
+            )
+        )
+    from transformers import AutoModelForCausalLM
+
+    return AutoModelForCausalLM.from_pretrained(
+        model,
+        trust_remote_code=trust_remote_code,
+        torch_dtype=_resolve_checkpoint_dtype(model),
+    )
+
+
+def _quantize_layerwise_entry(model, config, quant_result_dir):
+    """Dispatch to the layerwise pipeline, resolving the output directory."""
+    from amct_pytorch.classic.quantize_layerwise import (
+        quantize_layerwise,
+        resolve_quant_result_dir,
+    )
+
+    directory = resolve_quant_result_dir(quant_result_dir)
+    os.makedirs(directory, exist_ok=True)
+    return quantize_layerwise(model, config, directory)
+
+
 @check_params(
-    model=nn.Module, config=(dict, type(None)), quant_result_dir=(str, type(None))
+    model=(nn.Module, str),
+    config=(dict, type(None)),
+    quant_result_dir=(str, type(None)),
 )
 def quantize(model, config=None, quant_result_dir=None):
     """
     Function: Modify user's model for quantization
-    Parameter: model: user mode instance of Torch.nn.Module
-               config: simply config dict from user to set
+    Parameter: model: user mode instance of Torch.nn.Module, or the str path of
+               a model directory when calibrating layer by layer. The path form
+               loads and releases one layer at a time, so a model too large to
+               fit in memory can still be quantized.
+               config: simply config dict from user to set. ``pipeline`` selects
+                   the calibration mode: "full" (the default for an nn.Module)
+                   or "layerwise" (the default for a str path). A directory
+                   with ``pipeline="full"`` is loaded whole and calibrated in
+                   place like any other module.
                quant_result_dir: optional path of an existing directory to persist
                    the quant result artifact into. Unrelated files may coexist,
                    but AMCT never overwrites its own result files. None (default)
-                   keeps the model in-memory only and writes nothing.
-    Return: None
+                   keeps the model in-memory only and writes nothing. Layerwise
+                   calibration defaults to './quant_result' instead, and creates
+                   that directory: its artifact is the run's only output.
+    Return: the quantized calibration model for the full pipeline -- the one
+            passed in, or the one loaded from the directory; the quant result
+            directory for the layerwise pipeline.
     """
     if config is None:
         config = set_default_config()
+    pipeline = _resolve_pipeline(model, config)
+    if pipeline == 'layerwise':
+        return _quantize_layerwise_entry(model, config, quant_result_dir)
 
+    model = _materialize_model(model, config)
     layer_config = parse_config(model, config, AlgorithmRegistry)
     if '' in layer_config:
         # Module replacement is keyed by child name and cannot replace the root.
@@ -85,6 +158,7 @@ def quantize(model, config=None, quant_result_dir=None):
 
     if writer is not None:
         _arm_quant_result_publish(model, writer)
+    return model
 
 
 def _reject_shared_input_quantization(model):

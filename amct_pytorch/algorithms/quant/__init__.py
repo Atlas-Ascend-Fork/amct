@@ -19,12 +19,20 @@ __all__ = [
     'register_algorithms',
     'AlgoBuildContext',
     'QuantAlgorithmBase',
+    'classic_algorithm_name',
+    'requires_activations',
+    'resolvable_artifact_algorithms',
 ]
 
 from dataclasses import dataclass
 from typing import Optional
 
 from .base import QuantAlgorithmBase
+from .algorithm_metadata import (
+    classic_algorithm_name,
+    requires_activations,
+    resolvable_artifact_algorithms,
+)
 
 
 _REGISTERED = False
@@ -40,8 +48,13 @@ def register_algorithms():
     from .auto_round import AutoRound  # noqa: F401
     from .let import LET  # noqa: F401
     from .flatquant import FlatQuant  # noqa: F401
-    from .gptq import GPTQ  # noqa: F401
     from .learnable_hadamard import LearnableHadamard  # noqa: F401
+
+    # The four calibration algorithms.
+    from .awq import AWQ  # noqa: F401
+    from .gptq import GPTQ  # noqa: F401
+    from .minmax import MinMax  # noqa: F401
+    from .smoothquant import SmoothQuant  # noqa: F401
 
     _REGISTERED = True
 

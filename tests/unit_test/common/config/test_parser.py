@@ -1427,3 +1427,17 @@ def test_per_token_combos_widen_only_for_flatquant():
             ),
             MINMAX,
         )
+
+
+def test_parse_config_rejects_unknown_top_level_keys():
+    model = torch.nn.Linear(4, 4).to(torch.bfloat16)
+    config = {
+        'batch_num': 1,
+        'quant_cfg': {
+            'weights': {'type': 'int8', 'symmetric': True, 'strategy': 'channel'}
+        },
+        'algorithm': {'minmax'},
+        'learing_rate': 1e-5,
+    }
+    with pytest.raises(ValueError, match="does not support 1 field"):
+        parse_config(model, config, AlgorithmRegistry)

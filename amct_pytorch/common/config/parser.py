@@ -45,6 +45,46 @@ def _act_token_combinations(algo):
     return combos
 
 
+#: Top-level keys the full (classic) pipeline consumes.
+FULL_CONFIG_KEYS = frozenset(
+    {
+        'algorithm',
+        'batch_num',
+        'pipeline',
+        'quant_cfg',
+        'skip_layers',
+        'trust_remote_code',
+    }
+)
+_PIPELINES = ('full', 'layerwise')
+
+
+def resolve_pipeline(model, config):
+    """Return the calibration pipeline ``config`` asks for, validating the value."""
+    pipeline = config.get('pipeline')
+    if pipeline is None:
+        return 'layerwise' if isinstance(model, str) else 'full'
+    if pipeline not in _PIPELINES:
+        raise ValueError(
+            "config.pipeline must be one of {}, got {!r}.".format(
+                ', '.join(repr(name) for name in _PIPELINES), pipeline
+            )
+        )
+    if pipeline == 'layerwise' and model is not None and not isinstance(model, str):
+        raise TypeError(
+            'layerwise calibration loads the model one layer at a time from '
+            'disk, so pass the model directory path (str), not a {}.'.format(
+                type(model).__name__
+            )
+        )
+    return pipeline
+
+
+def find_unknown_config_keys(config, allowed_keys):
+    """Return the sorted top-level keys of ``config`` not in ``allowed_keys``."""
+    return sorted(set(config) - set(allowed_keys))
+
+
 def set_default_config():
     '''default quant config'''
     LOGGER.logd('Using INT8_MINMAX_WEIGHT_QUANT_CFG as default config')
@@ -631,6 +671,16 @@ def get_supported_layers(model, quant_config, registed_alg):
 
 def parse_config(model, config, registed_alg):
     '''parse quant config, get quant config for each layer'''
+    unknown = find_unknown_config_keys(config, FULL_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(
+            'full pipeline config does not support {} field(s): {}; supported '
+            'fields: {}.'.format(
+                len(unknown),
+                ', '.join(repr(key) for key in unknown),
+                ', '.join(sorted(FULL_CONFIG_KEYS)),
+            )
+        )
     quant_config = QuantConfig(config, registed_alg)
     detail_config = get_supported_layers(model, quant_config, registed_alg)
 

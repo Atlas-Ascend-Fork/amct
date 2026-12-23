@@ -15,7 +15,6 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-import torch
 from compressed_tensors.utils.safetensors_load import get_weight_mappings
 from transformers.models.qwen3_moe.modeling_qwen3_moe import (
     Qwen3MoeConfig,
@@ -32,6 +31,7 @@ from amct_pytorch.common.models.llm.qwen.qwen3.quant_module import (
     QuantQwen3Attn,
     QuantQwen3MLP,
 )
+from amct_pytorch.common.utils.log import LOGGER
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.common.models import MODEL_REGISTRY
 
@@ -80,7 +80,7 @@ class Qwen3Moe(BaseModel):
     def block(self, layer_idx):
         return super().block(layer_idx)
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(
@@ -109,7 +109,15 @@ class Qwen3Moe(BaseModel):
         if 'moe' in self.quant_target:
             mlp = getattr(decoder_layer, 'mlp', None)
             if mlp is not None and hasattr(mlp, 'experts'):
-                mlp.experts = QuantGatedExperts(self.args, mlp.experts)
+                if getattr(self.args, 'layerwise', False):
+                    LOGGER.logi(
+                        "layer {}: routed MoE experts are packed 3D parameters "
+                        "(no per-Linear module); layerwise quantization leaves "
+                        "them in float.".format(layer_idx),
+                        "layerwise",
+                    )
+                else:
+                    mlp.experts = QuantGatedExperts(self.args, mlp.experts)
             elif mlp is not None:
                 decoder_layer.mlp = QuantQwen3MLP(self.args, mlp)
         return decoder_layer

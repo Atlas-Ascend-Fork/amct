@@ -16,14 +16,27 @@
 # ----------------------------------------------------------------------------
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import torch.nn as nn
+
+
+@dataclass
+class WeightAlgoContext:
+    """The Linear an algorithm is being built for."""
+
+    ori_module: Any = None
+    layer_name: Optional[str] = None
+    quant_config: Any = None
 
 
 class QuantAlgorithmBase(nn.Module, ABC):
     def __init__(self):
         super().__init__()
         self.is_observe = False
+        # Exported units must not keep accumulating in later observe forwards.
+        self._observe_frozen = False
 
     def calib_forward(self, x, *args, **kwargs):
         return x
@@ -33,6 +46,8 @@ class QuantAlgorithmBase(nn.Module, ABC):
         raise NotImplementedError
 
     def trainable_params(self):
+        if getattr(self, '_observe_frozen', False):
+            return []
         return list(self.parameters())
 
     def export_ptq_params(self):
@@ -45,3 +60,7 @@ class QuantAlgorithmBase(nn.Module, ABC):
                 continue
             param = named_params[name]
             param.data.copy_(value.to(device=param.device, dtype=param.dtype))
+
+    def export_deploy_params(self):
+        """Parameters this run produced, in the form a deploy module reads."""
+        return None

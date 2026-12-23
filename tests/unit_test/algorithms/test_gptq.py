@@ -332,3 +332,28 @@ def test_load_ptq_params_is_a_noop_without_h_key():
     gptq = _make(in_features=8, out_features=2)
     gptq.load_ptq_params({"nsamples": 5})
     assert int(gptq.nsamples.item()) == 0
+
+
+def test_gptq_reads_recipe_dtype_and_group_size_after_construction():
+    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
+
+    linear = torch.nn.Linear(64, 4)
+    args = _args(quant_dtype="int", w_size=(4, 64))
+    context = WeightAlgoContext(ori_module=linear, layer_name="l")
+    gptq = GPTQ(args, 8, context=context)
+    assert (gptq.wts_type, gptq.group_size) == ("int8", None)
+    context.quant_config = {
+        "weights_cfg": {
+            "quant_type": "int4",
+            "group_size": 32,
+            "symmetric": True,
+            "strategy": "group",
+        },
+        "inputs_cfg": {"enable_quant": False},
+        "batch_num": 1,
+        "algorithm": {"gptq": {}},
+    }
+    assert (gptq.wts_type, gptq.group_size) == ("int4", 32)
+    _observe(gptq, torch.randn(1, 10, 64))
+    out = gptq.quantize(linear.weight.data, None)
+    assert out.shape == linear.weight.shape

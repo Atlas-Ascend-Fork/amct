@@ -203,6 +203,38 @@ class GLM5_2(BaseModel):
     def empty_weights_model(self):
         return super().empty_weights_model()
 
+    #: Projections the quant wrapper leaves as ``PlainLinear``.
+    _PLAIN_INT_PROJECTIONS = frozenset(
+        {
+            "self_attn.q_a_proj",
+            "self_attn.kv_a_proj_with_mqa",
+            "self_attn.indexer.wk",
+        }
+    )
+    _ALWAYS_PLAIN_PROJECTIONS = frozenset(
+        {
+            "self_attn.kv_b_proj",
+            "self_attn.indexer.weights_proj",
+        }
+    )
+
+    def layerwise_unit_filter(self, layer_idx, relative_name):
+        if relative_name in self._ALWAYS_PLAIN_PROJECTIONS:
+            return False
+        if relative_name in self._PLAIN_INT_PROJECTIONS:
+            return getattr(self.args, "quant_dtype", None) == "mxfp"
+        return True
+
+    def validate_layerwise_recipe(self, algorithm_names):
+        if "let" in algorithm_names:
+            raise ValueError(
+                "algorithm 'let' is not supported by the glm5_2 adapter: its "
+                'quant attention calls the structure transforms manually and '
+                'passes structure_transform=None to the projections, so the '
+                'learned scale cannot be paired with a per-Linear unit.'
+            )
+        return None
+
     def get_layer_weight_prefix(self, layer_idx: int) -> str:
         return f"model.layers.{layer_idx}."
 
@@ -214,7 +246,7 @@ class GLM5_2(BaseModel):
     def load_embed_state_dict(self):
         return super().load_embed_state_dict()
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(
@@ -275,7 +307,14 @@ class GLM5_2(BaseModel):
             if mlp is None:
                 raise ValueError(f"MLP not found on decoder layer {layer_idx}")
             if hasattr(mlp, "experts") and is_packed_experts(mlp.experts):
-                mlp.experts = QuantGatedExperts(self.args, mlp.experts)
+                if getattr(self.args, "layerwise", False):
+                    logger.info(
+                        "layer {}: routed MoE experts are packed 3D parameters "
+                        "(no per-Linear module); layerwise quantization leaves "
+                        "them in float.".format(layer_idx)
+                    )
+                else:
+                    mlp.experts = QuantGatedExperts(self.args, mlp.experts)
                 if hasattr(mlp, "shared_experts"):
                     mlp.shared_experts = QuantGatedMLP(
                         self.args, mlp.shared_experts, group="moe.shared"
@@ -396,4 +435,13 @@ class GLM5_2(BaseModel):
             return out
 
         block.forward = _capture
+        self._active_dsa_pass = current_indices
         return block
+
+    def begin_block_forward_pass(self):
+        """Start a new pass over the calibration samples on the active block."""
+        active = getattr(self, "_active_dsa_pass", None)
+        if active is None:
+            return
+        active.clear()
+        self._dsa_topk_indices = active

@@ -15,7 +15,7 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from inspect import Parameter, signature
 
 import torch.nn as nn
@@ -37,15 +37,17 @@ def set_model_to_observe(model, flag):
 
 
 def build_no_algo_args(args):
-    """Return a shallow-copied args with ``algos`` cleared.
-
-    Historically used for the MoE shared-expert path, which is wrapped with the
-    same gated-MLP class but skips PTQ-specific algorithms. Bit-widths come
-    from ``args.bit_policy`` based on the role passed at construction time.
-    """
+    """Return a deep-copied args with ``algos`` cleared."""
     new_args = deepcopy(args)
     new_args.algos = []
     return new_args
+
+
+def shared_expert_args(args):
+    """Return the args a shared-expert wrapper should be built with."""
+    if getattr(args, "layerwise", False):
+        return copy(args)
+    return build_no_algo_args(args)
 
 
 def build_direct_quant_args(args, bits):
@@ -67,14 +69,7 @@ def _build_quant_wrapper(cls, args, module, group):
 
 
 def apply_quant_to_moe_mlp(args, model, cls=None):
-    """Wrap dense MLPs and per-expert MoE blocks with their quant counterparts.
-
-    The ``group`` is assigned by location so the bit policy can target each path:
-      - top-level ``mlp`` (no ``experts`` attr) -> ``mlp``
-      - per-expert wrappers under ``experts``    -> ``moe.routed``
-      - shared experts                           -> ``moe.shared`` (skips algos
-        via :func:`build_no_algo_args`, matching prior behavior)
-    """
+    """Wrap dense MLPs and per-expert MoE blocks with their quant counterparts."""
     for name, mod in model.named_children():
         if name in ["mlp"] and hasattr(mod, "experts") is False:
             setattr(model, name, _build_quant_wrapper(cls, args, mod, group="mlp"))
@@ -87,7 +82,7 @@ def apply_quant_to_moe_mlp(args, model, cls=None):
                 mod[idx] = _build_quant_wrapper(cls, args, cur_mod, group="moe.routed")
 
         if name in ["shared_experts"]:
-            shared_args = build_no_algo_args(args)
+            shared_args = shared_expert_args(args)
             setattr(
                 model,
                 name,

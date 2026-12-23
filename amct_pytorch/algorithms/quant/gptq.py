@@ -18,7 +18,7 @@ import math
 
 import torch
 
-from amct_pytorch.algorithms.quant.base import QuantAlgorithmBase
+from amct_pytorch.algorithms.quant.calibration import CalibrationAlgorithm
 from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
 from amct_pytorch.common.utils.data_utils import check_linear_input_dim
 from amct_pytorch.classic.quantize_op.utils import (
@@ -39,16 +39,17 @@ _INT_QUANT_TYPE_BY_BITS = {4: 'int4', 8: 'int8'}
     "HiFloat4 (mxfp/hifloat8 not yet supported). Composed into WeightQuantizer like any "
     "other targets=(\"weight\",) algorithm and driven by BlockwiseSolver.",
     targets=("weight",),
+    classic_algorithm="gptq",
+    requires_activations=True,
+    supported_quant_dtypes={"int": (4, 8), "hifp": (4,)},
 )
-class GPTQ(QuantAlgorithmBase):
-    """
-    GPTQ: Hessian-based closed-form weight quantizer (int4/int8, HiFloat4)
-    """
+class GPTQ(CalibrationAlgorithm):
+    """GPTQ: Hessian-based closed-form weight quantizer (int4/int8, HiFloat4)."""
 
     HIFX4_GROUP_SIZE = 64
 
-    def __init__(self, args, w_bits):
-        super().__init__()
+    def __init__(self, args, w_bits=None, context=None):
+        super().__init__(args, w_bits=w_bits, context=context)
         if args.quant_dtype == 'int':
             quant_type = _INT_QUANT_TYPE_BY_BITS[w_bits]
         elif args.quant_dtype == 'hifp':
@@ -63,7 +64,7 @@ class GPTQ(QuantAlgorithmBase):
                 f"gptq: unsupported quant_dtype={args.quant_dtype!r} (only 'int' and 'hifp' "
                 "(HiFloat4) are currently supported)"
             )
-        weight_shape = tuple(args.w_size)
+        weight_shape = self._weight_shape()
         if len(weight_shape) != 2:
             raise ValueError(
                 f"GPTQ currently expects 2D weight tensors, got shape {weight_shape}"
@@ -72,8 +73,9 @@ class GPTQ(QuantAlgorithmBase):
 
         self.perc_damp = 0.01
         self.block_size = 128
-        self.wts_type = quant_type
-        self.is_hif4 = self.wts_type == 'hifloat4'
+        # The constructor may run before the per-layer recipe is injected (the
+        # layerwise online flow), so keep the dtype/bit width only as fallback.
+        self._default_wts_type = quant_type
         if self.is_hif4 and self.columns % self.HIFX4_GROUP_SIZE != 0:
             raise ValueError(
                 "GPTQ: HiFloat4 requires the weight's column count to be a multiple "
@@ -84,6 +86,52 @@ class GPTQ(QuantAlgorithmBase):
             "hessian", torch.zeros((self.columns, self.columns), dtype=torch.float32)
         )
         self.register_buffer("nsamples", torch.tensor(0, dtype=torch.long))
+
+    @property
+    def wts_type(self):
+        """Weight quant type of the resolved recipe, else the configured fallback."""
+        return self._weights_cfg().get('quant_type', self._default_wts_type)
+
+    @property
+    def is_hif4(self):
+        return self.wts_type == 'hifloat4'
+
+    @property
+    def group_size(self):
+        """Group size of the resolved recipe; read per use, never cached."""
+        return self._weights_cfg().get('group_size')
+
+    def _weights_cfg(self):
+        """The weight settings the recipe resolved, or the legacy defaults."""
+        config = (self.quant_config or {}).get('weights_cfg') or {}
+        if config:
+            return config
+        return {
+            'strategy': 'channel',
+            'symmetric': True,
+            'quant_type': self._default_wts_type,
+        }
+
+    def _validate_resolved_dtype(self):
+        """Validate recipe overrides once the per-layer recipe is known."""
+        if self.is_hif4 and self.columns % self.HIFX4_GROUP_SIZE != 0:
+            raise ValueError(
+                "GPTQ: HiFloat4 requires the weight's column count to be a multiple "
+                "of {}, got {}.".format(self.HIFX4_GROUP_SIZE, self.columns)
+            )
+
+    def _weight_shape(self):
+        """Shape to size the Hessian by."""
+        weight = self.weight
+        if weight is not None:
+            return tuple(weight.shape)
+        w_size = getattr(self.args, 'w_size', None)
+        if w_size is not None:
+            return tuple(w_size)
+        raise ValueError(
+            'gptq needs the weight shape, but neither a context-supplied weight '
+            'nor args.w_size is available.'
+        )
 
     def forward(self, x):
         # Required by QuantAlgorithmBase (abstract); not actually used since GPTQ is
@@ -99,7 +147,7 @@ class GPTQ(QuantAlgorithmBase):
         (see WeightQuantizer.observe_input) -- self.is_observe (toggled in lockstep with the
         rest of the module tree by set_model_to_observe) is what actually gates real work.
         """
-        if not self.is_observe:
+        if not self._observing:
             return
         check_linear_input_dim(inp)
 
@@ -122,6 +170,7 @@ class GPTQ(QuantAlgorithmBase):
 
         if not torch.isfinite(self.hessian).all():
             raise RuntimeError("GPTQ's Hessian matrix has invalid value, inf or nan.")
+        self._batches_seen += 1
 
     def export_ptq_params(self):
         if int(self.nsamples.item()) == 0:
@@ -139,6 +188,75 @@ class GPTQ(QuantAlgorithmBase):
         )
         self.nsamples.fill_(int(params.get("nsamples", 0)))
 
+    @property
+    def batches_required(self):
+        """The Hessian is the input's second moment; without it there is no solve."""
+        if not self.has_recipe:
+            return 0
+        return (self.quant_config or {}).get('batch_num') or 1
+
+    def _accumulate_weight(self, weight):
+        """Only the activations matter; the weight is read when the solve runs."""
+
+    def _accumulate_activation(self, activation, weight):
+        """Same accumulation as :meth:`observe_input`, without the observe gate."""
+        activation = activation.detach()
+        if activation.ndim == 2:
+            activation = activation.unsqueeze(0)
+        batch_size = activation.shape[0]
+        flat = activation.reshape(-1, activation.shape[-1]).t()
+
+        self.hessian = self.hessian.to(flat.device)
+        current = int(self.nsamples.item())
+        total = current + batch_size
+        if total <= 0:
+            return
+        if current > 0:
+            self.hessian.mul_(current / total)
+        self.nsamples.fill_(total)
+        scaled = math.sqrt(2.0 / total) * flat.float()
+        self.hessian.add_(scaled.matmul(scaled.t()))
+        if not torch.isfinite(self.hessian).all():
+            raise RuntimeError("GPTQ's Hessian matrix has invalid value, inf or nan.")
+
+    def _solve(self):
+        weight = self.weight
+        if weight is None:
+            raise RuntimeError('gptq needs the layer weight, and none was supplied.')
+        if int(self.nsamples.item()) == 0:
+            raise RuntimeError(
+                'gptq solves from the input Hessian, and no calibration '
+                'activation reached it.'
+            )
+        self._validate_resolved_dtype()
+        self._deploy_weight = self.quantize(weight, self.quant_obj).to(weight.dtype)
+        self._deploy_scale_w, self._deploy_offset_w = self._scale_offset(weight)
+
+    def _scale_offset(self, weight):
+        """Quant factors, from the weight the solve started from."""
+        if self.is_hif4:
+            return None, None
+        reference = weight.clone().float()
+        if self.hessian is not None:
+            dead = torch.diag(self.hessian.to(reference.device)) == 0
+            reference[:, dead] = 0
+        weights_cfg = self._weights_cfg()
+        weight_min, weight_max = get_weight_min_max_by_granularity(
+            reference, {'weights_cfg': weights_cfg}
+        )
+        return calculate_scale_offset(
+            weight_max,
+            weight_min,
+            bool(weights_cfg.get('symmetric', True)),
+            self.wts_type,
+        )
+
+    def _deploy_params(self):
+        tensors = {'scale_w': self._deploy_scale_w, 'weight': self._deploy_weight}
+        if self._deploy_offset_w is not None:
+            tensors['offset_w'] = self._deploy_offset_w
+        return tensors, {}
+
     @torch.no_grad()
     def quantize(self, weight: torch.Tensor, quant_obj):
         """
@@ -153,6 +271,10 @@ class GPTQ(QuantAlgorithmBase):
         if int(self.nsamples.item()) == 0:
             return quant_obj(weight)
 
+        self._validate_resolved_dtype()
+        wts_type = self.wts_type
+        is_hif4 = self.is_hif4
+        group_size = self.group_size
         columns = self.columns
         orig_dtype = weight.dtype
         weight = weight.clone().float()
@@ -181,7 +303,7 @@ class GPTQ(QuantAlgorithmBase):
             err_block = torch.zeros_like(weight_block)
             hessian_inverse_block = hessian_inverse[i1:i2, i1:i2]
 
-            if self.is_hif4:
+            if is_hif4:
                 for g in range(0, count, self.HIFX4_GROUP_SIZE):
                     g2 = min(g + self.HIFX4_GROUP_SIZE, count)
                     w = weight_block[:, g:g2]
@@ -195,7 +317,14 @@ class GPTQ(QuantAlgorithmBase):
                 for i in range(count):
                     w = weight_block[:, i]
                     d = hessian_inverse_block[i, i]
-                    w_q = self._cal_quant_weight(w, scale_w, offset_w)
+                    w_q = self._cal_quant_weight(
+                        w,
+                        scale_w,
+                        offset_w,
+                        column_index=perm[i1 + i],
+                        wts_type=wts_type,
+                        group_size=group_size,
+                    )
                     err = (w - w_q) / d
                     weight_block[:, i] = w_q
                     weight_block[:, i + 1 :] -= err.unsqueeze(1).matmul(
@@ -209,9 +338,32 @@ class GPTQ(QuantAlgorithmBase):
 
         return weight_column_sorted[:, invperm].to(orig_dtype)
 
-    def _cal_quant_weight(self, w, scale_w, offset_w):
+    def _cal_quant_weight(
+        self, w, scale_w, offset_w, column_index=None, wts_type=None, group_size=None
+    ):
+        wts_type = self.wts_type if wts_type is None else wts_type
+        group_size = self.group_size if group_size is None else group_size
+        if group_size and column_index is not None:
+            # Match classic ``GPTQuant.cal_quant_weight`` per-group layout.
+            scale = (
+                None
+                if scale_w is None
+                else scale_w[:, column_index // group_size].unsqueeze(-1)
+            )
+            offset = (
+                None
+                if offset_w is None
+                else offset_w[:, column_index // group_size].unsqueeze(-1)
+            )
+            return quant_dequant_tensor(
+                w.unsqueeze(-1).repeat(1, 2),
+                wts_type,
+                scale,
+                offset,
+                group_size,
+            )[:, 0]
         return quant_dequant_tensor(
-            w.reshape(-1, 1), self.wts_type, scale_w, offset_w
+            w.reshape(-1, 1), wts_type, scale_w, offset_w
         ).reshape(-1)
 
     def _cal_quant_weight_group(self, w_group):
@@ -232,21 +384,17 @@ class GPTQ(QuantAlgorithmBase):
         return hessian_inverse.to(device)
 
     def _cal_scale_offset_static(self, weight):
-        # HiFloat4 self-scales internally; no external scale/offset needed.
         if self.is_hif4:
             return None, None
 
-        # get_weight_min_max_by_granularity/calculate_scale_offset only read strategy and
-        # symmetric off this dict -- both are fixed (int is always symmetric/per-channel here),
-        # so build it inline rather than storing it as an instance attribute.
+        weights_cfg = self._weights_cfg()
         weight_min, weight_max = get_weight_min_max_by_granularity(
-            weight, {'weights_cfg': {'strategy': 'channel'}}
+            weight, {'weights_cfg': weights_cfg}
         )
-
         scale_w, offset_w = calculate_scale_offset(
             weight_max,
             weight_min,
-            True,
+            bool(weights_cfg.get('symmetric', True)),
             self.wts_type,
         )
         return scale_w, offset_w

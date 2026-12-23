@@ -21,7 +21,7 @@ import weakref
 import torch.nn as nn
 import torch.nn.functional as F
 
-
+from amct_pytorch.algorithms.quant.base import WeightAlgoContext
 from amct_pytorch.common.utils.log import LOGGER
 from amct_pytorch.quantization.modules.quant_base import WeightQuantizer
 
@@ -65,7 +65,11 @@ class QuantLinear(nn.Module):
         self.args.w_size = self.linear.weight.data.shape
         self.w_bits = w_bits if w_bits is not None else args.w_bits
         self.a_bits = a_bits
-        self.weight_quantizer = WeightQuantizer(self.args, w_bits=self.w_bits)
+        # Layer name and recipe are filled in once the block is assembled.
+        self.algo_context = WeightAlgoContext(ori_module=linear, layer_name=name)
+        self.weight_quantizer = WeightQuantizer(
+            self.args, w_bits=self.w_bits, context=self.algo_context
+        )
         self.eval_mode = False
         self.cached_eval_weight = None
         self._cached_transform_key = None

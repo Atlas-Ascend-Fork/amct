@@ -1590,3 +1590,57 @@ def test_iter_ptq_units_for_load_keeps_non_moe_objects(target, attr):
     assert train_unit.module is load_unit.module is module
     assert train_unit.save_name == load_unit.save_name
     assert train_unit.metadata == load_unit.metadata
+
+
+# ---- module_prefix / quant_module_path (layerwise layer naming) ----------
+
+
+def test_module_prefix_defaults_to_checkpoint_prefix():
+    class _Adapter(BaseModel):
+        def __init__(self):  # bypass BaseModel.__init__ (needs a real checkpoint)
+            pass
+
+        def get_layer_weight_prefix(self, layer_idx):
+            return f"model.layers.{layer_idx}."
+
+    assert _Adapter().module_prefix(3) == "model.layers.3."
+
+
+def test_quant_module_path_keeps_block_relative_segments():
+    class _Adapter(BaseModel):
+        def __init__(self):
+            pass
+
+        def get_layer_weight_prefix(self, layer_idx):
+            return f"model.layers.{layer_idx}."
+
+    adapter = _Adapter()
+    assert (
+        adapter.quant_module_path("self_attn.q_proj", 0)
+        == "model.layers.0.self_attn.q_proj"
+    )
+    assert (
+        adapter.quant_module_path("mlp.experts.2.down_proj", 5)
+        == "model.layers.5.mlp.experts.2.down_proj"
+    )
+
+
+def test_module_prefix_raises_when_adapter_declares_no_prefix():
+    class _Adapter(BaseModel):
+        def __init__(self):
+            pass
+
+    with pytest.raises(NotImplementedError, match="_Adapter"):
+        _Adapter().module_prefix(0)
+
+
+def test_quant_module_path_rejects_empty_relative_name():
+    class _Adapter(BaseModel):
+        def __init__(self):
+            pass
+
+        def get_layer_weight_prefix(self, layer_idx):
+            return f"model.layers.{layer_idx}."
+
+    with pytest.raises(ValueError, match="relative_name"):
+        _Adapter().quant_module_path("", 0)

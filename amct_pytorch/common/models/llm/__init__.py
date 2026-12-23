@@ -17,6 +17,31 @@
 
 _REGISTERED = False
 
+# HuggingFace model_type -> (registry name, module path).
+# Data-driven so one adapter can be imported without the rest of the tree.
+# Only adapters that can build PTQ blocks are listed; the deployment-only
+# adapters (deepseek_v4_1, glm5_3/glm5_next, hy_v4, inkling2_mini, kimi_k3)
+# are intentionally absent and resolve_model_type names them in its error.
+_MODEL_TYPE_REGISTRATIONS = {
+    'deepseek_v32': ('deepseek_v3_2', '.deepseek.deepseek_v3_2.deepseekv3_2'),
+    'deepseek_v4': ('deepseek_v4', '.deepseek.deepseek_v4.deepseekv4'),
+    'glm5': ('glm5', '.glm.glm5.glm5'),
+    'glm_moe_dsa': ('glm5_2', '.glm.glm5_2.glm5_2'),
+    'hy_v3': ('hy_v3', '.hyv3.hyv3'),
+    'longcat_flash': ('longcat_lite', '.longcat.longcat_lite.longcat_lite'),
+    'longcat_next': ('longcat_next', '.longcat.longcat_next.longcat_next'),
+    'qwen3': ('qwen3', '.qwen.qwen3.qwen3'),
+    'qwen3_moe': ('qwen3_moe', '.qwen.qwen3.qwen3_moe'),
+    'qwen3_next': ('qwen3_next', '.qwen.qwen3_next.qwen3_next'),
+    'qwen3_5': ('qwen3_5', '.qwen.qwen3_5.qwen3_5'),
+    'qwen3_5_moe': ('qwen3_5_moe', '.qwen.qwen3_5.qwen3_5_moe'),
+    # Text-only Qwen3.5 checkpoints use the same adapters.
+    'qwen3_5_text': ('qwen3_5', '.qwen.qwen3_5.qwen3_5'),
+    'qwen3_5_moe_text': ('qwen3_5_moe', '.qwen.qwen3_5.qwen3_5_moe'),
+    'qwen3_6': ('qwen3_6', '.qwen.qwen3_6.qwen3_6'),
+    'qwen3_6_moe': ('qwen3_6_moe', '.qwen.qwen3_6.qwen3_6_moe'),
+}
+
 
 def register_llm_models():
     global _REGISTERED
@@ -46,4 +71,27 @@ def register_llm_models():
     _REGISTERED = True
 
 
-__all__ = ["register_llm_models"]
+def register_llm_model(model_type):
+    """Import and register the one adapter a checkpoint's model_type names."""
+    registration = _MODEL_TYPE_REGISTRATIONS.get(model_type)
+    if registration is None:
+        return None
+    name, module_path = registration
+    from importlib import import_module
+
+    import_module(module_path, package=__name__)
+    return name
+
+
+def available_llm_model_types():
+    """Return ``{model_type: registry_name}`` without importing any adapter."""
+    return {
+        model_type: name for model_type, (name, _) in _MODEL_TYPE_REGISTRATIONS.items()
+    }
+
+
+__all__ = [
+    "register_llm_models",
+    "register_llm_model",
+    "available_llm_model_types",
+]

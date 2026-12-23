@@ -17,9 +17,10 @@
 
 from __future__ import annotations
 
+from copy import copy
 import re
 
-import torch
+import torch.nn as nn
 from compressed_tensors.utils.safetensors_load import get_weight_mappings
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeDecoderLayer,
@@ -27,17 +28,22 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 
 from amct_pytorch.common.models import MODEL_REGISTRY
-from amct_pytorch.common.models.llm.common.base import PtqUnit
+from amct_pytorch.common.models.llm.common.base import BaseModel, PtqUnit
 from amct_pytorch.common.models.llm.common.deployment.schemes import (
     PLATFORM_QUANT_DTYPES,
 )
 from amct_pytorch.common.models.llm.common.moe_unpack import find_moe_module
-from amct_pytorch.common.models.llm.common.quant_apply import build_no_algo_args
+from amct_pytorch.common.models.llm.common.quant_apply import (
+    shared_expert_args as _shared_expert_args,
+)
 from amct_pytorch.common.models.llm.qwen.moe_common import (
     QuantGatedExperts,
     is_packed_experts,
+    pack_gated_expert_weights,
 )
 from amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5 import QuantQwen35MLP, Qwen3_5
+from amct_pytorch.common.utils.log import LOGGER
+from amct_pytorch.quantization.bit_policy import ensure_bit_policy
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
 
@@ -48,7 +54,7 @@ from amct_pytorch.quantization.modules.quant_linear import QuantLinear
     description="Qwen3.5 moe model adapter",
 )
 class Qwen3_5Moe(Qwen3_5):
-    _LAYER_RE = re.compile(r"model\.language_model\.layers\.(\d+)\.(.+)")
+    _LAYER_RE = re.compile(r"model\.(?:language_model\.)?layers\.(\d+)\.(.+)")
     _LINEAR_ATTN_PROJECTIONS = frozenset(
         {
             "linear_attn.in_proj_qkv",
@@ -60,10 +66,19 @@ class Qwen3_5Moe(Qwen3_5):
     )
 
     def __init__(self, args):
-        super().__init__(args)
-        self._weight_map = get_weight_mappings(self.model_path)
-        self.cls = Qwen3_5MoeDecoderLayer
+        # Build the structure-only model with the MoE text config directly:
+        # Qwen3_5.__init__ would build it from the dense Qwen3_5TextConfig
+        # first, so the shell model (and layerwise planning on it) would be the
+        # dense architecture instead of the MoE one.
+        BaseModel.__init__(self, args)
+        self.raw_config = self.config
         self.textconfig = Qwen3_5MoeTextConfig
+        self._update_config()
+        self.num_layers = self.config.num_hidden_layers
+        self.cls = Qwen3_5MoeDecoderLayer
+        self.model = self.empty_weights_model()
+        self._weight_map = get_weight_mappings(self.model_path)
+        self.parse_quant_mode()
 
     def parse_quant_mode(self):
         if "mlp" in self.quant_target:
@@ -123,7 +138,7 @@ class Qwen3_5Moe(Qwen3_5):
         if unsupported:
             raise ValueError(f"Unsupported Deployment modules: {unsupported}")
         for layer_idx in range(int(self.config.num_hidden_layers)):
-            prefix = f"model.language_model.layers.{layer_idx}.self_attn."
+            prefix = f"{self.get_layer_weight_prefix(layer_idx)}self_attn."
             qkv = {prefix + projection for projection in ("q_proj", "k_proj", "v_proj")}
             if (
                 self._is_full_attention_layer(layer_idx)
@@ -133,7 +148,7 @@ class Qwen3_5Moe(Qwen3_5):
                 raise ValueError(
                     f"{type(self).__name__} full-attention QKV must be selected together at layer {layer_idx}"
                 )
-            expert_prefix = f"model.language_model.layers.{layer_idx}.mlp.experts."
+            expert_prefix = f"{self.get_layer_weight_prefix(layer_idx)}mlp.experts."
             experts = {
                 f"{expert_prefix}{expert_idx}.{projection}"
                 for expert_idx in range(int(self.config.num_experts))
@@ -154,7 +169,9 @@ class Qwen3_5Moe(Qwen3_5):
         return super().get_layer_weight_prefix(layer_idx)
 
     def load_layer_weight(self, prefix):
-        return super().load_layer_weight(prefix)
+        state_dict = super().load_layer_weight(prefix)
+        state_dict = pack_gated_expert_weights(state_dict, expert_prefix="mlp.experts")
+        return state_dict
 
     def load_embed_state_dict(self):
         return super().load_embed_state_dict()
@@ -162,7 +179,7 @@ class Qwen3_5Moe(Qwen3_5):
     def block(self, layer_idx):
         return super().block(layer_idx)
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(
@@ -194,16 +211,44 @@ class Qwen3_5Moe(Qwen3_5):
             if quant_moe is not None:
                 experts = getattr(quant_moe, "experts", None)
                 if experts is not None and is_packed_experts(experts):
-                    quant_moe.experts = QuantGatedExperts(
-                        self.args, experts, group="moe.routed"
-                    )
+                    layerwise = getattr(self.args, "layerwise", False)
+                    if layerwise:
+                        LOGGER.logi(
+                            "layer {}: routed MoE experts are packed 3D parameters "
+                            "(no per-Linear module); layerwise quantization leaves "
+                            "them in float.".format(layer_idx),
+                            "layerwise",
+                        )
+                    else:
+                        quant_moe.experts = QuantGatedExperts(
+                            self.args, experts, group="moe.routed"
+                        )
                     shared_expert = getattr(quant_moe, "shared_expert", None)
                     if shared_expert is not None and not isinstance(
                         shared_expert, QuantQwen35MLP
                     ):
-                        shared_expert_args = build_no_algo_args(self.args)
+                        # The CLI skips PTQ algorithms on the shared expert
+                        # (build_no_algo_args); the layerwise pipeline solves
+                        # every selected Linear online, so it must keep them.
                         quant_moe.shared_expert = QuantQwen35MLP(
-                            shared_expert_args, shared_expert, group="moe.shared"
+                            _shared_expert_args(self.args),
+                            shared_expert,
+                            group="moe.shared",
+                        )
+                    shared_gate = getattr(quant_moe, "shared_expert_gate", None)
+                    if layerwise and isinstance(shared_gate, nn.Linear):
+                        policy = ensure_bit_policy(self.args)
+                        gate_w, gate_a = policy.linear_bits(
+                            name="shared_expert_gate", group="moe.shared"
+                        )
+                        gate_args = copy(self.args)
+                        gate_args.w_size = tuple(shared_gate.weight.shape)
+                        quant_moe.shared_expert_gate = QuantLinear(
+                            gate_args,
+                            shared_gate,
+                            w_bits=gate_w,
+                            a_bits=gate_a,
+                            name="shared_expert_gate",
                         )
 
         return decoder_layer

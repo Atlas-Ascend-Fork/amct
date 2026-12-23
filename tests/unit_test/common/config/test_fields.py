@@ -708,3 +708,13 @@ def test_quant_config_get_layer_config_inputs_fallback_enable_false():
     qc = QuantConfig(cfg, AlgorithmRegistry)
     layer_cfg = qc.get_layer_config("some_layer")
     assert layer_cfg["inputs_cfg"] == {"enable_quant": False}
+
+
+def test_required_algorithm_params_come_from_the_field_definitions():
+    from amct_pytorch.common.config.fields import required_algorithm_params
+
+    assert required_algorithm_params('awq') == AwqField.REQUIRED_PARAM_KEYS
+    assert (
+        required_algorithm_params('smoothquant') == SmoothQuantField.REQUIRED_PARAM_KEYS
+    )
+    assert required_algorithm_params('minmax') == ()

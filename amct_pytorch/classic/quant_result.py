@@ -364,7 +364,8 @@ class QuantResultWriter:
         if existing:
             raise ValueError(
                 "quant_result_dir '{}' already contains AMCT quant result file(s) "
-                "{}; refusing to overwrite or resume them.".format(result_dir, existing)
+                "{}; refusing to overwrite or resume them. Provide a new output "
+                'directory.'.format(result_dir, existing)
             )
 
     @property
@@ -977,21 +978,14 @@ def read_quant_unit(quant_result_dir, layer_name, manifest=None):
 
 
 def validate_source_model(model, source_model):
-    """Validate the source model's quantization identity before staging.
-
-    Only model type and source dtype are compared here. The artifact is
-    intentionally reusable across checkpoints that share this quantization
-    identity. Layer paths, original module types, and tensor dtypes and shapes
-    are validated while each replacement is staged, before any live module is
-    modified.
-    """
+    """Validate the source model's quantization identity before staging."""
     # Shape first: a non-mapping must fail as a validation error, not as an
     # AttributeError from inside the strict conversion.
     _check_required(source_model, _REQUIRED_SOURCE_MODEL_FIELDS, 'source_model')
     strict_mapping(source_model, 'source_model')
     actual = compute_model_fingerprint(model)
     mismatched = [
-        (field, source_model[field], actual[field])
+        (field, source_model[field], actual.get(field))
         for field in _REQUIRED_SOURCE_MODEL_FIELDS
         if source_model[field] != actual.get(field)
     ]
@@ -1088,44 +1082,55 @@ def _resolve_quant_module_class(entry):
         algorithms, _ = get_alg_name_from_config(quant_config.get('algorithm'))
     except ValueError as error:
         raise ValueError(
-            "quant config of layer '{}' must name exactly one algorithm.".format(
+            "quant config of layer '{}' must name at least one algorithm.".format(
                 layer_name
             )
         ) from error
-    if len(algorithms) != 1:
+    if not algorithms:
         raise ValueError(
-            "quant config of layer '{}' must name exactly one algorithm, got {}.".format(
+            "quant config of layer '{}' must name at least one algorithm, got {}.".format(
                 layer_name, algorithms
             )
         )
 
-    algorithm = algorithms[0]
-    registered_sources = AlgorithmRegistry.algo.get(algorithm)
-    if registered_sources is None:
-        raise ValueError(
-            "quant config of layer '{}' names algorithm '{}', which is not "
-            'registered in this installation.'.format(layer_name, algorithm)
-        )
     ori_module_type = entry['ori_module_type']
-    quant_cls = registered_sources.get(ori_module_type)
-    if quant_cls is None:
+    resolved = []
+    for algorithm in algorithms:
+        registered_sources = AlgorithmRegistry.algo.get(algorithm)
+        if registered_sources is None:
+            raise ValueError(
+                "quant config of layer '{}' names algorithm '{}', which is not "
+                'registered in this installation.'.format(layer_name, algorithm)
+            )
+        quant_cls = registered_sources.get(ori_module_type)
+        if quant_cls is None:
+            raise ValueError(
+                "algorithm '{}' has no registered quantize module for source type "
+                "'{}', required by layer '{}'.".format(
+                    algorithm, ori_module_type, layer_name
+                )
+            )
+        if not is_quant_result_supported(quant_cls):
+            raise ValueError(
+                "algorithm '{}' of layer '{}' does not support quant result reload "
+                'because its registered quantize class does not declare the artifact '
+                'contract.'.format(algorithm, layer_name)
+            )
+        if not isinstance(quant_cls, type):
+            raise ValueError(
+                "registered quantize module for algorithm '{}' and source type '{}' "
+                'is not a class.'.format(algorithm, ori_module_type)
+            )
+        resolved.append(quant_cls)
+    if len(set(resolved)) != 1:
         raise ValueError(
-            "algorithm '{}' has no registered quantize module for source type "
-            "'{}', required by layer '{}'.".format(
-                algorithm, ori_module_type, layer_name
+            "algorithms {} of layer '{}' resolve to different registered classes "
+            'for source type {}; a unit must reload as one class.'.format(
+                algorithms, layer_name, ori_module_type
             )
         )
-    if not is_quant_result_supported(quant_cls):
-        raise ValueError(
-            "algorithm '{}' of layer '{}' does not support quant result reload "
-            'because its registered quantize class does not declare the artifact '
-            'contract.'.format(algorithm, layer_name)
-        )
-    if not isinstance(quant_cls, type):
-        raise ValueError(
-            "registered quantize module for algorithm '{}' and source type '{}' "
-            'is not a class.'.format(algorithm, ori_module_type)
-        )
+    algorithm = algorithms[0]
+    quant_cls = resolved[0]
     from amct_pytorch.classic.quantize_op.quant_result_mixin import (
         QuantResultSupportMixin,
     )

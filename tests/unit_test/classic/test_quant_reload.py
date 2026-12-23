@@ -409,7 +409,7 @@ class TestReloadRejectsBadStructure:
             'quant_module_type': 'MinMaxQuant',
             'quant_config': {'algorithm': {'minmax': {}, 'awq': {}}},
         }
-        with pytest.raises(ValueError, match='exactly one algorithm'):
+        with pytest.raises(ValueError, match='resolve to different registered classes'):
             _resolve_quant_module_class(entry)
 
     def test_algorithm_outside_the_artifact_contract_is_rejected(self):

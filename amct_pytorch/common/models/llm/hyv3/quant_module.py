@@ -35,7 +35,7 @@ from amct_pytorch.common.models.llm.common.attention_forward import (
 )
 from amct_pytorch.common.models.llm.common.quant_apply import (
     QuantGatedMLP,
-    build_no_algo_args,
+    shared_expert_args,
 )
 from amct_pytorch.common.models.llm.qwen.moe_common import QuantGatedExperts
 from amct_pytorch.algorithms.quant import AlgoBuildContext
@@ -210,12 +210,18 @@ class QuantHYV3MoE(nn.Module):
         self.args = args
         self.top_k = moe_module.top_k
         self.gate = moe_module.gate
-        self.experts = QuantGatedExperts(args, moe_module.experts, group="moe.routed")
+        if getattr(args, "layerwise", False):
+            # Packed 3D experts stay in float under layerwise.
+            self.experts = moe_module.experts
+        else:
+            self.experts = QuantGatedExperts(
+                args, moe_module.experts, group="moe.routed"
+            )
         self.register_buffer(
             "e_score_correction_bias", moe_module.e_score_correction_bias
         )
         self.enable_moe_fp32_combine = moe_module.enable_moe_fp32_combine
-        shared_args = build_no_algo_args(args)
+        shared_args = shared_expert_args(args)
         self.shared_experts = QuantHYV3MLP(
             shared_args, moe_module.shared_experts, group="moe.shared"
         )

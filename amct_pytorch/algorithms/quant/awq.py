@@ -14,16 +14,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+import copy
 import math
 
 import torch
 
+from amct_pytorch.algorithms.quant.calibration import CalibrationAlgorithm
+from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
 from amct_pytorch.classic.quantize_op.utils import (
     get_weight_min_max_by_granularity,
     calculate_scale_offset,
 )
 from amct_pytorch.common.utils.quant_util import quant_dequant_tensor
-from amct_pytorch.common.utils.vars import MXFP4_E2M1
+from amct_pytorch.common.utils.vars import (
+    FLOAT4_E2M1,
+    INT4,
+    INT8,
+    MXFP4_E2M1,
+)
 
 TOKENS_NUM = 512
 MAX_SHRINK = 0.5
@@ -145,3 +153,64 @@ def calculate_scale_offset_by_granularity(weight, quant_config):
     )
 
     return scale_w, offset_w
+
+
+@ALGO_REGISTRY.register(
+    name="awq",
+    description="Search a per-channel scale that protects salient weights.",
+    targets=("weight",),
+    classic_algorithm="awq",
+    requires_activations=True,
+    layerwise_only=True,
+)
+class AWQ(CalibrationAlgorithm):
+    """Runs the grid search once, on the first calibration input it sees."""
+
+    def __init__(self, args, w_bits=None, context=None):
+        super().__init__(args, w_bits=w_bits, context=context)
+        self.scale = None
+        self.scale_w = None
+        self.offset_w = None
+        self._first_input = None
+        self._searched = False
+
+    def _accumulate_weight(self, weight):
+        """Nothing per pass: the search reads the weight when it runs."""
+
+    def _accumulate_activation(self, activation, weight):
+        """Keep the first batch; the search scores candidates against it."""
+        if self._first_input is None:
+            self._first_input = activation.detach().clone()
+
+    def _solve(self):
+        if self._searched:
+            return
+        module = getattr(self.context, 'ori_module', None)
+        if module is None or self._first_input is None:
+            raise RuntimeError(
+                "layer '{}' selects awq, whose grid search needs the layer input "
+                'and the original module; one of them never arrived.'.format(
+                    getattr(self.context, 'layer_name', '<unknown>')
+                )
+            )
+        # Work on copies: search_scale/apply_scale mutate the module in place.
+        module_copy = copy.deepcopy(module)
+        inputs = self._first_input.detach().clone().to(self.weight.device)
+        scale_awq = search_scale(inputs, [module_copy], module_copy, self.quant_config)
+        # search_scale restores state after each candidate; apply the winner once.
+        apply_scale(scale_awq, module_copy, inputs)
+        self.scale = 1 / scale_awq.detach()
+        wts_type = (self.quant_config or {}).get('weights_cfg', {}).get('quant_type')
+        if wts_type in (INT4, INT8, FLOAT4_E2M1):
+            self.scale_w, self.offset_w = calculate_scale_offset_by_granularity(
+                module_copy.weight.data, self.quant_config
+            )
+        self._searched = True
+
+    def _deploy_params(self):
+        tensors = {'scale': self.scale}
+        if self.scale_w is not None:
+            tensors['scale_w'] = self.scale_w
+        if self.offset_w is not None:
+            tensors['offset_w'] = self.offset_w
+        return tensors, {}

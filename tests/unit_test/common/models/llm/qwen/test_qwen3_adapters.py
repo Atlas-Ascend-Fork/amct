@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from torch import nn
 
 from amct_pytorch.common.models import MODEL_REGISTRY
@@ -192,6 +193,52 @@ def test_qwen3_5_uses_model_language_model_prefix():
 def test_qwen3_next_uses_model_layers_prefix():
     obj = _stub_adapter(Qwen3Next, [MOE])
     assert obj.get_layer_weight_prefix(5) == "model.layers.5."
+
+
+# ---- module_prefix -------------------------------------------------------
+# The checkpoint prefix and the *module* path diverge for qwen3_5: the
+# checkpoint nests the text backbone under ``model.language_model.``, but the
+# causal-LM class AMCT builds (Qwen3_5ForCausalLM) exposes it at
+# ``model.layers.``.  Layerwise artifacts key on the module path.
+
+
+def test_qwen3_5_module_prefix_differs_from_checkpoint_prefix():
+    obj = _stub_adapter(Qwen3_5, [MLP])
+    assert obj.get_layer_weight_prefix(2) == "model.language_model.layers.2."
+    assert obj.module_prefix(2) == "model.layers.2."
+
+
+def test_qwen3_5_moe_module_prefix_inherits_causal_lm_layout():
+    obj = _stub_adapter(Qwen3_5Moe, [MOE])
+    assert obj.module_prefix(0) == "model.layers.0."
+
+
+def test_qwen3_module_prefix_matches_checkpoint_prefix():
+    obj = _stub_adapter(Qwen3, [MLP])
+    assert obj.module_prefix(7) == obj.get_layer_weight_prefix(7)
+
+
+def test_qwen3_5_quant_module_path_resolves_in_causal_lm():
+    """The generated path must be a real submodule of Qwen3_5ForCausalLM."""
+    from transformers import AutoModelForCausalLM
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    config = Qwen3_5TextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=128,
+        layer_types=["full_attention"],
+    )
+    with torch.device("meta"):
+        float_model = AutoModelForCausalLM.from_config(config)
+
+    obj = _stub_adapter(Qwen3_5, [ATTN_LINEAR])
+    for relative in ("self_attn.q_proj", "self_attn.o_proj", "mlp.down_proj"):
+        layer_name = obj.quant_module_path(relative, 0)
+        assert isinstance(float_model.get_submodule(layer_name), nn.Module)
 
 
 # ---- tensorwise deployment selection (Qwen3 dense) -----------------------
@@ -596,3 +643,83 @@ def test_qwen3_5_moe_iter_deploy_bindings_raises_on_malformed_expert_name():
 
     with pytest.raises(ValueError, match="Unexpected Qwen3.5 MoE expert module name"):
         list(obj.iter_deploy_bindings(layer_idx=0, block=block))
+
+
+def test_qwen3_5_text_only_checkpoint_uses_model_layers_prefix():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    obj = Qwen3_5.__new__(Qwen3_5)
+    obj.raw_config = Qwen3_5TextConfig(
+        num_hidden_layers=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+    )
+    assert obj._is_multimodal_checkpoint is False
+    assert obj.get_layer_weight_prefix(3) == "model.layers.3."
+    assert obj._embed_base_prefix() == "model."
+    assert obj.module_prefix(3) == "model.layers.3."
+
+
+def test_qwen3_5_multimodal_checkpoint_keeps_language_model_prefix():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+
+    obj = Qwen3_5.__new__(Qwen3_5)
+    obj.raw_config = Qwen3_5Config(
+        text_config={
+            "num_hidden_layers": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+        }
+    )
+    assert obj._is_multimodal_checkpoint is True
+    assert obj.get_layer_weight_prefix(3) == "model.language_model.layers.3."
+    assert obj._embed_base_prefix() == "model.language_model."
+    assert obj.module_prefix(3) == "model.layers.3."
+
+
+def test_qwen3_5_text_only_update_config_reads_fields_directly():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import (
+        Qwen3_5TextConfig,
+    )
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5TextConfig as ModelTextConfig,
+    )
+
+    obj = Qwen3_5.__new__(Qwen3_5)
+    obj.config = Qwen3_5TextConfig(
+        num_hidden_layers=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+    )
+    obj.textconfig = ModelTextConfig
+    obj._update_config()
+    assert obj.config.num_hidden_layers == 1
+
+
+def test_qwen3_5_moe_text_only_checkpoint_uses_model_layers_prefix():
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
+        Qwen3_5MoeTextConfig,
+    )
+
+    obj = Qwen3_5Moe.__new__(Qwen3_5Moe)
+    obj.raw_config = Qwen3_5MoeTextConfig(
+        num_hidden_layers=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_experts=4,
+        moe_intermediate_size=32,
+    )
+    assert obj._is_multimodal_checkpoint is False
+    assert obj.get_layer_weight_prefix(2) == "model.layers.2."

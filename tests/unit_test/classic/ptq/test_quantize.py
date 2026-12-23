@@ -200,7 +200,25 @@ def test_quantize_passes_user_config_through():
 
 def test_quantize_rejects_non_module_model():
     with pytest.raises(TypeError):
-        quantize("not_a_module")
+        quantize(123)
+
+
+def test_quantize_treats_a_model_path_as_layerwise(tmp_path, monkeypatch):
+    """A str is a checkpoint path, and that pipeline's output is its artifact."""
+    monkeypatch.setattr(
+        QUANTIZE_MODULE,
+        '_quantize_layerwise_entry',
+        lambda model, config, directory: ('layerwise', directory),
+    )
+
+    pipeline, directory = quantize(
+        "not_a_checkpoint",
+        {'quant_cfg': {'weights': {'type': 'int8', 'strategy': 'channel'}}},
+        str(tmp_path / 'result'),
+    )
+
+    assert pipeline == 'layerwise'
+    assert directory == str(tmp_path / 'result')
 
 
 def test_quantize_rejects_non_dict_config():

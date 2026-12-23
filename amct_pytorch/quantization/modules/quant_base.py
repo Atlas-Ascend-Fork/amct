@@ -39,9 +39,10 @@ def get_algo_names_by_target(args, target):
     return selected
 
 
-def build_algorithms_by_target(args, target, *ctor_args):
+def build_algorithms_by_target(args, target, *ctor_args, context=None):
     algorithms = nn.ModuleDict()
     algo_names = get_algo_names_by_target(args, target)
+    layerwise = bool(getattr(args, "layerwise", False))
     for algo_name in algo_names:
         algo_item = ALGO_REGISTRY.get_item(algo_name)
         targets = tuple(algo_item.metadata.get("targets", ()))
@@ -49,12 +50,21 @@ def build_algorithms_by_target(args, target, *ctor_args):
             raise ValueError(
                 f"Algorithm '{algo_name}' is missing registry metadata 'targets'."
             )
+        if algo_item.metadata.get("layerwise_only") and not layerwise:
+            raise ValueError(
+                f"Algorithm '{algo_name}' is only available to layerwise "
+                "quantization (quantize(..., config={'pipeline': 'layerwise'})). "
+                "The full pipeline builds its calibration modules from the "
+                "classic registry; remove it from --algos."
+            )
         if target not in targets:
             raise ValueError(
                 f"Algorithm '{algo_name}' cannot be used for target '{target}'. "
                 f"Declared targets: {targets}"
             )
-        algorithms[algo_name] = _build_algorithm(algo_item.target, args, *ctor_args)
+        algorithms[algo_name] = _build_algorithm(
+            algo_item.target, args, *ctor_args, context=context
+        )
     if target == "structure":
         if len(algorithms) == 0:
             return None
@@ -67,7 +77,7 @@ def build_algorithms_by_target(args, target, *ctor_args):
         return algorithms
 
 
-def _build_algorithm(algo_cls, args, *ctor_args):
+def _build_algorithm(algo_cls, args, *ctor_args, context=None):
     init_params = list(signature(algo_cls.__init__).parameters.values())
     positional_params = [
         param
@@ -75,9 +85,15 @@ def _build_algorithm(algo_cls, args, *ctor_args):
         if param.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
     ]
     has_varargs = any(param.kind == Parameter.VAR_POSITIONAL for param in init_params)
+    has_var_keyword = any(param.kind == Parameter.VAR_KEYWORD for param in init_params)
+    names = {param.name for param in init_params}
+    # Only pass context to algorithms that accept it.
+    kwargs = {}
+    if context is not None and (has_var_keyword or 'context' in names):
+        kwargs['context'] = context
     if has_varargs or len(positional_params) > 1:
-        return algo_cls(args, *ctor_args)
-    return algo_cls(args)
+        return algo_cls(args, *ctor_args, **kwargs)
+    return algo_cls(args, **kwargs)
 
 
 class ActivationQuantizer(torch.nn.Module):
@@ -125,10 +141,11 @@ class ActivationQuantizer(torch.nn.Module):
 
 
 class WeightQuantizer(torch.nn.Module):
-    def __init__(self, args, w_bits=None):
+    def __init__(self, args, w_bits=None, context=None):
         super(WeightQuantizer, self).__init__()
         self.args = args
         self.bits = w_bits if w_bits is not None else args.w_bits
+        self.context = context
         self.algorithms = nn.ModuleDict()
         self._init_algo()
 
@@ -203,4 +220,6 @@ class WeightQuantizer(torch.nn.Module):
         return params
 
     def _init_algo(self):
-        self.algorithms = build_algorithms_by_target(self.args, "weight", self.bits)
+        self.algorithms = build_algorithms_by_target(
+            self.args, "weight", self.bits, context=self.context
+        )

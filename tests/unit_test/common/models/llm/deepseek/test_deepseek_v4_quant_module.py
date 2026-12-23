@@ -337,3 +337,21 @@ def test_quant_v4_indexer_attn_linear_binds_and_runs_activation_quantizers():
             handle.remove()
 
     assert not torch.allclose(wq_outputs[0], wq_outputs[2])
+
+
+def test_quant_v4_attention_layerwise_disables_wo_a_quantizer():
+    args = _quant_args(algos=["gptq"])
+    args.layerwise = True
+    qattn = QuantV4Attention(args, _FakeV4Attention())
+
+    assert qattn.wo_a_weight_quantizer is None
+    o = torch.randn(1, 2, qattn.n_local_groups, qattn.head_dim)
+    out = qattn._wo_a_apply(o)
+    assert out.shape == (1, 2, qattn.n_local_groups, qattn.o_lora_rank)
+
+
+def test_quant_v4_attention_non_layerwise_keeps_wo_a_quantizer():
+    args = _quant_args(algos=["gptq"])
+    qattn = QuantV4Attention(args, _FakeV4Attention())
+
+    assert qattn.wo_a_weight_quantizer is not None

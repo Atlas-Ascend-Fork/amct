@@ -37,3 +37,11 @@ class GLM5(DeepseekV32):
         super().__init__(args)
         self.config = AutoConfig.from_pretrained(os.path.join(CUR_DIR, "config.json"))
         self.model = self.empty_weights_model()
+
+    def source_model_type(self, raw_model_config):
+        """The checkpoint's own model_type, not the bundled structure config."""
+        if isinstance(raw_model_config, dict):
+            model_type = raw_model_config.get('model_type')
+            if isinstance(model_type, str) and model_type.strip():
+                return model_type
+        return super().source_model_type(raw_model_config)

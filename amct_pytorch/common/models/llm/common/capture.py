@@ -26,7 +26,12 @@ class Catcher(nn.Module):
         self.module = module
         self.dataset = dataset
         self.index = 0
-        self.layer_type = getattr(module, "layer_type", "linear_attention")
+        # transformers >= 5.20 renamed the per-layer attribute to ``block_type``.
+        self.layer_type = (
+            getattr(module, "layer_type", None)
+            or getattr(module, "block_type", None)
+            or "linear_attention"
+        )
         self.attention_type = getattr(module, "attention_type", None)
         self.attention_mask = None
         self.position_ids = None

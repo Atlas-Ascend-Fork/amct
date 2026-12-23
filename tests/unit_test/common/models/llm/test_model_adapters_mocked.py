@@ -434,6 +434,47 @@ class TestQwen35Mocked:
         model.apply_quant_attn(dl)
         assert captured["attn_cls"] is QuantQwen35LinearAttn
 
+    def test_qwen3_5_apply_quant_attn_accepts_block_type(self, monkeypatch):
+        """transformers >= 5.20 names the layer kind ``block_type``."""
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Config
+
+        from amct_pytorch.common.models.llm.qwen.qwen3_5.quant_module import (
+            QuantQwen35LinearAttn,
+        )
+        from amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5 import Qwen3_5
+
+        cfg = Qwen3_5Config(
+            text_config={
+                "num_hidden_layers": 2,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 100,
+                "max_position_embeddings": 512,
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": False,
+            }
+        )
+        _mock_base_deps_wrapper(monkeypatch, cfg)
+        model = Qwen3_5(_make_mock_args(quant_target=["attn-linear"]))
+        dl = nn.Module()
+        dl.block_type = "linear_attention"
+        dl.linear_attn = nn.Module()
+        captured = {}
+
+        def _mock(args, dl_in, attn_cls):
+            captured["attn_cls"] = attn_cls
+
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5.apply_quant_to_attn",
+            _mock,
+        )
+        model.apply_quant_attn(dl)
+        assert captured["attn_cls"] is QuantQwen35LinearAttn
+
     def test_qwen3_5_apply_quant_attn_default(self, monkeypatch):
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Config
 
@@ -860,6 +901,43 @@ class TestQwen35MoeMocked:
         assert model.num_layers == 2
         assert model.cls is Qwen3_5MoeDecoderLayer
 
+    def test_qwen3_5_moe_init_builds_moe_shell_model(self, monkeypatch):
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+            Qwen3_5MoeConfig,
+            Qwen3_5MoeForCausalLM,
+        )
+
+        from amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe import Qwen3_5Moe
+
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe.get_weight_mappings",
+            lambda path: {},
+        )
+        cfg = Qwen3_5MoeConfig(
+            text_config={
+                "num_hidden_layers": 2,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 100,
+                "max_position_embeddings": 512,
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": False,
+                "num_experts": 4,
+                "moe_intermediate_size": 64,
+                "n_routed_experts": 4,
+                "n_shared_experts": 0,
+            }
+        )
+        _mock_base_deps_wrapper(monkeypatch, cfg)
+        model = Qwen3_5Moe(_make_mock_args(quant_target=["moe"]))
+        assert isinstance(model.model, Qwen3_5MoeForCausalLM)
+        assert model.config.model_type == "qwen3_5_moe_text"
+        assert hasattr(model.model.model.layers[0].mlp, "experts")
+
     def test_qwen3_5_moe_parse_quant_mode_rejects_mlp(self, monkeypatch):
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
             Qwen3_5MoeConfig,
@@ -1082,6 +1160,84 @@ class TestQwen35MoeMocked:
         )
         model.build_quant_block(0)
         assert captured.get("called") is True
+
+    def test_qwen3_5_moe_layerwise_keeps_shared_expert_algorithms_and_gate(
+        self, monkeypatch
+    ):
+        """The layerwise solver needs algorithms on every selected Linear."""
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+            Qwen3_5MoeConfig,
+        )
+
+        from amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe import Qwen3_5Moe
+        from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe.get_weight_mappings",
+            lambda path: {},
+        )
+        cfg = Qwen3_5MoeConfig(
+            text_config={
+                "num_hidden_layers": 2,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 100,
+                "max_position_embeddings": 512,
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": False,
+                "num_experts": 4,
+                "moe_intermediate_size": 64,
+                "n_routed_experts": 4,
+                "n_shared_experts": 1,
+            }
+        )
+        _mock_base_deps_wrapper(monkeypatch, cfg)
+        from amct_pytorch.algorithms.quant import register_algorithms
+        from amct_pytorch.quantization.dtypes import register_dtype
+
+        register_algorithms()
+        register_dtype()
+        args = _make_mock_args(quant_target=["moe"], layerwise=True)
+        args.algos = ["minmax"]
+        args.quant_dtype = "int"
+        args.bit_policy = None
+        model = Qwen3_5Moe(args)
+        dl = nn.Module()
+        moe = nn.Module()
+        moe.experts = type(
+            "PE", (), {"gate_up_proj": None, "down_proj": None, "num_experts": 4}
+        )()
+        moe.shared_expert = nn.Module()
+        moe.shared_expert_gate = nn.Linear(4, 1, bias=False)
+        dl.mlp = moe
+        monkeypatch.setattr(model, "block", lambda idx: dl)
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe.find_moe_module",
+            lambda dl_in: dl_in.mlp,
+        )
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe.QuantGatedExperts",
+            lambda args_in, experts, **kwargs: experts,
+        )
+        captured = {}
+
+        class _MockQwen35MLP:
+            def __new__(cls, args_in, module, **kwargs):
+                captured["algos"] = list(args_in.algos)
+                captured["module"] = module
+                return module
+
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.qwen.qwen3_5.qwen3_5_moe.QuantQwen35MLP",
+            _MockQwen35MLP,
+        )
+        model.build_quant_block(0)
+        assert captured.get("algos") == ["minmax"]
+        assert isinstance(moe.shared_expert_gate, QuantLinear)
 
     def test_qwen3_5_moe_build_quant_block_moe_no_experts(self, monkeypatch):
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (

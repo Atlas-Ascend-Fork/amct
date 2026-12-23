@@ -29,6 +29,9 @@ def seed_everything(seed: int = 0):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.npu.manual_seed(seed)
-    torch.npu.manual_seed_all(seed)
+    # Skip the NPU RNG when torch_npu is not loaded.
+    npu = getattr(torch, 'npu', None)
+    if npu is not None:
+        npu.manual_seed(seed)
+        npu.manual_seed_all(seed)
     set_seed(seed)

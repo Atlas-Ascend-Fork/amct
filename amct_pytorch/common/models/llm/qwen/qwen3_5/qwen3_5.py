@@ -22,7 +22,6 @@ import re
 from functools import cached_property
 from pathlib import Path
 
-import torch
 from safetensors import safe_open
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5DecoderLayer,
@@ -53,7 +52,7 @@ from amct_pytorch.common.models.llm.qwen.qwen3_5.quant_module import (
     description="Qwen3.5 dense model adapter",
 )
 class Qwen3_5(BaseModel):
-    _LAYER_RE = re.compile(r"model\.language_model\.layers\.(\d+)\.(.+)")
+    _LAYER_RE = re.compile(r"model\.(?:language_model\.)?layers\.(\d+)\.(.+)")
     _LINEAR_ATTN_PROJECTIONS = frozenset(
         {
             "linear_attn.in_proj_qkv",
@@ -66,6 +65,7 @@ class Qwen3_5(BaseModel):
 
     def __init__(self, args):
         super().__init__(args)
+        self.raw_config = self.config
         self.textconfig = Qwen3_5TextConfig
         self._update_config()
         self.num_layers = self.config.num_hidden_layers
@@ -129,7 +129,7 @@ class Qwen3_5(BaseModel):
         if unsupported:
             raise ValueError(f"Unsupported Deployment modules: {unsupported}")
         for layer_idx in range(int(self.config.num_hidden_layers)):
-            layer_prefix = f"model.language_model.layers.{layer_idx}."
+            layer_prefix = f"{self.get_layer_weight_prefix(layer_idx)}"
             mlp = {
                 layer_prefix + "mlp." + projection
                 for projection in ("gate_proj", "up_proj", "down_proj")
@@ -182,8 +182,22 @@ class Qwen3_5(BaseModel):
     def empty_weights_model(self):
         return super().empty_weights_model()
 
+    @property
+    def _is_multimodal_checkpoint(self) -> bool:
+        """Whether config.json is the multimodal wrapper (has a text_config)."""
+        raw = getattr(self, "raw_config", None)
+        if raw is not None:
+            return hasattr(raw, "text_config")
+        return True
+
     def get_layer_weight_prefix(self, layer_idx: int) -> str:
-        return f"model.language_model.layers.{layer_idx}."
+        if self._is_multimodal_checkpoint:
+            return f"model.language_model.layers.{layer_idx}."
+        return f"model.layers.{layer_idx}."
+
+    def module_prefix(self, layer_idx: int) -> str:
+        """Module path prefix differs from the checkpoint prefix here."""
+        return f"model.layers.{layer_idx}."
 
     def load_layer_weight(self, prefix):
         return super().load_layer_weight(prefix)
@@ -194,7 +208,7 @@ class Qwen3_5(BaseModel):
     def block(self, layer_idx):
         return super().block(layer_idx)
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(
@@ -226,7 +240,11 @@ class Qwen3_5(BaseModel):
         return decoder_layer
 
     def apply_quant_attn(self, decoder_layer):
-        layer_type = decoder_layer.layer_type
+        # transformers >= 5.20 renamed the per-layer attribute from
+        # ``layer_type`` to ``block_type``; both name the same layer_types entry.
+        layer_type = getattr(decoder_layer, "layer_type", None) or getattr(
+            decoder_layer, "block_type", None
+        )
         if layer_type == "linear_attention":
             attn_cls = QuantQwen35LinearAttn
             quant_attn = getattr(decoder_layer, "linear_attn", None)
@@ -255,7 +273,12 @@ class Qwen3_5(BaseModel):
         return None
 
     def _update_config(self):
-        self.config = self.textconfig(**self.config.text_config.to_dict())
+        # Multimodal top-level configs nest the text config; text-only
+        # checkpoints carry the text config fields directly.
+        source = getattr(self.config, "text_config", self.config)
+        self.config = self.textconfig(**source.to_dict())
 
     def _embed_base_prefix(self) -> str:
-        return "model.language_model."
+        if self._is_multimodal_checkpoint:
+            return "model.language_model."
+        return "model."

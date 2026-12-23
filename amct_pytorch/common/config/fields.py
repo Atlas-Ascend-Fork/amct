@@ -322,6 +322,8 @@ class QuantCfgField:
 
 
 class AwqField:
+    REQUIRED_PARAM_KEYS = ('grids_num',)
+
     def __init__(self, attrs):
         self.attrs = attrs
         self.grids_num = None
@@ -357,6 +359,8 @@ class GptqField:
 
 
 class SmoothQuantField:
+    REQUIRED_PARAM_KEYS = ('smooth_strength',)
+
     def __init__(self, attrs):
         self.attrs = attrs
         self.smooth_strength = None
@@ -488,6 +492,28 @@ class CustomAlgField:
         return self.value
 
 
+ALGORITHM_FIELD_CLASSES = {
+    'awq': AwqField,
+    'gptq': GptqField,
+    'smoothquant': SmoothQuantField,
+    'auto_smooth': AutoSmoothField,
+    'minmax': MinmaxField,
+    'mxquant': MxQuant,
+    'cast': CastField,
+    'custom': CustomAlgField,
+}
+
+
+def required_algorithm_params(algorithm_name):
+    """Settings the classic field for ``algorithm_name`` requires.
+
+    Derived from the field class that validates the algorithm's config, so a
+    new algorithm declares its required settings once, next to its validation.
+    """
+    field_cls = ALGORITHM_FIELD_CLASSES.get(algorithm_name)
+    return tuple(getattr(field_cls, 'REQUIRED_PARAM_KEYS', ()))
+
+
 class AlgorithmField:
     def __init__(self, alg_cfg, alg_reg):
         alg_names, alg_attrs = get_alg_name_from_config(alg_cfg)
@@ -500,16 +526,7 @@ class AlgorithmField:
                     f'Not support algorithm {alg_name}, pls register it first'
                 )
 
-        registed_algo_field = {
-            'awq': AwqField,
-            'gptq': GptqField,
-            'smoothquant': SmoothQuantField,
-            'auto_smooth': AutoSmoothField,
-            'minmax': MinmaxField,
-            'mxquant': MxQuant,
-            'cast': CastField,
-            'custom': CustomAlgField,
-        }
+        registed_algo_field = ALGORITHM_FIELD_CLASSES
 
         self.algs = []
         # Dedup is a standalone pass over sorted(alg_names) so that a set-form config

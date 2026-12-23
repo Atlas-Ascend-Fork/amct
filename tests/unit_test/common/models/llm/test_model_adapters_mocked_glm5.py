@@ -446,7 +446,7 @@ class TestGLM5_2BlockMethods:
         assert result is fake_layer
         fake_layer.load_state_dict.assert_called_once_with(fake_sd, strict=True)
         fake_layer.eval.assert_called_once()
-        fake_layer.eval.return_value.bfloat16.assert_called_once()
+        fake_layer.eval.return_value.to.assert_called_once_with(torch.bfloat16)
 
     def test_build_block_for_forward_captures_topk(self, monkeypatch):
         """_build_block_for_forward hooks forward to capture topk_indices."""
@@ -1642,3 +1642,48 @@ def test_forward_no_quant_equivalence_under_non_identity_transform(monkeypatch):
     transformed_out = _run_glm_attn_forward(quant_attn)
 
     assert torch.allclose(transformed_out, plain_out, atol=1e-5)
+
+
+class TestGLM5SourceModelType:
+    def test_glm5_records_the_checkpoint_model_type(self):
+        from amct_pytorch.common.models.llm.glm.glm5.glm5 import GLM5
+
+        adapter = GLM5.__new__(GLM5)
+        adapter.model = type(
+            "M", (), {"config": SimpleNamespace(model_type="deepseek_v32")}
+        )()
+        assert adapter.source_model_type({"model_type": "glm5"}) == "glm5"
+
+    def test_glm5_falls_back_to_the_built_config(self):
+        from amct_pytorch.common.models.llm.glm.glm5.glm5 import GLM5
+
+        adapter = GLM5.__new__(GLM5)
+        adapter.model = type(
+            "M", (), {"config": SimpleNamespace(model_type="deepseek_v32")}
+        )()
+        assert adapter.source_model_type({}) == "deepseek_v32"
+
+
+class TestGLM52LayerwiseCapture:
+    def test_begin_block_forward_pass_resets_the_active_capture(self):
+        """Calibration and solved passes each start with an empty index list."""
+        adapter = GLM5_2.__new__(GLM5_2)
+        adapter._active_dsa_pass = [torch.tensor([1])]
+        adapter._dsa_topk_indices = adapter._active_dsa_pass
+        adapter.begin_block_forward_pass()
+        assert adapter._active_dsa_pass == []
+        assert adapter._dsa_topk_indices is adapter._active_dsa_pass
+
+
+class TestGLM52LayerwiseRecipe:
+    def test_glm5_2_filters_raw_and_plain_projections(self):
+        adapter = GLM5_2.__new__(GLM5_2)
+        adapter.args = SimpleNamespace(quant_dtype="int")
+        assert adapter.layerwise_unit_filter(0, "self_attn.q_b_proj") is True
+        assert adapter.layerwise_unit_filter(0, "self_attn.kv_b_proj") is False
+        assert adapter.layerwise_unit_filter(0, "self_attn.q_a_proj") is False
+
+    def test_glm5_2_rejects_let_recipe(self):
+        adapter = GLM5_2.__new__(GLM5_2)
+        with pytest.raises(ValueError, match="algorithm 'let' is not supported"):
+            adapter.validate_layerwise_recipe(["let"])

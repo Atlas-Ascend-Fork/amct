@@ -218,3 +218,37 @@ def test_quant_longcat_experts_uses_moe_routed_bit_policy():
     assert routed_mod.input_quant.bits == 4
     assert ptq_mod.gate_proj.weight_quantizer.bits == 4
     assert ptq_mod.input_quant.bits == 4
+
+
+def test_layerwise_unit_filter_drops_router_classifier():
+    model = LongcatLite.__new__(LongcatLite)
+    assert model.layerwise_unit_filter(0, "mlp.router.classifier") is False
+    assert model.layerwise_unit_filter(0, "self_attn.0.q_a_proj") is True
+    assert model.layerwise_unit_filter(0, "mlps.0.gate_proj") is True
+
+
+def test_layerwise_block_logs_packed_experts_with_layer_number(monkeypatch):
+    from amct_pytorch.common.models.llm.longcat.longcat_lite import longcat_lite
+
+    messages = []
+    monkeypatch.setattr(
+        longcat_lite.LOGGER,
+        "logi",
+        lambda message, module=None: messages.append(message),
+    )
+    model = LongcatLite.__new__(LongcatLite)
+    model.args = SimpleNamespace(layerwise=True)
+    model.quant_target = ["moe"]
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.experts = torch.nn.Module()
+    model.block = lambda layer_idx: layer
+
+    result = model.build_quant_block(3)
+
+    assert result is layer
+    assert layer.mlp.experts is not None
+    assert any(
+        "layer 3: routed MoE experts are packed 3D parameters" in message
+        for message in messages
+    )
