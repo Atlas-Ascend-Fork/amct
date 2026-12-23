@@ -87,8 +87,8 @@ class LAC(QuantAlgorithmBase):
         return {
             "clip_factor_min": self.clip_factor_min.detach().cpu(),
             "clip_factor_max": self.clip_factor_max.detach().cpu(),
-            "maxval": self.maxval.detach().cpu(),
-            "minval": self.minval.detach().cpu(),
+            "maxval": self.maxval.detach().to("cpu", copy=True),
+            "minval": self.minval.detach().to("cpu", copy=True),
         }
 
     def load_ptq_params(self, params):
@@ -112,8 +112,8 @@ class LAC(QuantAlgorithmBase):
     def apply_clip(self, x):
         if self.is_per_tensor:
             init_shape = x.shape
-            cur_max = self.maxval.clone()
-            cur_min = self.minval.clone()
+            cur_max = self.maxval.to(x, copy=True)
+            cur_min = self.minval.to(x, copy=True)
         else:
             init_shape = x.shape
             x = x.reshape((-1, x.shape[-1]))
@@ -129,9 +129,11 @@ class LAC(QuantAlgorithmBase):
     def forward(self, x):
         return self.apply_clip(x)
 
+    @torch.no_grad()
     def calib_forward(self, x, *args, **kwargs):
-        if x.max() > self.maxval.to(x.device):
-            self.maxval.data = x.max()
-        if x.min() < self.minval.to(x.device):
-            self.minval.data = x.min()
+        # Keep the registered [1] buffers compatible with the per-tensor clip factors.
+        batch_max = x.max().to(self.maxval)
+        batch_min = x.min().to(self.minval)
+        self.maxval.copy_(torch.where(batch_max > self.maxval, batch_max, self.maxval))
+        self.minval.copy_(torch.where(batch_min < self.minval, batch_min, self.minval))
         return x

@@ -121,14 +121,28 @@ def test_lac_calib_forward_updates_min_max_buffers_and_returns_input():
 def test_lac_clip_per_tensor_uses_observed_buffers():
     lac = LAC(_lac_args(is_per_tensor=True))
     with torch.no_grad():
-        lac.maxval.fill_(2.0)
-        lac.minval.fill_(-2.0)
+        lac.calib_forward(torch.tensor([[-2.0, 2.0]]))
         lac.clip_factor_min.zero_()
         lac.clip_factor_max.zero_()
     # sigmoid(0)=0.5 -> clip range [-1, 1]
     x = torch.tensor([[-3.0, 0.5, 1.5, 3.0]])
     y = lac(x)
     assert torch.equal(y, torch.tensor([[-1.0, 0.5, 1.0, 1.0]]))
+
+
+def test_lac_calibration_keeps_reloadable_buffers():
+    lac = LAC(_lac_args(is_per_tensor=True))
+    x = torch.tensor([[-3.0, 1.0, 5.0]], requires_grad=True)
+    assert lac.calib_forward(x) is x
+    saved = lac.export_ptq_params()
+    lac.calib_forward(torch.tensor([[-7.0, 8.0]]))
+    assert saved["minval"].item() == -3.0
+    assert saved["maxval"].item() == 5.0
+    other = LAC(_lac_args(is_per_tensor=True))
+    other.load_state_dict(lac.state_dict())
+    torch.testing.assert_close(other(x), lac(x))
+    assert not lac.maxval.requires_grad
+    assert not lac.minval.requires_grad
 
 
 def test_lac_clip_per_token_path_preserves_shape():

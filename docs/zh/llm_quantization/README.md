@@ -28,6 +28,8 @@ AMCT LLM 文档围绕以下能力组织：
 | 接口与产物参考 | [06_reference](06_reference/) | CLI、Python API、配置和输出产物 | 使用者和维护者 | [参考概览](06_reference/01_overview.md) |
 | 问题排查 | [07_troubleshooting](07_troubleshooting/) | 环境、模型、配置、PTQ 和部署排错 | 所有使用者 | [问题排查](07_troubleshooting/01_troubleshooting.md) |
 
+使用 LAC 按张量裁剪激活时，参见[算法概览中的校准与回载说明](05_algorithm_development/01_overview.md)。
+
 ## 推荐阅读路径
 
 ### 用户使用

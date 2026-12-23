@@ -130,6 +130,8 @@ classDiagram
 | `flatquant` | `structure` | 在 `forward()` 中选择基类的校准路径，直接返回输入。 | 学习激活变换矩阵，在配对线性投影的权重侧应用逆转置。按 `AlgoBuildContext.dim_size` 和 `matrix_size` 选择单矩阵或分解形式。 | [flatquant.py](../../../../amct_pytorch/algorithms/quant/flatquant.py) |
 | `learnable_had` | `structure` | 沿用基类校准接口，直接返回输入。 | 以 Cayley 参数化学习块正交矩阵，在激活和配对权重上使用同一矩阵。PTQ 导出 `transform_weight`，回载时验证正交性并冻结。 | [learnable_hadamard.py](../../../../amct_pytorch/algorithms/quant/learnable_hadamard.py) |
 
+使用 LAC 的 `--is_per_tensor` 模式时，先在观察阶段采集激活范围，再关闭观察并执行量化前向。`minval` 和 `maxval` 是形状为 `[1]` 的缓冲区，校准前后应保持形状不变，以便将 `state_dict` 严格加载到同配置的量化器。
+
 每个结构变换位置最多组装一个结构算法。每个 `WeightQuantizer` 在量化前向中最多执行一个自定义 `quantize()`。这两个限制由 `amct_pytorch/quantization/modules/quant_base.py` 实现。
 
 仓内 `examples/models/qwen3/README.md` 提供 LWC／LAC、AutoRound 和 FlatQuant 的 CLI 样例。GPTQ 和 LET 的构造与调用可对照 `tests/unit_test/algorithms/test_gptq.py` 和 `tests/unit_test/algorithms/test_let.py`。LHT 的构造与调用可对照 [LHT 测试](../../../../tests/unit_test/algorithms/test_learnable_hadamard.py)。
