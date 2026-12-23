@@ -63,7 +63,7 @@ prune(model, config=None, data=None, batch_adapter=None, tolerance=None,
 </td>
 <td class="cellrowborder" valign="top" width="8.01%" headers="mcps1.1.4.1.2 "><p id="zh-cn_topic_0000002600000201_p102000010019"><a name="zh-cn_topic_0000002600000201_p102000010019"></a><a name="zh-cn_topic_0000002600000201_p102000010019"></a>输入</p>
 </td>
-<td class="cellrowborder" valign="top" width="78.21%" headers="mcps1.1.4.1.3 "><p id="zh-cn_topic_0000002600000201_p102000010020"><a name="zh-cn_topic_0000002600000201_p102000010020"></a><a name="zh-cn_topic_0000002600000201_p102000010020"></a>含义：将自定义 batch 解包为前向 args、kwargs 的回调。</p>
+<td class="cellrowborder" valign="top" width="78.21%" headers="mcps1.1.4.1.3 "><p id="zh-cn_topic_0000002600000201_p102000010020"><a name="zh-cn_topic_0000002600000201_p102000010020"></a><a name="zh-cn_topic_0000002600000201_p102000010020"></a>含义：将自定义 batch 解包为前向 args、kwargs 的回调。仅在自定义适配器与内置分类、JS 或 PPL 指标一起使用时，评估器会先将最外层的位置参数和关键字参数分别转为 tuple 和 dict，再保存各批次中 PyTorch pytree 能遍历到的张量副本，额外内存随这些张量的总大小增长。</p>
 <p id="zh-cn_topic_0000002600000201_p102000010021"><a name="zh-cn_topic_0000002600000201_p102000010021"></a><a name="zh-cn_topic_0000002600000201_p102000010021"></a>默认值：None。</p>
 <p id="zh-cn_topic_0000002600000201_p102000010022"><a name="zh-cn_topic_0000002600000201_p102000010022"></a><a name="zh-cn_topic_0000002600000201_p102000010022"></a>数据类型：Callable / None。</p>
 </td>

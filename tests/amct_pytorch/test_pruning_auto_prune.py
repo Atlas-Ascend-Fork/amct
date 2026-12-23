@@ -1145,6 +1145,55 @@ class TestBuiltinEvaluators(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _resolve_quality(model, "ppl", 1, [dict(data, labels=labels)], None)
 
+    def test_metric_adapter_reuses_storage(self):
+        from collections import UserDict
+
+        class TokenModel(_MetricModel):
+            def forward(self, input_ids, attention_mask=None):
+                return torch.nn.functional.one_hot(input_ids, 2).float() * 3
+
+        logits = torch.tensor([[3.0, 0.0], [0.0, 3.0]])
+        tokens = torch.tensor([[0, 0, 1], [1, 1, 1]])
+        for name, model, inputs, field, metadata in (
+            ("classification", _MetricModel(), logits, "labels", torch.tensor([0, 1])),
+            ("js", _MetricModel(), logits[:, None], "attention_mask", torch.ones(2, 1)),
+            ("ppl", TokenModel(), tokens, "labels", tokens),
+        ):
+            with self.subTest(metric=name):
+                batches = list(zip(inputs.split(1), metadata.split(1)))
+                data = torch.empty_like(batches[0][0])
+                extra = torch.empty_like(batches[0][1])
+
+                def adapter(batch):
+                    return (data.copy_(batch[0]),), {field: extra.copy_(batch[1])}
+
+                def independent(batch):
+                    return (batch[0],), {field: batch[1]}
+
+                reference, expected = _resolve_quality(
+                    model, name, 1, batches, independent
+                )
+                quality, baseline = _resolve_quality(model, name, 1, batches, adapter)
+                data.zero_()
+                # A tied prediction selects class zero, so do not zero both buffers.
+                extra.fill_(1 if name == "classification" else 0)
+                self.assertAlmostEqual(baseline, expected)
+                self.assertAlmostEqual(quality(model), reference(model))
+                if name == "classification":
+                    self.assertEqual(baseline, 1.0)
+
+                    def mapping_adapter(batch):
+                        return (), UserDict(
+                            input_ids=data.copy_(batch[0]), labels=extra.copy_(batch[1])
+                        )
+
+                    evaluate, _ = _resolve_quality(
+                        model, name, 1, batches, mapping_adapter
+                    )
+                    data.zero_()
+                    extra.fill_(1)
+                    self.assertEqual(evaluate(model), 1.0)
+
     def test_classification_accuracy_and_auto_adapters(self):
         pairs = [
             (torch.tensor([[3.0, 0.0], [0.0, 3.0]]), torch.tensor([0, 0])),

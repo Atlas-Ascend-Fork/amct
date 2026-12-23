@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
+from torch.utils._pytree import tree_map_only
 
 from ..common.utils.log import LOGGER
 
@@ -367,7 +368,7 @@ def _make_js_quality(model, eval_batches, batch_adapter) -> QualityFn:
 
     prepared = []
     for batch in eval_batches:
-        args, kwargs, metadata = _metric_inputs(batch, batch_adapter)
+        args, kwargs, metadata = _metric_inputs(batch, batch_adapter, snapshot=True)
         prepared.append((args, kwargs, metadata.get("attention_mask")))
 
     def run(model_, args, kwargs):
@@ -433,8 +434,14 @@ def _long_tensor(value, ndim):
     )
 
 
-def _metric_inputs(batch, adapter, *, paired_labels=False):
-    """Strip explicit labels; interpret paired tuples only for classification."""
+def _metric_inputs(batch, adapter, *, paired_labels=False, snapshot=False):
+    """Strip explicit labels; interpret paired tuples only for classification.
+
+    Only built-in metrics with a custom adapter snapshot tensors. The extra
+    memory scales with the total size of adapted tensors across all batches.
+    Normalize the outer containers so unregistered mappings such as UserDict
+    expose their values to pytree without changing nested argument types.
+    """
     paired = (
         paired_labels
         and isinstance(batch, (tuple, list))
@@ -448,6 +455,12 @@ def _metric_inputs(batch, adapter, *, paired_labels=False):
     args, kwargs = _model_inputs(
         batch[0] if paired and adapter is None else batch, adapter
     )
+    if snapshot and adapter is not None:
+        # An adapter may refill the same scratch tensors for the next batch.
+        # Save evaluation inputs and labels together before splitting them.
+        args, kwargs = tree_map_only(
+            torch.Tensor, lambda x: x.detach().clone(), (tuple(args), dict(kwargs))
+        )
     metadata.update(kwargs)
     return args, {k: v for k, v in kwargs.items() if k != "labels"}, metadata
 
@@ -477,7 +490,7 @@ def _make_ppl_quality(model, eval_batches, batch_adapter) -> QualityFn:
     """
     prepared = []
     for batch in eval_batches:
-        args, kwargs, metadata = _metric_inputs(batch, batch_adapter)
+        args, kwargs, metadata = _metric_inputs(batch, batch_adapter, snapshot=True)
         labels = metadata.get("labels")
         if labels is None:
             labels = metadata.get("input_ids", args[0] if args else None)
@@ -535,7 +548,7 @@ def _make_classification_quality(model, eval_batches, batch_adapter) -> QualityF
     prepared = []
     for batch in eval_batches:
         args, kwargs, metadata = _metric_inputs(
-            batch, batch_adapter, paired_labels=True
+            batch, batch_adapter, paired_labels=True, snapshot=True
         )
         labels = metadata.get("labels")
         if not _long_tensor(labels, 1):
