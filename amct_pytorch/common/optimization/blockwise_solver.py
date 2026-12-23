@@ -80,6 +80,8 @@ class BlockwiseSolver(BaseSolver):
             outputs = self.model(unit_inp, **kwargs)
             if isinstance(outputs, tuple):
                 outputs = outputs[0]
+            if unit_gt.device != outputs.device:
+                unit_gt = unit_gt.to(outputs.device)
             loss = self._reconstruction_loss(outputs, unit_gt)
             total_loss += loss.detach().cpu()
             normalization = loss.detach()

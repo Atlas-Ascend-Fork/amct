@@ -93,8 +93,9 @@ class LlmPtqDataProvider:
                 gt = ori_module(x, **forward_kwargs)
                 if isinstance(gt, (tuple, list)):
                     gt = gt[0]
-                gts.append(gt.detach())
-        torch.npu.empty_cache()
+                gts.append(gt.detach().cpu())
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            torch.npu.empty_cache()
         return torch.cat(gts, dim=0)
 
     def get_model_data(self) -> dict[str, int | str]:

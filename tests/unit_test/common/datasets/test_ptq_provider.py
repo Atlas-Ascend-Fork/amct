@@ -32,7 +32,14 @@ MLP = 'mlp'
 
 @pytest.fixture(autouse=True)
 def _stub_npu_empty_cache(monkeypatch):
-    fake = type("F", (), {"empty_cache": staticmethod(lambda: None)})()
+    fake = type(
+        "F",
+        (),
+        {
+            "empty_cache": staticmethod(lambda: None),
+            "is_available": staticmethod(lambda: True),
+        },
+    )()
     monkeypatch.setattr(torch, "npu", fake, raising=False)
 
 
@@ -179,3 +186,30 @@ def test_materialize_gt_non_floating_point_input():
     out = provider.materialize_gt(inps, _EmbeddingModule())
     assert out.shape == (4,)
     assert out.dtype == torch.float32
+
+
+def test_materialize_gt_returns_cpu_tensor_even_without_npu(monkeypatch):
+    provider = _make_provider(cali_bsz=2)
+    empty_cache_called = False
+    cpu_calls = []
+    orig_cpu = torch.Tensor.cpu
+
+    def _unexpected_empty_cache():
+        nonlocal empty_cache_called
+        empty_cache_called = True
+
+    def _spy_cpu(self, *args, **kwargs):
+        cpu_calls.append(tuple(self.shape))
+        return orig_cpu(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.npu, "is_available", lambda: False, raising=False)
+    monkeypatch.setattr(
+        torch.npu, "empty_cache", _unexpected_empty_cache, raising=False
+    )
+    monkeypatch.setattr(torch.Tensor, "cpu", _spy_cpu)
+    inps = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    out = provider.materialize_gt(inps, _ScalingModule(2.0))
+    assert out.device.type == "cpu"
+    assert torch.equal(out, inps * 2.0)
+    assert cpu_calls == [(2, 2), (2, 2)]
+    assert not empty_cache_called

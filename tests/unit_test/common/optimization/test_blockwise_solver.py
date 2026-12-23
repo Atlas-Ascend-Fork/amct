@@ -203,3 +203,38 @@ def test_optimize_block_handles_tuple_outputs_from_model():
 
     solver._optimize_block(_build_loader())
     assert solver.current_iter == 2
+
+
+def test_optimize_block_moves_target_to_output_device():
+    class _OffDeviceTarget:
+        device = torch.device("meta")
+
+        def __init__(self, tensor):
+            self._tensor = tensor
+            self.moved_to = []
+
+        def to(self, device):
+            self.moved_to.append(device)
+            return self._tensor
+
+    class _ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(4, 4)
+
+        def forward(self, x):
+            return self.linear(x)
+
+        def trainable_params(self):
+            return [self.linear.weight, self.linear.bias]
+
+    layer = _ToyModel()
+    solver = BlockwiseSolver(_args(), layer_idx=0, model=layer)
+    groups = solver._collect_trainable_param_groups(layer)
+    from amct_pytorch.common.optimization.factory import build_optimizer
+
+    solver.optimizer = build_optimizer(_args(), groups)
+    target = _OffDeviceTarget(torch.randn(2, 4))
+    solver._optimize_block([(torch.randn(2, 4), target)])
+    assert target.moved_to == [torch.device("cpu")]
+    assert solver.current_iter == 1
