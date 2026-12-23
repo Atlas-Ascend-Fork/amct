@@ -16,11 +16,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
+
 import torch.nn as nn
 import torch.nn.functional as F
 
 
+from amct_pytorch.common.utils.log import LOGGER
 from amct_pytorch.quantization.modules.quant_base import WeightQuantizer
+
+
+def _transform_ref(transform):
+    if transform is None:
+        return None
+    try:
+        return weakref.ref(transform)
+    except TypeError:
+        LOGGER.logd(
+            "Transform %s cannot be weakly referenced. QuantLinear will rebuild the weight on each call."
+            % type(transform).__name__
+        )
+        return None
 
 
 class QuantLinear(nn.Module):
@@ -44,18 +60,27 @@ class QuantLinear(nn.Module):
         self.eval_mode = False
         self.cached_eval_weight = None
         self._cached_transform_key = None
+        self._cached_transform_ref = None
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        # Weak references are process-local and cannot be pickled.
+        state["_cached_transform_ref"] = None
+        return state
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
         # Quantized weights are derived from the parameters' device and dtype.
         self.cached_eval_weight = None
         self._cached_transform_key = None
+        self._cached_transform_ref = None
         return result
 
     def _load_from_state_dict(self, *args, **kwargs):
         # Derived weights must be rebuilt after checkpoint parameters are loaded.
         self.cached_eval_weight = None
         self._cached_transform_key = None
+        self._cached_transform_ref = None
         return super()._load_from_state_dict(*args, **kwargs)
 
     def forward(
@@ -67,15 +92,22 @@ class QuantLinear(nn.Module):
             transform_key = (
                 None if structure_transform is None else id(structure_transform)
             )
+            # Python may reuse an id once a temporary transform is released.
+            cached_ref = getattr(self, "_cached_transform_ref", None)
+            same_transform = structure_transform is None or (
+                cached_ref is not None and cached_ref() is structure_transform
+            )
             if (
                 self.cached_eval_weight is None
                 or self._cached_transform_key != transform_key
+                or not same_transform
             ):
                 weight = self.linear.weight
                 if structure_transform is not None:
                     weight = structure_transform(weight, inv_t=True, name=self.name)
                 self.cached_eval_weight = self.weight_quantizer(weight).detach()
                 self._cached_transform_key = transform_key
+                self._cached_transform_ref = _transform_ref(structure_transform)
             weight = self.cached_eval_weight
         else:
             weight = self.linear.weight

@@ -512,9 +512,11 @@ _TRANSFORM_KEY_ATTR = "_cached_transform_key"
 def invalidate_weight_caches(model: nn.Module) -> int:
     """Drop every derived-weight cache of ``model``, returning how many went.
 
-    ``QuantLinear.forward`` rebuilds the cached weight only when
-    ``cached_eval_weight is None`` or ``_cached_transform_key`` differs from the
-    transform it was handed, and flipping ``is_observe`` changes neither.  A
+    ``QuantLinear.forward`` rebuilds the weight if ``cached_eval_weight`` is
+    None, if ``_cached_transform_key`` changes, or if a supplied transform
+    cannot be identified as the same live object via ``_cached_transform_ref``.
+    Clearing ``cached_eval_weight`` alone forces a rebuild on the next forward.
+    Flipping ``is_observe`` alone does not invalidate a reusable weight. A
     cache left over from the previous variant is therefore served to the next
     one and both variants measure the same quantized weight -- silently, because
     the forward still runs and still returns a plausible tensor.  The same

@@ -15,6 +15,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+import copy
+import io
+import weakref
 from types import SimpleNamespace
 
 import torch
@@ -103,6 +106,76 @@ def test_quant_linear_eval_mode_invalidates_cache_when_transform_changes():
     first_cached = q.cached_eval_weight
     q(x, structure_transform=transform_other)
     assert q.cached_eval_weight is not first_cached
+
+
+def test_quant_linear_distinguishes_transforms_with_reused_id(monkeypatch):
+    # Simulate reuse deterministically, independently of the Python allocator.
+    monkeypatch.setattr(
+        "amct_pytorch.quantization.modules.quant_linear.id",
+        lambda _: 7,
+        raising=False,
+    )
+    linear, q = _make_linear_and_quant(4, 2)
+    q.eval_mode = True
+    with torch.no_grad():
+        linear.weight.fill_(1.0)
+        linear.bias.zero_()
+    x = torch.ones(1, 4)
+
+    def scale(factor):
+        return lambda weight, **kwargs: weight * factor
+
+    first = scale(1)
+    q(x, structure_transform=first)
+    cached = q.cached_eval_weight
+    q(x, structure_transform=first)
+    assert q.cached_eval_weight is cached
+    released = weakref.ref(first)
+    del first
+    assert released() is None
+    result = q(x, structure_transform=scale(2))
+    torch.testing.assert_close(result, torch.full_like(result, 8.0))
+
+
+def test_quant_linear_rebuilds_for_non_weakrefable_transform(caplog):
+    class Scale:
+        __slots__ = ()
+
+        def __call__(self, weight, **kwargs):
+            return weight * 2
+
+    linear, q = _make_linear_and_quant(4, 2)
+    q.eval_mode = True
+    with torch.no_grad():
+        linear.weight.fill_(1.0)
+        linear.bias.zero_()
+    x = torch.ones(1, 4)
+    transform = Scale()
+    with caplog.at_level("DEBUG", logger="Log"):
+        first = q(x, structure_transform=transform)
+        cached = q.cached_eval_weight
+        second = q(x, structure_transform=transform)
+    torch.testing.assert_close(first, torch.full_like(first, 8.0))
+    torch.testing.assert_close(second, first)
+    assert cached is not None and q.cached_eval_weight is not None
+    assert q.cached_eval_weight is not cached
+    assert q._cached_transform_ref is None
+    assert caplog.text.count("cannot be weakly referenced") == 2
+
+
+def test_quant_linear_transform_does_not_break_serialization():
+    _, q = _make_linear_and_quant()
+    q.eval_mode = True
+    x = torch.ones(1, 4)
+
+    def transform(weight, **kwargs):
+        return weight * 2
+
+    expected = q(x, structure_transform=transform)
+    buffer = io.BytesIO()
+    torch.save(q, buffer)
+    restored = copy.deepcopy(q)
+    torch.testing.assert_close(restored(x, structure_transform=transform), expected)
 
 
 def test_quant_linear_uses_structure_transform_with_inv_t_and_name():
