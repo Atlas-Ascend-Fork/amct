@@ -96,7 +96,7 @@ prune_finetune(model, data, loss_fn=None, steps=200, lr=1e-4, weight_decay=0.0, 
 </td>
 <td class="cellrowborder" valign="top" width="8.01%" headers="mcps1.1.4.1.2 "><p id="zh-cn_topic_0000002600000401_p104000010038"><a name="zh-cn_topic_0000002600000401_p104000010038"></a><a name="zh-cn_topic_0000002600000401_p104000010038"></a>输入</p>
 </td>
-<td class="cellrowborder" valign="top" width="78.21%" headers="mcps1.1.4.1.3 "><p id="zh-cn_topic_0000002600000401_p104000010039"><a name="zh-cn_topic_0000002600000401_p104000010039"></a><a name="zh-cn_topic_0000002600000401_p104000010039"></a>含义：自定义 torch 优化器；为 None 时基于可训练参数自动构建 AdamW。</p>
+<td class="cellrowborder" valign="top" width="78.21%" headers="mcps1.1.4.1.3 "><p id="zh-cn_topic_0000002600000401_p104000010039"><a name="zh-cn_topic_0000002600000401_p104000010039"></a><a name="zh-cn_topic_0000002600000401_p104000010039"></a>含义：自定义 torch 优化器；为 None 时基于可训练参数自动构建 AdamW。自定义优化器须遵循 torch.optim.Optimizer 的 step 和 zero_grad 语义。每步独立清理梯度，不支持跨步累积。启用梯度裁剪时，范数覆盖模型内所有 requires_grad=True 的参数，包括不在优化器参数组中的参数，不包含模型外参数。启用 warmup 时，预热期间会按 lr 和当前步数设置各参数组的学习率，覆盖原值。</p>
 <p id="zh-cn_topic_0000002600000401_p104000010040"><a name="zh-cn_topic_0000002600000401_p104000010040"></a><a name="zh-cn_topic_0000002600000401_p104000010040"></a>默认值：None。</p>
 <p id="zh-cn_topic_0000002600000401_p104000010041"><a name="zh-cn_topic_0000002600000401_p104000010041"></a><a name="zh-cn_topic_0000002600000401_p104000010041"></a>数据类型：torch.optim.Optimizer 或 None。</p>
 </td>

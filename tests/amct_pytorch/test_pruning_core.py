@@ -830,6 +830,30 @@ def test_prune_finetune_runs_with_warmup():
     assert len(hist["loss_history"]) == 3
 
 
+def test_prune_finetune_partial_optimizer_clips_each_step_independently():
+    model = nn.Linear(1, 1)
+    opt = torch.optim.SGD([model.bias], lr=1.0)
+    data = [torch.tensor([[100.0]]), torch.tensor([[0.0]])]
+
+    def train(batches):
+        prune_finetune(
+            model,
+            batches,
+            steps=len(batches),
+            optimizer=opt,
+            loss_fn=lambda m, x: m(x).sum(),
+        )
+
+    initial = model.bias.detach().clone()
+    train(data)
+    together = model.bias.detach().clone()
+    with torch.no_grad():
+        model.bias.copy_(initial)
+    for batch in data:
+        train([batch])
+    torch.testing.assert_close(together, model.bias)
+
+
 def test_detect_backend_pretrained_module():
     class ToyPretrainedModel(nn.Module):
         def __init__(self):

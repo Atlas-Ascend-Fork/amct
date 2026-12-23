@@ -165,6 +165,9 @@ def prune_finetune(
     try:
         for i, batch in enumerate(islice(cycle(batches), steps)):
             _set_warmup_lr(opt, lr, i, warmup)
+            if optimizer is not None:
+                # Clipping includes trainable parameters outside custom optimizer groups.
+                model.zero_grad(set_to_none=True)
             moved = _move_to_device(batch, dev)
             history.append(
                 _train_step(
