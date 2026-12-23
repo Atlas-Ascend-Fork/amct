@@ -1257,6 +1257,25 @@ class TestUnknownMethodKwargs(unittest.TestCase):
             PruneConfig(**cfg).validate()
         self.assertIn("varianc_score", str(ctx.exception))
 
+    def test_resolved_methods_rejects_typo_kwarg(self):
+        with self.assertRaises(ValueError) as ctx:
+            PruneConfig(
+                **self._cfg({"name": "low_variance", "prune_rate": 0.2})
+            ).resolved_methods()
+        self.assertIn("prune_rate", str(ctx.exception))
+
+    def test_resolved_methods_rejects_menu_variant_typo_kwarg(self):
+        cfg = copy.deepcopy(MOE_VARIANCE_MENU_CFG)
+        menu = list(cfg["methods"]["moe"]["menu"])
+        menu[1] = (
+            menu[1][0],
+            {"name": "mass_variance", "kwargs": {"varianc_score": "cond"}},
+        )
+        cfg["methods"]["moe"]["menu"] = tuple(menu)
+        with self.assertRaises(ValueError) as ctx:
+            PruneConfig(**cfg).resolved_methods()
+        self.assertIn("varianc_score", str(ctx.exception))
+
     def test_method_from_a_caller_registry_is_not_checked(self):
         # Only the shipped methods declare accepted_kwargs; a caller-supplied one
         # must keep working with kwargs this package knows nothing about.

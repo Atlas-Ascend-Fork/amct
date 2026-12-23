@@ -173,6 +173,8 @@ class PruneConfig:
             }
             for domain, spec in self.methods.items():
                 resolved[domain] = _normalize_method_spec(spec)
-        for spec in resolved.values():
-            _validate_method_kwargs(spec)
+        for domain, spec in resolved.items():
+            _validate_method_kwargs(spec, domain)
+            for variant in _menu_variants(spec):
+                _validate_method_kwargs(variant, domain)
         return resolved
