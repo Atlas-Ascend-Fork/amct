@@ -2006,3 +2006,16 @@ def test_collect_fp_reference_rejects_varying_tuple_of_tensors_kwarg():
     ]
     with pytest.raises(ValueError, match="kwarg 'position_embeddings'"):
         collect_fp_reference(block, inputs)
+
+
+def test_activation_quantizer_asym_preserves_negative_and_zero_rows():
+    aq = ActivationQuantizer(bits=4, sym=False)
+    x = torch.tensor([[-4.0, -2.0, 0.0, 2.0, 4.0]])
+    out = aq(x)
+    assert out[0, 0].item() < -3.0
+    assert torch.allclose(out, x, atol=0.6)
+
+    zeros = torch.zeros(1, 4)
+    out_zeros = aq(zeros)
+    assert torch.isfinite(out_zeros).all()
+    assert torch.allclose(out_zeros, zeros, atol=1e-6)

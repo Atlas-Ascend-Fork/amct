@@ -110,15 +110,8 @@ class ActivationQuantizer(torch.nn.Module):
         scale, zero = self.get_scale_zero(x)
         if self.sym:
             return sym_quant_dequant(x, scale, self.q_max.to(x)).to(x_dtype)
-        # asym branch kept for parity with experimental; flatquant is sym-only
         xq, scale, _ = self._asym_quant(x, scale, zero)
         return xq.to(x_dtype)
-
-    def _asym_quant(self, x, scale, zero):
-        scale = scale.to(x.device)
-        zero = zero.to(x.device)
-        q = torch.clamp(round_ste(x / scale) + zero, 0, self.q_max.to(x))
-        return scale * (q - zero), scale, zero
 
     def get_scale_zero(self, x):
         q_max = self.q_max.to(x)
@@ -134,14 +127,27 @@ class ActivationQuantizer(torch.nn.Module):
             ratio = self.clip_ratio()
             xmax = xmax * ratio
             xmin = xmin * ratio
-        # symmetric: one scale per token, signed range from the wider side
-        xmax = torch.maximum(torch.abs(xmin), xmax)
-        tmp = xmax == 0
-        scale = xmax / q_max
-        scale[tmp] = 1
+        if self.sym:
+            xmax = torch.maximum(torch.abs(xmin), xmax)
+            tmp = xmax == 0
+            scale = xmax / q_max
+            scale = torch.where(tmp, torch.ones_like(scale), scale)
+            zero = torch.zeros_like(scale)
+        else:
+            tmp = (xmin == 0) & (xmax == 0)
+            xmin = torch.where(tmp, torch.full_like(xmin, -1), xmin)
+            xmax = torch.where(tmp, torch.ones_like(xmax), xmax)
+            scale = (xmax - xmin) / q_max
+            zero = torch.round(-xmin / scale)
         scale = scale.repeat(1, reshaped_x.shape[-1]).reshape(init_shape)
-        zero = torch.zeros_like(scale)
+        zero = zero.repeat(1, reshaped_x.shape[-1]).reshape(init_shape)
         return scale, zero
+
+    def _asym_quant(self, x, scale, zero):
+        scale = scale.to(x.device)
+        zero = zero.to(x.device)
+        q = torch.clamp(round_ste(x / scale) + zero, 0, self.q_max.to(x))
+        return scale * (q - zero), scale, zero
 
 
 class WeightQuantizer(torch.nn.Module):
