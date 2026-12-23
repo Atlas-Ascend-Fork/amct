@@ -51,7 +51,7 @@ prune_finetune(model, data, loss_fn=None, steps=200, lr=1e-4, weight_decay=0.0, 
 </td>
 <td class="cellrowborder" valign="top" width="8.01%" headers="mcps1.1.4.1.2 "><p id="zh-cn_topic_0000002600000401_p104000010013"><a name="zh-cn_topic_0000002600000401_p104000010013"></a><a name="zh-cn_topic_0000002600000401_p104000010013"></a>输入</p>
 </td>
-<td class="cellrowborder" valign="top" width="78.21%" headers="mcps1.1.4.1.3 "><p id="zh-cn_topic_0000002600000401_p104000010014"><a name="zh-cn_topic_0000002600000401_p104000010014"></a><a name="zh-cn_topic_0000002600000401_p104000010014"></a>含义：自定义损失函数 <code>loss_fn(model, batch) -> Tensor</code>；为 None 时使用内置默认损失（dict 含 <code>input_ids</code> 走因果 LM 自监督损失，<code>(x, y)</code> 二元组走交叉熵分类损失）。</p>
+<td class="cellrowborder" valign="top" width="78.21%" headers="mcps1.1.4.1.3 "><p id="zh-cn_topic_0000002600000401_p104000010014"><a name="zh-cn_topic_0000002600000401_p104000010014"></a><a name="zh-cn_topic_0000002600000401_p104000010014"></a>含义：自定义损失函数 <code>loss_fn(model, batch) -> Tensor</code>；为 None 时使用内置默认损失（dict 含 <code>input_ids</code> 走因果 LM 自监督损失，<code>(x, y)</code> 二元组走交叉熵分类损失）。未显式提供 <code>labels</code> 时，若提供与 <code>input_ids</code> 同形的二维 0/1 <code>attention_mask</code>，仅相邻两个 token 均有效时计算下一词损失，其余移位目标标为 <code>-100</code>。掩码不是二维张量、形状不匹配或整批无有效相邻对时抛出 <code>ValueError</code>。</p>
 <p id="zh-cn_topic_0000002600000401_p104000010015"><a name="zh-cn_topic_0000002600000401_p104000010015"></a><a name="zh-cn_topic_0000002600000401_p104000010015"></a>默认值：None。</p>
 <p id="zh-cn_topic_0000002600000401_p104000010016"><a name="zh-cn_topic_0000002600000401_p104000010016"></a><a name="zh-cn_topic_0000002600000401_p104000010016"></a>数据类型：Callable[[nn.Module, Any], torch.Tensor] 或 None。</p>
 </td>

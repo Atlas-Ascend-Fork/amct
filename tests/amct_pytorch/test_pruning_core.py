@@ -692,6 +692,27 @@ def test_default_loss_dict_input_ids_only():
     assert "labels" in seen
 
 
+def test_default_loss_masks_only_inferred_causal_targets():
+    ids = torch.tensor([[0, 1, 2, 0]])
+    batch = {"input_ids": ids, "attention_mask": torch.tensor([[0, 1, 1, 0]])}
+
+    def capture(**kwargs):
+        return _LossOut(loss=kwargs["labels"])
+
+    labels = _default_loss(capture, batch, None)
+    assert labels[:, 1:].tolist() == [[-100, 2, -100]]
+    assert ids.tolist() == [[0, 1, 2, 0]]
+    for bad_mask in (torch.ones(4), torch.ones(1, 3)):
+        batch["attention_mask"] = bad_mask
+        with pytest.raises(ValueError, match=r"attention_mask.*input_ids"):
+            _default_loss(capture, batch, None)
+    batch["attention_mask"] = torch.zeros_like(ids)
+    with pytest.raises(ValueError, match="valid next-token"):
+        _default_loss(capture, batch, None)
+    batch["labels"] = ids
+    assert _default_loss(capture, batch, None) is ids
+
+
 def test_default_loss_dict_missing_keys_raises():
     class ToyLossModel(nn.Module):
         def forward(self, **batch):

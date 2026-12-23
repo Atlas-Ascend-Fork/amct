@@ -29,6 +29,30 @@ from .utils import infer_model_device, move_batch_to_device
 LossFn = Callable[[nn.Module, Any], torch.Tensor]
 
 
+def _causal_labels(batch: Mapping) -> torch.Tensor:
+    """Ignore shifted targets if either side of a causal transition is padding."""
+    ids = batch["input_ids"]
+    mask = batch.get("attention_mask")
+    if mask is None:
+        return ids
+    if not isinstance(mask, torch.Tensor) or mask.ndim != 2 or mask.shape != ids.shape:
+        shape = (
+            tuple(mask.shape) if isinstance(mask, torch.Tensor) else type(mask).__name__
+        )
+        raise ValueError(
+            f"Expected a 2D attention_mask matching input_ids, got attention_mask={shape} "
+            f"and input_ids={tuple(ids.shape)}."
+        )
+
+    active = mask.bool()
+    valid = active[:, :-1] & active[:, 1:]
+    if not valid.any():
+        raise ValueError("prune_finetune needs at least one valid next-token target.")
+    labels = ids.clone()
+    labels[:, 1:].masked_fill_(~valid, -100)
+    return labels
+
+
 def _default_loss(
     model: nn.Module, batch: Any, batch_adapter: Optional[BatchAdapter]
 ) -> torch.Tensor:
@@ -45,7 +69,7 @@ def _default_loss(
         if "labels" in batch:
             return model(**batch).loss
         if "input_ids" in batch:
-            return model(**batch, labels=batch["input_ids"]).loss
+            return model(**batch, labels=_causal_labels(batch)).loss
         raise ValueError(
             "dict batch needs 'labels' or 'input_ids' for default loss; else pass loss_fn."
         )

@@ -69,6 +69,8 @@ amct.prune(model, cfg, data=calib, tolerance=0.05, evaluator=test_acc,
            finetune_fn=lambda m: prune_finetune(m, train_data, steps=300))
 ```
 
+For the default causal language modeling loss, pass a 2D binary `attention_mask` matching `input_ids` to exclude padding from fine-tuning targets. Explicit `labels` are preserved.
+
 - `evaluator=None` now implicitly selects JS distribution similarity (previously `"fidelity"` top-1 agreement); the same `tolerance` value has a different acceptance boundary under each metric, so existing `tolerance`/`size_budget` searches that do not pass `evaluator` explicitly will see their prune decisions change. Pass `evaluator="fidelity"` explicitly to keep the old behavior.
   Quality measures output distribution similarity with the original model on
   the calibration data. An `evaluator` (`callable(model)->float`, or any object exposing `.evaluate(model) -> float`) can be passed instead.

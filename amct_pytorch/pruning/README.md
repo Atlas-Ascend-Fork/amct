@@ -56,6 +56,8 @@ amct.prune(model, cfg, data=calib, tolerance=0.05, evaluator=test_acc,
            finetune_fn=lambda m: prune_finetune(m, train_data, steps=300))
 ```
 
+使用默认因果语言模型损失时，可随 `input_ids` 提供同形的二维 0/1 `attention_mask`，避免把填充词元计入微调目标。显式传入的 `labels` 保持不变。
+
 - 默认评估指标由 `evaluator=None` 隐式选择 JS 分布相似度（此前为 `"fidelity"` top-1 一致率）；同一个 `tolerance` 值在两种度量下的接受边界不同，未显式传入 `evaluator` 的存量 `tolerance`/`size_budget` 搜索调用剪枝结果会随之变化。需要保留旧行为时显式传入 `evaluator="fidelity"`。也可改为传入
   `evaluator`（`callable(model)->float`，或任何暴露 `.evaluate(model) -> float` 的对象）。
 - `evaluator` 也接受 `"js"`（默认，归一化分布相似度）、`"fidelity"`（top-1 预测一致率）或 `"ppl"`（因果 LM 的原始/候选 PPL 比）。
