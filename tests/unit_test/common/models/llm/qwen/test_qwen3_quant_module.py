@@ -27,10 +27,10 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3MLP,
 )
 
+from amct_pytorch.algorithms.quant import register_algorithms
 from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
     generate_quant_config,
 )
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
 from amct_pytorch.common.models.llm.qwen.qwen3.qwen3 import Qwen3
 from amct_pytorch.common.models.llm.qwen.qwen3.quant_module import (
     QuantQwen3Attn,
@@ -40,6 +40,7 @@ from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
+register_algorithms()
 register_dtype()
 
 W_BITS = 'w_bits'
@@ -97,9 +98,9 @@ def _tiny_qwen3_config():
     )
 
 
-def _quant_args(quant_target=(ATTN_LINEAR,)):
+def _quant_args(quant_target=(ATTN_LINEAR,), algos=()):
     return SimpleNamespace(
-        algos=[],
+        algos=list(algos),
         quant_dtype="int",
         w_bits=8,
         a_bits=8,
@@ -161,20 +162,25 @@ def test_quant_qwen3_mlp_uses_quant_linear_for_each_proj():
 def test_quant_qwen3_attn_with_attn_linear_uses_quant_linear_projections():
     cfg = _tiny_qwen3_config()
     attn = Qwen3Attention(cfg, layer_idx=0)
-    qattn = QuantQwen3Attn(_quant_args(quant_target=[ATTN_LINEAR]), attn)
+    qattn = QuantQwen3Attn(_quant_args(quant_target=[ATTN_LINEAR], algos=["let"]), attn)
     for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj, qattn.o_proj):
         assert isinstance(proj, QuantLinear)
     # Activation quantizers are real, not Identity.
     assert not isinstance(qattn.inp_afq, torch.nn.Identity)
     assert not isinstance(qattn.o_proj_afq, torch.nn.Identity)
+    for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj):
+        assert proj.algo_refs["structure"] is qattn.input_transform
+        assert proj.algo_refs["activation"] is qattn.inp_afq
+    assert qattn.o_proj.algo_refs["structure"] is qattn.out_transform
+    assert qattn.o_proj.algo_refs["activation"] is qattn.o_proj_afq
 
 
-def test_quant_qwen3_attn_without_attn_linear_uses_plain_linear_wrappers():
+def test_quant_qwen3_attn_without_attn_linear_uses_raw_linear_projections():
     cfg = _tiny_qwen3_config()
     attn = Qwen3Attention(cfg, layer_idx=0)
     qattn = QuantQwen3Attn(_quant_args(quant_target=[ATTN_CACHE]), attn)
     for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj, qattn.o_proj):
-        assert isinstance(proj, PlainLinear)
+        assert isinstance(proj, torch.nn.Linear)
     # In this branch transforms must be None and afq replaced with Identity.
     assert qattn.input_transform is None
     assert qattn.out_transform is None
@@ -223,19 +229,31 @@ def test_quant_qwen3_attn_forward_disabled_quant_matches_plain_attn_skeleton():
 
 
 class _IdentityTransform(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
     def forward(self, x, **kwargs):
+        self.calls += 1
         return x
 
 
-def test_quant_qwen3_attn_forward_with_structure_transform():
-    """Cover input_transform / out_transform branches (lines 98, 126)."""
+def test_quant_qwen3_attn_forward_with_structure_transform(monkeypatch):
+    """Structure refs are bound by init and applied by QuantLinear."""
+    input_transform = _IdentityTransform()
+    out_transform = _IdentityTransform()
+    transforms = iter((input_transform, out_transform))
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.qwen.qwen3.quant_module.build_algorithms_by_target",
+        lambda *args, **kwargs: next(transforms),
+    )
     cfg = _tiny_qwen3_config()
     attn = Qwen3Attention(cfg, layer_idx=0)
     qattn = QuantQwen3Attn(_quant_args(quant_target=[ATTN_LINEAR]), attn)
-    qattn.input_transform = _IdentityTransform()
-    qattn.out_transform = _IdentityTransform()
     bs, seq = 1, 4
     h = torch.randn(bs, seq, cfg.hidden_size)
     cos, sin = _position_embeddings(bs, seq, cfg.head_dim)
     out, _ = qattn(h, position_embeddings=(cos, sin))
     assert out.shape == h.shape
+    assert input_transform.calls == 6
+    assert out_transform.calls == 2

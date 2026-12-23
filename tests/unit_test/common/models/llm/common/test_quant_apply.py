@@ -26,7 +26,6 @@ import torch.nn as nn
 from amct_pytorch.algorithms.quant import AlgoBuildContext, register_algorithms
 from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
 from amct_pytorch.common.models.llm.common.quant_apply import (
-    PlainLinear,
     QuantGatedMLP,
     apply_quant_to_attn,
     apply_quant_to_moe_mlp,
@@ -69,24 +68,6 @@ _MLP_BIT_POLICY = BitPolicy(
 
 register_algorithms()
 register_dtype()
-
-
-# ---- PlainLinear ---------------------------------------------------------
-
-
-def test_plain_linear_forward_matches_inner_linear():
-    inner = nn.Linear(4, 6)
-    wrap = PlainLinear(inner)
-    x = torch.randn(2, 4)
-    assert torch.equal(wrap(x), inner(x))
-
-
-def test_plain_linear_ignores_structure_transform_kwarg():
-    inner = nn.Linear(4, 6)
-    wrap = PlainLinear(inner)
-    x = torch.randn(2, 4)
-    out = wrap(x, structure_transform=lambda t: t * 0)
-    assert torch.equal(out, inner(x))
 
 
 # ---- set_model_to_observe ------------------------------------------------
@@ -272,36 +253,43 @@ class _FakeMLP(nn.Module):
 def test_quant_gated_mlp_forward_uses_input_and_hidden_transform(monkeypatch):
     cmds = []
 
+    class _RecordingTransform(nn.Module):
+        def __init__(self, label):
+            super().__init__()
+            self.label = label
+
+        def forward(self, x, **kwargs):
+            cmds.append(self.label)
+            return x
+
+    transforms = iter(
+        (_RecordingTransform("input_xform"), _RecordingTransform("hidden_xform"))
+    )
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.common.quant_apply.build_algorithms_by_target",
+        lambda *args, **kwargs: next(transforms),
+    )
     args = argparse.Namespace(
         k_size=128,
         w_bits=8,
         a_bits=8,
         quant_dtype="int",
         quant_target=["mlp"],
-        algos=[],
+        algos=["let"],
         bit_policy=_MLP_BIT_POLICY,
     )
     mlp = _FakeMLP()
     gated = QuantGatedMLP(args, mlp)
-
-    def input_transform(x, **kw):
-        cmds.append("input_xform")
-        return x
-
-    gated.input_transform = input_transform
-
-    def hidden_transform(x, **kw):
-        cmds.append("hidden_xform")
-        return x
-
-    gated.hidden_transform = hidden_transform
-    gated.input_quant.is_observe = False
-    gated.hidden_quant.is_observe = False
+    for proj in (gated.gate_proj, gated.up_proj):
+        assert proj.algo_refs["structure"] is gated.input_transform
+        assert proj.algo_refs["activation"] is gated.input_quant
+    assert gated.down_proj.algo_refs["structure"] is gated.hidden_transform
+    assert gated.down_proj.algo_refs["activation"] is gated.hidden_quant
 
     x = torch.randn(2, 8)
     gated(x)
-    assert "input_xform" in cmds
-    assert "hidden_xform" in cmds
+    assert cmds.count("input_xform") == 4
+    assert cmds.count("hidden_xform") == 2
 
 
 def test_quant_gated_mlp_forward_passthrough_when_quant_disabled():

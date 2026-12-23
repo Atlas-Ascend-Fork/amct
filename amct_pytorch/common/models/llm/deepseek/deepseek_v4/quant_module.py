@@ -44,7 +44,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from amct_pytorch.algorithms.quant import AlgoBuildContext
-from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP, PlainLinear
+from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP
 from amct_pytorch.quantization.modules.quant_base import (
     ActivationQuantizer,
     build_algorithms_by_target,
@@ -87,21 +87,13 @@ class QuantV4Expert(QuantGatedMLP):
 
     def forward(self, x, weights=None):
         dtype = x.dtype
-        if self.input_transform is not None:
-            x = self.input_transform(x)
-        x_q = self.input_quant(x)
-        gate = self.gate_proj(x_q, structure_transform=self.input_transform).float()
-        up = self.up_proj(x_q, structure_transform=self.input_transform).float()
+        gate = self.gate_proj(x).float()
+        up = self.up_proj(x).float()
         if self.swiglu_limit > 0:
             up = torch.clamp(up, min=-self.swiglu_limit, max=self.swiglu_limit)
             gate = torch.clamp(gate, max=self.swiglu_limit)
         hidden = F.silu(gate) * up
-        if self.hidden_transform is not None:
-            hidden = self.hidden_transform(hidden)
-        hidden_q = self.hidden_quant(hidden)
-        out = self.down_proj(hidden_q, structure_transform=self.hidden_transform).to(
-            dtype
-        )
+        out = self.down_proj(hidden).to(dtype)
         if weights is not None:
             out = weights * out
         return out
@@ -126,8 +118,14 @@ class QuantV4Compressor(nn.Module):
         if self.enable_attn_linear:
             bits = quant_args.bit_policy["attn-linear"]
             wkv, wgate = bits["comp_wkv"], bits["comp_wgate"]
+            self.inp_afq = ActivationQuantizer(quant_args, wkv.a)
             self.wkv = QuantLinear(
-                quant_args, compressor.wkv, w_bits=wkv.w, a_bits=wkv.a, name="comp_wkv"
+                quant_args,
+                compressor.wkv,
+                w_bits=wkv.w,
+                a_bits=wkv.a,
+                name="comp_wkv",
+                activation=self.inp_afq,
             )
             self.wgate = QuantLinear(
                 quant_args,
@@ -135,12 +133,12 @@ class QuantV4Compressor(nn.Module):
                 w_bits=wgate.w,
                 a_bits=wgate.a,
                 name="comp_wgate",
+                activation=self.inp_afq,
             )
-            self.inp_afq = ActivationQuantizer(quant_args, wkv.a)
         else:
-            self.wkv = PlainLinear(compressor.wkv)
-            self.wgate = PlainLinear(compressor.wgate)
             self.inp_afq = nn.Identity()
+            self.wkv = compressor.wkv
+            self.wgate = compressor.wgate
 
     def overlap_transform(self, tensor: torch.Tensor, value=0):
         b, s, _, _ = tensor.size()
@@ -156,9 +154,8 @@ class QuantV4Compressor(nn.Module):
         ratio, overlap, rd = self.compress_ratio, self.overlap, self.rope_head_dim
         dtype = x.dtype
         x = x.float()
-        x_q = self.inp_afq(x)
-        kv = self.wkv(x_q)
-        score = self.wgate(x_q)
+        kv = self.wkv(x)
+        score = self.wgate(x)
         if seqlen < ratio:
             return None
         remainder = seqlen % ratio
@@ -200,8 +197,15 @@ class QuantV4Indexer(nn.Module):
         if self.enable_attn_linear:
             bits = quant_args.bit_policy["attn-linear"]
             wq_b, weights_proj = bits["idx_wq_b"], bits["idx_weights_proj"]
+            self.qr_afq = ActivationQuantizer(quant_args, wq_b.a)
+            self.x_afq = ActivationQuantizer(quant_args, weights_proj.a)
             self.wq_b = QuantLinear(
-                quant_args, indexer.wq_b, w_bits=wq_b.w, a_bits=wq_b.a, name="idx_wq_b"
+                quant_args,
+                indexer.wq_b,
+                w_bits=wq_b.w,
+                a_bits=wq_b.a,
+                name="idx_wq_b",
+                activation=self.qr_afq,
             )
             self.weights_proj = QuantLinear(
                 quant_args,
@@ -209,14 +213,13 @@ class QuantV4Indexer(nn.Module):
                 w_bits=weights_proj.w,
                 a_bits=weights_proj.a,
                 name="idx_weights_proj",
+                activation=self.x_afq,
             )
-            self.qr_afq = ActivationQuantizer(quant_args, wq_b.a)
-            self.x_afq = ActivationQuantizer(quant_args, weights_proj.a)
         else:
-            self.wq_b = PlainLinear(indexer.wq_b)
-            self.weights_proj = PlainLinear(indexer.weights_proj)
             self.qr_afq = nn.Identity()
             self.x_afq = nn.Identity()
+            self.wq_b = indexer.wq_b
+            self.weights_proj = indexer.weights_proj
         self.compressor = QuantV4Compressor(quant_args, indexer.compressor)
 
     def forward(self, x, qr, start_pos: int = 0, offset: int = 0):
@@ -224,16 +227,12 @@ class QuantV4Indexer(nn.Module):
         bsz, seqlen, _ = x.size()
         ratio, rd = self.compress_ratio, self.rope_head_dim
         freqs_cis = self.freqs_cis[:seqlen]
-        qr_q = self.qr_afq(qr)
-        q = self.wq_b(qr_q)
+        q = self.wq_b(qr)
         q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
         apply_rotary_emb(q[..., -rd:], freqs_cis)
         q = rotate_activation(q)
         compressed_kv = self.compressor(x, 0)
-        x_q = self.x_afq(x)
-        weights = self.weights_proj(x_q) * (
-            self.softmax_scale * self.n_local_heads**-0.5
-        )
+        weights = self.weights_proj(x) * (self.softmax_scale * self.n_local_heads**-0.5)
         end_pos = seqlen
         index_score = torch.einsum(
             "bshd,btd->bsht", q, compressed_kv[:bsz, : end_pos // ratio]
@@ -296,17 +295,43 @@ class QuantV4Attention(nn.Module):
             bits = quant_args.bit_policy["attn-linear"]
             wq_a, wq_b = bits["wq_a"], bits["wq_b"]
             wkv, wo_b, wo_a = bits["wkv"], bits["wo_b"], bits["wo_a"]
+            self._init_structure_transforms()
+            self.inp_afq = ActivationQuantizer(quant_args, wq_a.a)
+            self.wq_b_afq = ActivationQuantizer(quant_args, wq_b.a)
+            self.wo_b_afq = ActivationQuantizer(quant_args, wo_b.a)
             self.wq_a = QuantLinear(
-                quant_args, module.wq_a, w_bits=wq_a.w, a_bits=wq_a.a, name="wq_a"
+                quant_args,
+                module.wq_a,
+                w_bits=wq_a.w,
+                a_bits=wq_a.a,
+                name="wq_a",
+                activation=self.inp_afq,
             )
             self.wq_b = QuantLinear(
-                quant_args, module.wq_b, w_bits=wq_b.w, a_bits=wq_b.a, name="wq_b"
+                quant_args,
+                module.wq_b,
+                w_bits=wq_b.w,
+                a_bits=wq_b.a,
+                name="wq_b",
+                structure=self.input_transform,
+                activation=self.wq_b_afq,
             )
             self.wkv = QuantLinear(
-                quant_args, module.wkv, w_bits=wkv.w, a_bits=wkv.a, name="wkv"
+                quant_args,
+                module.wkv,
+                w_bits=wkv.w,
+                a_bits=wkv.a,
+                name="wkv",
+                activation=self.inp_afq,
             )
             self.wo_b = QuantLinear(
-                quant_args, module.wo_b, w_bits=wo_b.w, a_bits=wo_b.a, name="wo_b"
+                quant_args,
+                module.wo_b,
+                w_bits=wo_b.w,
+                a_bits=wo_b.a,
+                name="wo_b",
+                structure=self.out_transform,
+                activation=self.wo_b_afq,
             )
             from amct_pytorch.quantization.modules.quant_base import WeightQuantizer
 
@@ -314,20 +339,16 @@ class QuantV4Attention(nn.Module):
             self.quant_args.w_size = module.wo_a.weight.data.shape
             self.wo_a_name = "wo_a"
             self.wo_a_weight_quantizer = WeightQuantizer(self.quant_args, w_bits=wo_a.w)
-            self._init_structure_transforms()
-            self.inp_afq = ActivationQuantizer(quant_args, wq_a.a)
-            self.wq_b_afq = ActivationQuantizer(quant_args, wq_b.a)
-            self.wo_b_afq = ActivationQuantizer(quant_args, wo_b.a)
         else:
-            self.wq_a = PlainLinear(module.wq_a)
-            self.wq_b = PlainLinear(module.wq_b)
-            self.wkv = PlainLinear(module.wkv)
-            self.wo_b = PlainLinear(module.wo_b)
-            self.wo_a = module.wo_a
-            self.wo_a_weight_quantizer = None
             self.inp_afq = nn.Identity()
             self.wq_b_afq = nn.Identity()
             self.wo_b_afq = nn.Identity()
+            self.wq_a = module.wq_a
+            self.wq_b = module.wq_b
+            self.wkv = module.wkv
+            self.wo_b = module.wo_b
+            self.wo_a = module.wo_a
+            self.wo_a_weight_quantizer = None
 
         self.qk_matmul = QuantizedMatmul(
             quant_args,
@@ -403,19 +424,13 @@ class QuantV4Attention(nn.Module):
                 if self.indexer.compressor.freqs_cis is None:
                     self.indexer.compressor.freqs_cis = self.freqs_cis
 
-        x_q = self.inp_afq(x)
-        qr = self.q_norm(self.wq_a(x_q))
+        qr = self.q_norm(self.wq_a(x))
         qr_orig = qr
-        if self.input_transform is not None:
-            qr = self.input_transform(qr)
-        qr_q = self.wq_b_afq(qr)
-        q = self.wq_b(qr_q, structure_transform=self.input_transform).unflatten(
-            -1, (self.n_local_heads, self.head_dim)
-        )
+        q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
         q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.eps)
         apply_rotary_emb(q[..., -rd:], freqs_cis)
 
-        kv = self.wkv(x_q)
+        kv = self.wkv(x)
         kv = self.kv_norm(kv)
         apply_rotary_emb(kv[..., -rd:], freqs_cis)
 
@@ -446,10 +461,7 @@ class QuantV4Attention(nn.Module):
         o = o.view(bsz, seqlen, self.n_local_groups, -1)
         o = self._wo_a_apply(o)
         o_flat = o.flatten(2)
-        if self.out_transform is not None:
-            o_flat = self.out_transform(o_flat)
-        o_q = self.wo_b_afq(o_flat)
-        return self.wo_b(o_q, structure_transform=self.out_transform)
+        return self.wo_b(o_flat)
 
     def _wo_a_apply(self, o):
         """Replicate the upstream einsum over wo_a's weight, with optional

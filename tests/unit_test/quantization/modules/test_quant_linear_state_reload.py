@@ -46,7 +46,6 @@ def test_state_reload_rebuilds_eval_cache_from_new_parameters(assign, nested):
     weight_key = "0.linear.weight" if nested else "linear.weight"
     state[weight_key].fill_(3.0)
     model.load_state_dict(state, assign=assign)
-    assert layer._cached_transform_key is None
     expected = F.linear(inputs, layer.weight_quantizer(layer.linear.weight))
     actual = model(inputs)
     assert not torch.equal(expected, old_output)
@@ -59,19 +58,25 @@ def test_state_reload_rebuilds_eval_cache_from_new_parameters(assign, nested):
 
 @pytest.mark.parametrize("assign", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
-def test_state_reload_clears_populated_transform_key(assign, nested):
+def test_state_reload_rebuilds_eval_cache_with_structure_transform(assign, nested):
     args = SimpleNamespace(algos=[], quant_dtype="int", w_bits=8, quant_target=[])
-    layer = QuantLinear(args, nn.Linear(4, 3, bias=False), name="proj", a_bits=16)
+
+    def transform(x, inv_t=False, name=None):
+        return x * 2 if inv_t else x
+
+    layer = QuantLinear(
+        args,
+        nn.Linear(4, 3, bias=False),
+        name="proj",
+        a_bits=16,
+        structure=transform,
+    )
     layer.eval_mode = True
     with torch.no_grad():
         layer.linear.weight.fill_(1.0)
 
-    def transform(weight, inv_t=False, name=None):
-        return weight * 2
-
     inputs = torch.ones(2, 4)
-    layer(inputs, structure_transform=transform)
-    assert layer._cached_transform_key == id(transform)
+    layer(inputs)
     model = nn.Sequential(layer) if nested else layer
     state = {name: tensor.clone() for name, tensor in model.state_dict().items()}
     weight_key = "0.linear.weight" if nested else "linear.weight"
@@ -80,8 +85,6 @@ def test_state_reload_clears_populated_transform_key(assign, nested):
     model.load_state_dict(state, assign=assign)
 
     assert layer.cached_eval_weight is None
-    assert layer._cached_transform_key is None
-    actual = layer(inputs, structure_transform=transform)
+    actual = layer(inputs)
     expected = F.linear(inputs, layer.weight_quantizer(layer.linear.weight * 2))
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert layer._cached_transform_key == id(transform)

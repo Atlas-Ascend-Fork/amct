@@ -24,10 +24,13 @@ import torch.nn as nn
 from amct_pytorch.algorithms.quant import register_algorithms
 from amct_pytorch.common.models.llm.deepseek.deepseek_v4.quant_module import (
     QuantV4Attention,
+    QuantV4Compressor,
+    QuantV4Indexer,
 )
 from amct_pytorch.common.optimization.blockwise_solver import BlockwiseSolver
 from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
+from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
 from amct_pytorch.quantization.modules.quant_matmul import QuantizedMatmul
 
 
@@ -183,6 +186,11 @@ def test_quant_v4_attention_flatquant_exposes_trainable_structure_params():
     param_groups = solver._collect_trainable_param_groups(qattn)
 
     assert param_groups
+    assert qattn.wq_a.algo_refs["activation"] is qattn.inp_afq
+    assert qattn.wq_b.algo_refs["structure"] is qattn.input_transform
+    assert qattn.wq_b.algo_refs["activation"] is qattn.wq_b_afq
+    assert qattn.wo_b.algo_refs["structure"] is qattn.out_transform
+    assert qattn.wo_b.algo_refs["activation"] is qattn.wo_b_afq
     names = {name for name, param in qattn.named_parameters() if param.requires_grad}
     assert any(name.startswith("input_transform.") for name in names)
     assert any(name.startswith("out_transform.") for name in names)
@@ -230,3 +238,102 @@ def test_quant_v4_attention_compressed_indexer_forward_aligns_topk_device():
     assert output.device == x.device
     assert qattn.qk_matmul.calls == 1
     assert qattn.pv_matmul.calls == 1
+
+
+def test_quant_v4_compressor_attn_linear_binds_and_runs_input_activation():
+    torch.manual_seed(0)
+    compressor = QuantV4Compressor(
+        _quant_args(),
+        _FakeV4Compressor(dim=16, compress_ratio=4, head_dim=4, rope_head_dim=4),
+    )
+    compressor.freqs_cis = torch.ones(8, 2, dtype=torch.complex64)
+
+    assert isinstance(compressor.inp_afq, ActivationQuantizer)
+    assert compressor.wkv.algo_refs["activation"] is compressor.inp_afq
+    assert compressor.wgate.algo_refs["activation"] is compressor.inp_afq
+    assert isinstance(compressor.wkv.algo_refs["structure"], nn.Identity)
+    assert isinstance(compressor.wgate.algo_refs["structure"], nn.Identity)
+
+    calls = []
+    handle = compressor.inp_afq.register_forward_hook(
+        lambda module, args, output: calls.append(args[0])
+    )
+    try:
+        x = torch.linspace(-1.37, 1.91, 1 * 8 * 16).reshape(1, 8, 16)
+        output = compressor(x)
+        assert output.shape == (1, 2, 4)
+        assert len(calls) == 2
+
+        compressor.inp_afq.is_observe = True
+        observed = compressor(x)
+    finally:
+        compressor.inp_afq.is_observe = False
+        handle.remove()
+
+    assert not torch.allclose(output, observed)
+
+
+def test_quant_v4_indexer_attn_linear_binds_and_runs_activation_quantizers():
+    torch.manual_seed(0)
+    attention = _FakeV4Attention(compress_ratio=4)
+    indexer = QuantV4Indexer(_quant_args(), _FakeV4Indexer(attention))
+    indexer.freqs_cis = torch.ones(8, 2, dtype=torch.complex64)
+    indexer.compressor.freqs_cis = torch.ones(8, 2, dtype=torch.complex64)
+
+    assert isinstance(indexer.qr_afq, ActivationQuantizer)
+    assert isinstance(indexer.x_afq, ActivationQuantizer)
+    assert isinstance(indexer.compressor.inp_afq, ActivationQuantizer)
+    assert indexer.wq_b.algo_refs["activation"] is indexer.qr_afq
+    assert indexer.weights_proj.algo_refs["activation"] is indexer.x_afq
+    assert indexer.compressor.wkv.algo_refs["activation"] is indexer.compressor.inp_afq
+    assert (
+        indexer.compressor.wgate.algo_refs["activation"] is indexer.compressor.inp_afq
+    )
+
+    counts = {"qr": 0, "x": 0, "comp": 0}
+    handles = [
+        indexer.qr_afq.register_forward_hook(
+            lambda module, args, output: counts.__setitem__("qr", counts["qr"] + 1)
+        ),
+        indexer.x_afq.register_forward_hook(
+            lambda module, args, output: counts.__setitem__("x", counts["x"] + 1)
+        ),
+        indexer.compressor.inp_afq.register_forward_hook(
+            lambda module, args, output: counts.__setitem__("comp", counts["comp"] + 1)
+        ),
+    ]
+    wq_outputs = []
+    weights_outputs = []
+    handles.extend(
+        [
+            indexer.wq_b.register_forward_hook(
+                lambda module, args, output: wq_outputs.append(output.detach().clone())
+            ),
+            indexer.weights_proj.register_forward_hook(
+                lambda module, args, output: weights_outputs.append(
+                    output.detach().clone()
+                )
+            ),
+        ]
+    )
+    x = torch.linspace(-1.1, 1.7, 1 * 8 * 16).reshape(1, 8, 16)
+    qr = torch.linspace(-0.9, 1.3, 1 * 8 * 8).reshape(1, 8, 8)
+    try:
+        output = indexer(x, qr)
+        assert output.shape == (1, 8, 1)
+        assert counts == {"qr": 1, "x": 1, "comp": 2}
+
+        indexer.x_afq.is_observe = True
+        indexer(x, qr)
+        indexer.x_afq.is_observe = False
+        assert not torch.allclose(weights_outputs[0], weights_outputs[1])
+
+        indexer.qr_afq.is_observe = True
+        indexer(x, qr)
+    finally:
+        indexer.x_afq.is_observe = False
+        indexer.qr_afq.is_observe = False
+        for handle in handles:
+            handle.remove()
+
+    assert not torch.allclose(wq_outputs[0], wq_outputs[2])

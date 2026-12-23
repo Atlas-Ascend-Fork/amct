@@ -28,7 +28,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 from amct_pytorch.common.models.llm.common.attention_forward import (
     scaled_dot_product_attention,
 )
-from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP, PlainLinear
+from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP
 from amct_pytorch.algorithms.quant import AlgoBuildContext
 from amct_pytorch.quantization.modules.quant_base import (
     ActivationQuantizer,
@@ -53,33 +53,66 @@ class QuantQwen3Attn(Qwen3Attention):
         self.value_dim = attn_module.head_dim * attn_module.config.num_attention_heads
         bits = quant_args.bit_policy["attn-linear"]
         q, k, v, o = bits["q_proj"], bits["k_proj"], bits["v_proj"], bits["o_proj"]
+        if self.enable_attn_linear:
+            self._init_structure_transforms()
+            self.inp_afq = ActivationQuantizer(quant_args, q.a)
+            self.o_proj_afq = ActivationQuantizer(quant_args, o.a)
+        else:
+            self.input_transform = None
+            self.out_transform = None
+            self.inp_afq = nn.Identity()
+            self.o_proj_afq = nn.Identity()
         self.q_proj = (
             QuantLinear(
-                quant_args, attn_module.q_proj, w_bits=q.w, a_bits=q.a, name="q_proj"
+                quant_args,
+                attn_module.q_proj,
+                w_bits=q.w,
+                a_bits=q.a,
+                name="q_proj",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.q_proj)
+            else attn_module.q_proj
         )
         self.k_proj = (
             QuantLinear(
-                quant_args, attn_module.k_proj, w_bits=k.w, a_bits=k.a, name="k_proj"
+                quant_args,
+                attn_module.k_proj,
+                w_bits=k.w,
+                a_bits=k.a,
+                name="k_proj",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.k_proj)
+            else attn_module.k_proj
         )
         self.v_proj = (
             QuantLinear(
-                quant_args, attn_module.v_proj, w_bits=v.w, a_bits=v.a, name="v_proj"
+                quant_args,
+                attn_module.v_proj,
+                w_bits=v.w,
+                a_bits=v.a,
+                name="v_proj",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.v_proj)
+            else attn_module.v_proj
         )
         self.o_proj = (
             QuantLinear(
-                quant_args, attn_module.o_proj, w_bits=o.w, a_bits=o.a, name="o_proj"
+                quant_args,
+                attn_module.o_proj,
+                w_bits=o.w,
+                a_bits=o.a,
+                name="o_proj",
+                structure=self.out_transform,
+                activation=self.o_proj_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.o_proj)
+            else attn_module.o_proj
         )
         self.q_norm = attn_module.q_norm
         self.k_norm = attn_module.k_norm
@@ -96,15 +129,6 @@ class QuantQwen3Attn(Qwen3Attention):
             r_bits=quant_args.bit_policy.cache_bits("v"),
             right_dim=self.head_dim,
         )
-        self.input_transform = None
-        self.out_transform = None
-        if self.enable_attn_linear:
-            self._init_structure_transforms()
-            self.inp_afq = ActivationQuantizer(quant_args, q.a)
-            self.o_proj_afq = ActivationQuantizer(quant_args, o.a)
-        else:
-            self.inp_afq = nn.Identity()
-            self.o_proj_afq = nn.Identity()
 
     def forward(
         self,
@@ -115,25 +139,13 @@ class QuantQwen3Attn(Qwen3Attention):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        if self.input_transform is not None:
-            hidden_states = self.input_transform(hidden_states)
-        hidden_states = self.inp_afq(hidden_states)
-
         query_states = self.q_norm(
-            self.q_proj(hidden_states, structure_transform=self.input_transform).view(
-                hidden_shape
-            )
+            self.q_proj(hidden_states).view(hidden_shape)
         ).transpose(1, 2)
         key_states = self.k_norm(
-            self.k_proj(hidden_states, structure_transform=self.input_transform).view(
-                hidden_shape
-            )
+            self.k_proj(hidden_states).view(hidden_shape)
         ).transpose(1, 2)
-        value_states = (
-            self.v_proj(hidden_states, structure_transform=self.input_transform)
-            .view(hidden_shape)
-            .transpose(1, 2)
-        )
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_qwen3(
@@ -151,10 +163,7 @@ class QuantQwen3Attn(Qwen3Attention):
             scale=self.scaling,
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        if self.out_transform is not None:
-            attn_output = self.out_transform(attn_output)
-        attn_output = self.o_proj_afq(attn_output)
-        attn_output = self.o_proj(attn_output, structure_transform=self.out_transform)
+        attn_output = self.o_proj(attn_output)
         return attn_output, None
 
     def _init_structure_transforms(self):

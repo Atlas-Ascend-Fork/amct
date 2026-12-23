@@ -22,7 +22,6 @@ from loguru import logger
 from safetensors.torch import load_file
 from torch import nn
 
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
 from amct_pytorch.common.models.llm.common.weight_path_validation import (
     collect_safetensors_files,
     resolve_safetensors_path,
@@ -214,18 +213,13 @@ def get_quant_ignore_linear_names(block, weight_prefix, *, linear_targets=None):
     """Return weight names of non-quantized Linear modules in a block.
 
     QuantLinear modules using the floating bypass are collected. Quantized
-    QuantLinear modules are skipped. PlainLinear and
-    raw nn.Linear modules are collected as ignore entries.
+    QuantLinear modules are skipped. Raw nn.Linear modules are collected as
+    ignore entries.
     """
     quant_linear_prefixes = tuple(
         f"{name}."
         for name, module in block.named_modules()
         if isinstance(module, QuantLinear)
-    )
-    plain_linear_prefixes = tuple(
-        f"{name}."
-        for name, module in block.named_modules()
-        if isinstance(module, PlainLinear)
     )
 
     names = []
@@ -236,16 +230,9 @@ def get_quant_ignore_linear_names(block, weight_prefix, *, linear_targets=None):
                     (linear_targets or {}).get(id(module), f"{weight_prefix}{name}")
                 )
             continue
-        if isinstance(module, PlainLinear):
-            names.append(f"{weight_prefix}{name}")
-            continue
         if not isinstance(module, nn.Linear):
             continue
         if any(name.startswith(prefix) for prefix in quant_linear_prefixes):
-            continue
-        # Skip inner nn.Linear of PlainLinear (e.g. skip "self_attn.kv_b_proj.linear");
-        # the wrapper path "self_attn.kv_b_proj" is collected above.
-        if any(name.startswith(prefix) for prefix in plain_linear_prefixes):
             continue
         names.append(f"{weight_prefix}{name}")
 

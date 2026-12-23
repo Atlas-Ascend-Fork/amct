@@ -30,7 +30,7 @@ from transformers.models.longcat_flash.modeling_longcat_flash import (
     LongcatFlashMLP,
 )
 
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
+from amct_pytorch.algorithms.quant import register_algorithms
 from amct_pytorch.common.models.llm.longcat.longcat_lite.quant_module import (
     LongcatPackedExpertLinearView,
     LongcatPackedExpertView,
@@ -42,6 +42,7 @@ from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
+register_algorithms()
 register_dtype()
 
 W_BITS = 'w_bits'
@@ -66,9 +67,9 @@ def _tiny_config():
     )
 
 
-def _quant_args(quant_target=("attn-linear",)):
+def _quant_args(quant_target=("attn-linear",), algos=()):
     return SimpleNamespace(
-        algos=[],
+        algos=list(algos),
         quant_dtype="int",
         w_bits=8,
         a_bits=8,
@@ -222,7 +223,9 @@ def test_quant_longcat_mlp_uses_quant_linear():
 def test_quant_longcat_mla_attn_linear_branch_uses_quant_linear():
     cfg = _tiny_config()
     attn = LongcatFlashMLA(cfg, layer_idx=0)
-    qattn = QuantLongcatMLA(_quant_args(quant_target=["attn-linear"]), attn)
+    qattn = QuantLongcatMLA(
+        _quant_args(quant_target=["attn-linear"], algos=["let"]), attn
+    )
     # When q_lora_rank is set, the LoRA q_a/q_b path is used; q_proj is absent.
     assert not hasattr(qattn, "q_proj")
     assert isinstance(qattn.q_a_proj, QuantLinear)
@@ -230,16 +233,25 @@ def test_quant_longcat_mla_attn_linear_branch_uses_quant_linear():
     assert isinstance(qattn.kv_a_proj_with_mqa, QuantLinear)
     assert isinstance(qattn.kv_b_proj, QuantLinear)
     assert isinstance(qattn.o_proj, QuantLinear)
+    assert qattn.q_a_proj.algo_refs["structure"] is qattn.input_transform
+    assert qattn.q_a_proj.algo_refs["activation"] is qattn.inp_afq
+    assert qattn.kv_a_proj_with_mqa.algo_refs["activation"] is qattn.inp_afq
+    assert isinstance(qattn.q_b_proj.algo_refs["structure"], nn.Identity)
+    assert isinstance(qattn.q_b_proj.algo_refs["activation"], nn.Identity)
+    assert isinstance(qattn.kv_b_proj.algo_refs["structure"], nn.Identity)
+    assert isinstance(qattn.kv_b_proj.algo_refs["activation"], nn.Identity)
+    assert qattn.o_proj.algo_refs["structure"] is qattn.out_transform
+    assert qattn.o_proj.algo_refs["activation"] is qattn.o_proj_afq
 
 
-def test_quant_longcat_mla_passthrough_branch_uses_plain_linear():
+def test_quant_longcat_mla_passthrough_branch_uses_raw_linear():
     cfg = _tiny_config()
     attn = LongcatFlashMLA(cfg, layer_idx=0)
     qattn = QuantLongcatMLA(_quant_args(quant_target=["attn-cache"]), attn)
-    assert isinstance(qattn.q_a_proj, PlainLinear)
-    assert isinstance(qattn.kv_a_proj_with_mqa, PlainLinear)
-    assert isinstance(qattn.kv_b_proj, PlainLinear)
-    assert isinstance(qattn.o_proj, PlainLinear)
+    assert isinstance(qattn.q_a_proj, nn.Linear)
+    assert isinstance(qattn.kv_a_proj_with_mqa, nn.Linear)
+    assert isinstance(qattn.kv_b_proj, nn.Linear)
+    assert isinstance(qattn.o_proj, nn.Linear)
     assert qattn.input_transform is None
     assert qattn.out_transform is None
     assert isinstance(qattn.inp_afq, nn.Identity)

@@ -36,7 +36,7 @@ from amct_pytorch.common.models.llm.common.attention_forward import (
     scaled_dot_product_attention,
 )
 from amct_pytorch.common.models.llm.common.ptq_params import PtqParamHandler
-from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP, PlainLinear
+from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP
 
 
 class QuantQwen35MLP(QuantGatedMLP):
@@ -58,6 +58,15 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
         bits = quant_args.bit_policy["attn-linear"]
         out, qkv = bits["out_proj"], bits["in_proj_qkv"]
         z, b, a = bits["in_proj_z"], bits["in_proj_b"], bits["in_proj_a"]
+        if self.enable_attn_linear:
+            self._init_structure_transforms()
+            self.inp_afq = ActivationQuantizer(quant_args, qkv.a)
+            self.o_proj_afq = ActivationQuantizer(quant_args, out.a)
+        else:
+            self.input_transform = None
+            self.out_transform = None
+            self.inp_afq = nn.Identity()
+            self.o_proj_afq = nn.Identity()
         self.out_proj = (
             QuantLinear(
                 quant_args,
@@ -65,9 +74,11 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
                 w_bits=out.w,
                 a_bits=out.a,
                 name="out_proj",
+                structure=self.out_transform,
+                activation=self.o_proj_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.out_proj)
+            else attn_module.out_proj
         )
         self.in_proj_qkv = (
             QuantLinear(
@@ -76,9 +87,11 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
                 w_bits=qkv.w,
                 a_bits=qkv.a,
                 name="in_proj_qkv",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.in_proj_qkv)
+            else attn_module.in_proj_qkv
         )
         self.in_proj_z = (
             QuantLinear(
@@ -87,9 +100,11 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
                 w_bits=z.w,
                 a_bits=z.a,
                 name="in_proj_z",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.in_proj_z)
+            else attn_module.in_proj_z
         )
         self.in_proj_b = (
             QuantLinear(
@@ -98,9 +113,11 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
                 w_bits=b.w,
                 a_bits=b.a,
                 name="in_proj_b",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.in_proj_b)
+            else attn_module.in_proj_b
         )
         self.in_proj_a = (
             QuantLinear(
@@ -109,19 +126,12 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
                 w_bits=a.w,
                 a_bits=a.a,
                 name="in_proj_a",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.in_proj_a)
+            else attn_module.in_proj_a
         )
-        self.input_transform = None
-        self.out_transform = None
-        if self.enable_attn_linear:
-            self._init_structure_transforms()
-            self.inp_afq = ActivationQuantizer(quant_args, qkv.a)
-            self.o_proj_afq = ActivationQuantizer(quant_args, out.a)
-        else:
-            self.inp_afq = nn.Identity()
-            self.o_proj_afq = nn.Identity()
 
     def forward(
         self,
@@ -132,18 +142,12 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
         **kwargs,
     ):
         batch_size, seq_len, _ = hidden_states.shape
-        if self.input_transform is not None:
-            hidden_states = self.input_transform(hidden_states)
-        hidden_states = self.inp_afq(hidden_states)
-
-        mixed_qkv = self.in_proj_qkv(
-            hidden_states, structure_transform=self.input_transform
-        ).transpose(1, 2)
-        z = self.in_proj_z(
-            hidden_states, structure_transform=self.input_transform
-        ).reshape(batch_size, seq_len, -1, self.head_v_dim)
-        b = self.in_proj_b(hidden_states, structure_transform=self.input_transform)
-        a = self.in_proj_a(hidden_states, structure_transform=self.input_transform)
+        mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+        z = self.in_proj_z(hidden_states).reshape(
+            batch_size, seq_len, -1, self.head_v_dim
+        )
+        b = self.in_proj_b(hidden_states)
+        a = self.in_proj_a(hidden_states)
 
         mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
 
@@ -178,12 +182,7 @@ class QuantQwen35LinearAttn(Qwen3_5GatedDeltaNet):
         z = z.reshape(-1, self.head_v_dim)
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
-        if self.out_transform is not None:
-            core_attn_out = self.out_transform(core_attn_out)
-        core_attn_out = self.o_proj_afq(core_attn_out)
-
-        output = self.out_proj(core_attn_out, structure_transform=self.out_transform)
-        return output
+        return self.out_proj(core_attn_out)
 
     # Mirrors QuantGatedMLP.export_ptq_params/load_ptq_params (quant_apply.py) -- without
     # this override, BaseSolver.finalize()'s hasattr(..., "export_ptq_params") check fails
@@ -231,33 +230,66 @@ class QuantQwen35Attn(Qwen3_5Attention):
         self.value_dim = attn_module.config.num_attention_heads * self.head_dim
         bits = quant_args.bit_policy["attn-linear"]
         q, k, v, o = bits["q_proj"], bits["k_proj"], bits["v_proj"], bits["o_proj"]
+        if self.enable_attn_linear:
+            self._init_structure_transforms()
+            self.inp_afq = ActivationQuantizer(quant_args, q.a)
+            self.o_proj_afq = ActivationQuantizer(quant_args, o.a)
+        else:
+            self.input_transform = None
+            self.out_transform = None
+            self.inp_afq = nn.Identity()
+            self.o_proj_afq = nn.Identity()
         self.q_proj = (
             QuantLinear(
-                quant_args, attn_module.q_proj, w_bits=q.w, a_bits=q.a, name="q_proj"
+                quant_args,
+                attn_module.q_proj,
+                w_bits=q.w,
+                a_bits=q.a,
+                name="q_proj",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.q_proj)
+            else attn_module.q_proj
         )
         self.k_proj = (
             QuantLinear(
-                quant_args, attn_module.k_proj, w_bits=k.w, a_bits=k.a, name="k_proj"
+                quant_args,
+                attn_module.k_proj,
+                w_bits=k.w,
+                a_bits=k.a,
+                name="k_proj",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.k_proj)
+            else attn_module.k_proj
         )
         self.v_proj = (
             QuantLinear(
-                quant_args, attn_module.v_proj, w_bits=v.w, a_bits=v.a, name="v_proj"
+                quant_args,
+                attn_module.v_proj,
+                w_bits=v.w,
+                a_bits=v.a,
+                name="v_proj",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.v_proj)
+            else attn_module.v_proj
         )
         self.o_proj = (
             QuantLinear(
-                quant_args, attn_module.o_proj, w_bits=o.w, a_bits=o.a, name="o_proj"
+                quant_args,
+                attn_module.o_proj,
+                w_bits=o.w,
+                a_bits=o.a,
+                name="o_proj",
+                structure=self.out_transform,
+                activation=self.o_proj_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.o_proj)
+            else attn_module.o_proj
         )
         self.qk_matmul = QuantizedMatmul(
             self.quant_args,
@@ -275,15 +307,6 @@ class QuantQwen35Attn(Qwen3_5Attention):
 
         self.q_norm = attn_module.q_norm
         self.k_norm = attn_module.k_norm
-        self.input_transform = None
-        self.out_transform = None
-        if self.enable_attn_linear:
-            self._init_structure_transforms()
-            self.inp_afq = ActivationQuantizer(quant_args, q.a)
-            self.o_proj_afq = ActivationQuantizer(quant_args, o.a)
-        else:
-            self.inp_afq = nn.Identity()
-            self.o_proj_afq = nn.Identity()
 
     def forward(
         self,
@@ -294,14 +317,8 @@ class QuantQwen35Attn(Qwen3_5Attention):
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
-        if self.input_transform is not None:
-            hidden_states = self.input_transform(hidden_states)
-        hidden_states = self.inp_afq(hidden_states)
-
         query_states, gate = torch.chunk(
-            self.q_proj(hidden_states, structure_transform=self.input_transform).view(
-                *input_shape, -1, self.head_dim * 2
-            ),
+            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2),
             2,
             dim=-1,
         )
@@ -309,15 +326,9 @@ class QuantQwen35Attn(Qwen3_5Attention):
 
         query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
         key_states = self.k_norm(
-            self.k_proj(hidden_states, structure_transform=self.input_transform).view(
-                hidden_shape
-            )
+            self.k_proj(hidden_states).view(hidden_shape)
         ).transpose(1, 2)
-        value_states = (
-            self.v_proj(hidden_states, structure_transform=self.input_transform)
-            .view(hidden_shape)
-            .transpose(1, 2)
-        )
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(
@@ -337,11 +348,7 @@ class QuantQwen35Attn(Qwen3_5Attention):
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = attn_output * torch.sigmoid(gate)
-        if self.out_transform is not None:
-            attn_output = self.out_transform(attn_output)
-        attn_output = self.o_proj_afq(attn_output)
-
-        attn_output = self.o_proj(attn_output, structure_transform=self.out_transform)
+        attn_output = self.o_proj(attn_output)
         return attn_output, None
 
     # Mirrors QuantGatedMLP.export_ptq_params/load_ptq_params (quant_apply.py) -- without

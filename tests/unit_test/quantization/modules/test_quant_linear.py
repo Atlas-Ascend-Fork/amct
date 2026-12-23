@@ -49,7 +49,8 @@ def test_quant_linear_init_records_weight_size_in_args():
     assert tuple(q.args.w_size) == (8, 4)
     assert q.eval_mode is False
     assert q.cached_eval_weight is None
-    assert q._cached_transform_key is None
+    assert isinstance(q.algo_refs["structure"], nn.Identity)
+    assert isinstance(q.algo_refs["activation"], nn.Identity)
 
 
 def test_quant_linear_train_forward_observe_quantizer_matches_plain_linear():
@@ -73,7 +74,7 @@ def test_quant_linear_train_forward_quantized_weight_changes_output():
     plain = linear(x)
     quantized = q(x)
     assert quantized.shape == plain.shape
-    # Output should not be exactly equal once quantization kicks in.
+    # Output should not be exactly equal once quantization is taken.
     assert not torch.allclose(quantized, plain, atol=1e-7)
 
 
@@ -84,14 +85,13 @@ def test_quant_linear_eval_mode_caches_quantized_weight():
     out_first = q(x)
     cached = q.cached_eval_weight
     assert cached is not None
-    assert q._cached_transform_key is None  # no structure_transform
     # Second call with the same transform must reuse the cache.
     out_second = q(x)
     assert q.cached_eval_weight is cached
     assert torch.equal(out_first, out_second)
 
 
-def test_quant_linear_eval_mode_invalidates_cache_when_transform_changes():
+def test_quant_linear_eval_mode_invalidates_cache_when_structure_changes():
     linear, q = _make_linear_and_quant(4, 8)
     q.eval_mode = True
 
@@ -102,13 +102,15 @@ def test_quant_linear_eval_mode_invalidates_cache_when_transform_changes():
         return weight
 
     x = torch.randn(2, 4)
-    q(x, structure_transform=transform)
+    q.algo_refs["structure"] = transform
+    q(x)
     first_cached = q.cached_eval_weight
-    q(x, structure_transform=transform_other)
+    q.algo_refs["structure"] = transform_other
+    q(x)
     assert q.cached_eval_weight is not first_cached
 
 
-def test_quant_linear_distinguishes_transforms_with_reused_id(monkeypatch):
+def test_quant_linear_distinguishes_structures_with_reused_id(monkeypatch):
     # Simulate reuse deterministically, independently of the Python allocator.
     monkeypatch.setattr(
         "amct_pytorch.quantization.modules.quant_linear.id",
@@ -123,38 +125,43 @@ def test_quant_linear_distinguishes_transforms_with_reused_id(monkeypatch):
     x = torch.ones(1, 4)
 
     def scale(factor):
-        return lambda weight, **kwargs: weight * factor
+        return lambda weight, **kwargs: (
+            weight * factor if kwargs.get("inv_t") else weight
+        )
 
     first = scale(1)
-    q(x, structure_transform=first)
+    q.algo_refs["structure"] = first
+    q(x)
     cached = q.cached_eval_weight
-    q(x, structure_transform=first)
+    q(x)
     assert q.cached_eval_weight is cached
     released = weakref.ref(first)
+    q.algo_refs["structure"] = None
     del first
     assert released() is None
-    result = q(x, structure_transform=scale(2))
+    q.algo_refs["structure"] = scale(2)
+    result = q(x)
     torch.testing.assert_close(result, torch.full_like(result, 8.0))
 
 
-def test_quant_linear_rebuilds_for_non_weakrefable_transform(caplog):
+def test_quant_linear_rebuilds_for_non_weakrefable_structure(caplog):
     class Scale:
         __slots__ = ()
 
         def __call__(self, weight, **kwargs):
-            return weight * 2
+            return weight * 2 if kwargs.get("inv_t") else weight
 
     linear, q = _make_linear_and_quant(4, 2)
+    q.algo_refs["structure"] = Scale()
     q.eval_mode = True
     with torch.no_grad():
         linear.weight.fill_(1.0)
         linear.bias.zero_()
     x = torch.ones(1, 4)
-    transform = Scale()
     with caplog.at_level("DEBUG", logger="Log"):
-        first = q(x, structure_transform=transform)
+        first = q(x)
         cached = q.cached_eval_weight
-        second = q(x, structure_transform=transform)
+        second = q(x)
     torch.testing.assert_close(first, torch.full_like(first, 8.0))
     torch.testing.assert_close(second, first)
     assert cached is not None and q.cached_eval_weight is not None
@@ -163,34 +170,61 @@ def test_quant_linear_rebuilds_for_non_weakrefable_transform(caplog):
     assert caplog.text.count("cannot be weakly referenced") == 2
 
 
-def test_quant_linear_transform_does_not_break_serialization():
-    _, q = _make_linear_and_quant()
+def test_quant_linear_structure_ref_does_not_break_serialization():
+    _, q = _make_linear_and_quant(4, 2)
     q.eval_mode = True
     x = torch.ones(1, 4)
-
-    def transform(weight, **kwargs):
-        return weight * 2
-
-    expected = q(x, structure_transform=transform)
+    expected = q(x)
     buffer = io.BytesIO()
     torch.save(q, buffer)
     restored = copy.deepcopy(q)
-    torch.testing.assert_close(restored(x, structure_transform=transform), expected)
+    torch.testing.assert_close(restored(x), expected)
 
 
 def test_quant_linear_uses_structure_transform_with_inv_t_and_name():
-    linear, q = _make_linear_and_quant(4, 8)
+    linear = nn.Linear(4, 8)
     captured = {}
 
-    def transform(weight, inv_t=False, name=None):
-        captured["inv_t"] = inv_t
-        captured["name"] = name
-        return weight * 0  # easy to verify path was taken
+    def transform(tensor, inv_t=False, name=None):
+        if inv_t:
+            captured["inv_t"] = inv_t
+            captured["name"] = name
+            return tensor * 0  # easy to verify path was taken
+        return tensor
 
-    out = q(torch.zeros(1, 4), structure_transform=transform)
+    q = QuantLinear(
+        _args(), linear, w_bits=8, name="proj", a_bits=16, structure=transform
+    )
+    out = q(torch.zeros(1, 4))
     assert captured == {"inv_t": True, "name": "proj"}
     # weight zeroed -> output is bias only.
     assert torch.allclose(out, linear.bias.expand_as(out), atol=1e-6)
+
+
+def test_quant_linear_forward_applies_structure_then_activation_from_refs():
+    linear = nn.Linear(4, 8)
+    cmds = []
+
+    def structure(x, inv_t=False, name=None):
+        cmds.append("structure")
+        return x
+
+    def activation(x):
+        cmds.append("activation")
+        return x
+
+    q = QuantLinear(
+        _args(),
+        linear,
+        w_bits=8,
+        name="proj",
+        a_bits=16,
+        structure=structure,
+        activation=activation,
+    )
+    q(torch.zeros(1, 4))
+    assert cmds[:2] == ["structure", "activation"]
+    assert cmds.count("structure") == 2
 
 
 def test_quant_linear_export_deploy_returns_quant_dtype_payload():
@@ -211,3 +245,22 @@ def test_quant_linear_export_deploy_applies_structure_transform():
 
     q.export_deploy(structure_transform=transform)
     assert seen == {"inv_t": True, "name": "proj"}
+
+
+def test_quant_linear_records_refs_without_registering_modules():
+    structure = nn.Linear(4, 4)
+    activation = nn.Linear(4, 4)
+    q = QuantLinear(
+        _args(),
+        nn.Linear(4, 8),
+        w_bits=8,
+        name="proj",
+        a_bits=16,
+        structure=structure,
+        activation=activation,
+    )
+    assert q.algo_refs["structure"] is structure
+    assert q.algo_refs["activation"] is activation
+    names = [name for name, _ in q.named_modules()]
+    assert not any("structure" in name or "activation" in name for name in names)
+    assert not any("algo_refs" in key for key in q.state_dict())

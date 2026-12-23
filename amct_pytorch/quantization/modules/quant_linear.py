@@ -39,6 +39,13 @@ def _transform_ref(transform):
         return None
 
 
+class _Identity(nn.Identity):
+    """Identity placeholder that ignores extra positional and keyword arguments."""
+
+    def forward(self, x, *args, **kwargs):
+        return x
+
+
 class QuantLinear(nn.Module):
     def __init__(
         self,
@@ -48,6 +55,8 @@ class QuantLinear(nn.Module):
         name: str = None,
         *,
         a_bits: int,
+        structure=None,
+        activation=None,
     ):
         super(QuantLinear, self).__init__()
         self.args = args
@@ -61,6 +70,11 @@ class QuantLinear(nn.Module):
         self.cached_eval_weight = None
         self._cached_transform_key = None
         self._cached_transform_ref = None
+        # Non-owning algorithm modules for forward; a plain dict keeps them out of state_dict.
+        self.algo_refs = {
+            "structure": structure if structure is not None else _Identity(),
+            "activation": activation if activation is not None else nn.Identity(),
+        }
 
     def __getstate__(self):
         state = super().__getstate__()
@@ -83,36 +97,27 @@ class QuantLinear(nn.Module):
         self._cached_transform_ref = None
         return super()._load_from_state_dict(*args, **kwargs)
 
-    def forward(
-        self,
-        hidden_states,
-        structure_transform=None,
-    ):
+    def forward(self, hidden_states):
+        structure = self.algo_refs["structure"]
+        activation = self.algo_refs["activation"]
+        hidden_states = activation(structure(hidden_states))
         if self.eval_mode:
-            transform_key = (
-                None if structure_transform is None else id(structure_transform)
-            )
+            transform_key = id(structure)
             # Python may reuse an id once a temporary transform is released.
             cached_ref = getattr(self, "_cached_transform_ref", None)
-            same_transform = structure_transform is None or (
-                cached_ref is not None and cached_ref() is structure_transform
-            )
+            same_transform = cached_ref is not None and cached_ref() is structure
             if (
                 self.cached_eval_weight is None
                 or self._cached_transform_key != transform_key
                 or not same_transform
             ):
-                weight = self.linear.weight
-                if structure_transform is not None:
-                    weight = structure_transform(weight, inv_t=True, name=self.name)
+                weight = structure(self.linear.weight, inv_t=True, name=self.name)
                 self.cached_eval_weight = self.weight_quantizer(weight).detach()
                 self._cached_transform_key = transform_key
-                self._cached_transform_ref = _transform_ref(structure_transform)
+                self._cached_transform_ref = _transform_ref(structure)
             weight = self.cached_eval_weight
         else:
-            weight = self.linear.weight
-            if structure_transform is not None:
-                weight = structure_transform(weight, inv_t=True, name=self.name)
+            weight = structure(self.linear.weight, inv_t=True, name=self.name)
             self.weight_quantizer.observe_input(hidden_states, weight)
             weight = self.weight_quantizer(weight)
         bias = self.linear.bias

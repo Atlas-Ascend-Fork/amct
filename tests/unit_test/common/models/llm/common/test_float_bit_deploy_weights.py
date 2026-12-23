@@ -159,16 +159,24 @@ def test_int8_policy_keeps_quantized_payload_and_scale(export_api):
         )
 
 
-def test_float_export_preserves_supported_structure_transform_and_forward(export_api):
-    block = quant_block(export_api, {"w_bits": 16, "a_bits": 16})
+def test_float_export_preserves_supported_structure_transform_and_forward(
+    export_api, monkeypatch
+):
+    def transform(tensor, *, inv_t=False, name=None):
+        if inv_t:
+            assert name == "gate_proj"
+            return tensor + 0.125
+        return tensor
 
-    def transform(weight, *, inv_t, name):
-        assert inv_t and name == "gate_proj"
-        return weight + 0.125
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.common.quant_apply.build_algorithms_by_target",
+        lambda *args, **kwargs: transform,
+    )
+    block = quant_block(export_api, {"w_bits": 16, "a_bits": 16})
 
     inputs = torch.tensor([[1.0, -1.0]])
 
-    output = block.gate_proj(inputs, structure_transform=transform)
+    output = block.gate_proj(inputs)
     payload = block.gate_proj.export_deploy(structure_transform=transform)
 
     expected = torch.tensor([[1.125, -0.375], [0.375, 0.875]])
@@ -179,12 +187,12 @@ def test_float_export_preserves_supported_structure_transform_and_forward(export
     )
 
 
-def test_plain_and_raw_linears_keep_ignore_entries(export_api):
+def test_raw_linears_keep_ignore_entries(export_api):
     with torch.random.fork_rng(devices=[]):
         block = torch.nn.ModuleDict(
             {
-                "plain": export_api.get("apply").PlainLinear(torch.nn.Linear(2, 2)),
-                "raw": torch.nn.Linear(2, 2),
+                "first": torch.nn.Linear(2, 2),
+                "second": torch.nn.Linear(2, 2),
             }
         )
 
@@ -192,7 +200,7 @@ def test_plain_and_raw_linears_keep_ignore_entries(export_api):
         block, "model.layers.0."
     )
 
-    assert set(ignored) == {"model.layers.0.plain", "model.layers.0.raw"}
+    assert set(ignored) == {"model.layers.0.first", "model.layers.0.second"}
 
 
 def test_mixed_payload_safetensors_roundtrip_keeps_float_weight(export_api, tmp_path):

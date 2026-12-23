@@ -21,9 +21,11 @@ from types import SimpleNamespace
 import torch
 from transformers.models.hy_v3.modeling_hy_v3 import HYV3Config
 
+from amct_pytorch.algorithms.quant import register_algorithms
 from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
 
+register_algorithms()
 register_dtype()
 
 W_BITS = "w_bits"
@@ -33,10 +35,10 @@ ATTN_CACHE = "attn-cache"
 MLP = "mlp"
 
 
-def quant_args(quant_target=(ATTN_LINEAR,)):
+def quant_args(quant_target=(ATTN_LINEAR,), algos=()):
     """Build a minimal quant_args with a BitPolicy covering all hyv3 groups."""
     return SimpleNamespace(
-        algos=[],
+        algos=list(algos),
         quant_dtype="int",
         w_bits=8,
         a_bits=8,

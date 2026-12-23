@@ -65,19 +65,22 @@ def test_parent_module_conversion_invalidates_nested_cache():
     )
 
 
-def test_conversion_resets_transform_key_and_rebuilds_transformed_weight():
-    layer = make_quant_linear()
+def test_conversion_resets_eval_cache_and_rebuilds_transformed_weight():
+    args = SimpleNamespace(algos=[], quant_dtype="int", w_bits=8, quant_target=[])
+    linear = nn.Linear(4, 2)
+    with torch.no_grad():
+        linear.weight.fill_(1.0)
+        linear.bias.fill_(0.25)
 
-    def transform(weight, inv_t=False, name=None):
-        return weight * 2
+    def transform(x, inv_t=False, name=None):
+        return x * 2 if inv_t else x
 
-    layer(torch.ones(2, 4), structure_transform=transform)
-    assert layer._cached_transform_key == id(transform)
+    layer = QuantLinear(args, linear, a_bits=16, structure=transform)
+    layer.eval_mode = True
+    layer(torch.ones(2, 4))
     layer.double()
     assert layer.cached_eval_weight is None
-    assert layer._cached_transform_key is None
-    result = layer(torch.ones(2, 4, dtype=torch.float64), structure_transform=transform)
-    assert layer._cached_transform_key == id(transform)
+    result = layer(torch.ones(2, 4, dtype=torch.float64))
     torch.testing.assert_close(result, torch.full_like(result, 8.25), rtol=0, atol=0)
 
 

@@ -29,8 +29,8 @@ from transformers import AutoModelForCausalLM
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaDecoderLayer
 
+from amct_pytorch.algorithms.quant import register_algorithms
 from amct_pytorch.common.models import MODEL_REGISTRY
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
 from amct_pytorch.common.models.llm.glm.glm5_2.glm5_2 import GLM5_2
 from amct_pytorch.common.models.llm.glm.glm5_2.quant_module import (
     QuantGlmIndexer,
@@ -39,6 +39,8 @@ from amct_pytorch.common.models.llm.glm.glm5_2.quant_module import (
 from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+
+register_algorithms()
 
 FROM_PRETRAINED = 'from_pretrained'
 QUANT_TARGET_MLP = 'mlp'
@@ -336,7 +338,7 @@ def _register_dtype_once():
     register_dtype()
 
 
-def _make_quant_args(quant_target=("attn-linear",), quant_dtype="int"):
+def _make_quant_args(quant_target=("attn-linear",), quant_dtype="int", algos=()):
     """Construct args for QuantGlmMoeDsaAttention.__init__."""
     cfg = {
         "w_bits": 8,
@@ -354,7 +356,7 @@ def _make_quant_args(quant_target=("attn-linear",), quant_dtype="int"):
     return SimpleNamespace(
         quant_target=list(quant_target),
         bit_policy=policy,
-        algos=[],
+        algos=list(algos),
         device="cpu",
         w_bits=8,
         a_bits=8,
@@ -712,20 +714,20 @@ class TestQuantGlmMoeDsaAttention:
 
     @staticmethod
     def test_init_without_quant(monkeypatch):
-        """__init__ without attn-linear creates PlainLinear for all projections."""
+        """__init__ without attn-linear keeps raw nn.Linear for all projections."""
         _register_dtype_once()
 
         args = _make_quant_args(quant_target=["moe"])
         attn_module = _make_mock_attn_module(with_indexer=True)
         quant_attn = QuantGlmMoeDsaAttention(args, attn_module)
 
-        assert isinstance(quant_attn.q_a_proj, PlainLinear)
-        assert isinstance(quant_attn.q_b_proj, PlainLinear)
-        assert isinstance(quant_attn.kv_a_proj_with_mqa, PlainLinear)
-        assert isinstance(quant_attn.kv_b_proj, PlainLinear)
-        assert isinstance(quant_attn.o_proj, PlainLinear)
-        assert isinstance(quant_attn.indexer.wq_b, PlainLinear)
-        assert isinstance(quant_attn.indexer.wk, PlainLinear)
+        assert isinstance(quant_attn.q_a_proj, nn.Linear)
+        assert isinstance(quant_attn.q_b_proj, nn.Linear)
+        assert isinstance(quant_attn.kv_a_proj_with_mqa, nn.Linear)
+        assert isinstance(quant_attn.kv_b_proj, nn.Linear)
+        assert isinstance(quant_attn.o_proj, nn.Linear)
+        assert isinstance(quant_attn.indexer.wq_b, nn.Linear)
+        assert isinstance(quant_attn.indexer.wk, nn.Linear)
         assert isinstance(quant_attn.inp_afq, nn.Identity)
         assert isinstance(quant_attn.q_b_proj_afq, nn.Identity)
         assert isinstance(quant_attn.o_proj_afq, nn.Identity)
@@ -755,26 +757,49 @@ class TestQuantGlmMoeDsaAttention:
             lambda *a, **kw: (fake_attn_out, None),
         )
 
-    def test_init_with_quant_and_indexer(self, monkeypatch):
+    def test_init_with_quant_and_indexer(self):
         """__init__ with attn-linear target: INT mode quantizes q_b/o/wq_b, not q_a/kv_a/wk."""
         _register_dtype_once()
-        self._patch_structure_transforms(monkeypatch)
 
-        args = _make_quant_args(quant_target=["attn-linear"])
+        args = _make_quant_args(quant_target=["attn-linear"], algos=["let"])
         attn_module = _make_mock_attn_module(with_indexer=True)
         quant_attn = QuantGlmMoeDsaAttention(args, attn_module)
 
-        assert isinstance(quant_attn.q_a_proj, PlainLinear)
+        assert isinstance(quant_attn.q_a_proj, nn.Linear)
         assert isinstance(quant_attn.q_b_proj, QuantLinear)
-        assert isinstance(quant_attn.kv_a_proj_with_mqa, PlainLinear)
+        assert isinstance(quant_attn.kv_a_proj_with_mqa, nn.Linear)
         assert isinstance(quant_attn.o_proj, QuantLinear)
-        assert isinstance(quant_attn.kv_b_proj, PlainLinear)
+        assert isinstance(quant_attn.kv_b_proj, nn.Linear)
         assert isinstance(quant_attn.indexer.wq_b, QuantLinear)
-        assert isinstance(quant_attn.indexer.wk, PlainLinear)
+        assert isinstance(quant_attn.indexer.wk, nn.Linear)
         assert isinstance(quant_attn.indexer.weights_proj, nn.Linear)
         assert hasattr(quant_attn, "inp_afq")
         assert hasattr(quant_attn, "q_b_proj_afq")
         assert hasattr(quant_attn, "o_proj_afq")
+        assert (
+            quant_attn.q_b_proj.algo_refs["structure"] is quant_attn.q_input_transform
+        )
+        assert quant_attn.o_proj.algo_refs["structure"] is quant_attn.o_output_transform
+        assert quant_attn.q_b_proj.algo_refs["activation"] is quant_attn.q_b_proj_afq
+        assert quant_attn.o_proj.algo_refs["activation"] is quant_attn.o_proj_afq
+        assert (
+            quant_attn.indexer.wq_b.algo_refs["activation"] is quant_attn.indexer.qr_afq
+        )
+
+    def test_init_with_quant_mxfp_binds_q_a_and_kv_a_refs(self, monkeypatch):
+        """MXFP mode quantizes q_a/kv_a and binds inp_afq to both and indexer.wk."""
+        _register_dtype_once()
+        self._patch_structure_transforms(monkeypatch)
+
+        args = _make_quant_args(quant_target=["attn-linear"], quant_dtype="mxfp")
+        attn_module = _make_mock_attn_module(with_indexer=True)
+        quant_attn = QuantGlmMoeDsaAttention(args, attn_module)
+
+        assert quant_attn.q_a_proj.algo_refs["activation"] is quant_attn.inp_afq
+        assert (
+            quant_attn.kv_a_proj_with_mqa.algo_refs["activation"] is quant_attn.inp_afq
+        )
+        assert quant_attn.indexer.wk.algo_refs["activation"] is quant_attn.inp_afq
 
     def test_init_shared_layer_no_indexer(self, monkeypatch):
         """__init__ with indexer=None (shared layer) skips indexer quantization."""
@@ -824,48 +849,78 @@ class TestQuantGlmMoeDsaAttention:
         assert topk is fake_topk
 
     def test_forward_pairs_input_and_output_transforms(self, monkeypatch):
-        """q_b_proj/o_proj receive the same transform applied to activations."""
+        """q_b_proj/o_proj own the same transforms applied to activations."""
+        _register_dtype_once()
+        self._mock_rotary_and_attention(monkeypatch)
+        transforms = iter((_ScalingTransform(2.0), _ScalingTransform(3.0)))
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.glm.glm5_2.quant_module.build_algorithms_by_target",
+            lambda args, target, *ctor_args: (
+                next(transforms) if target == "structure" else nn.ModuleDict()
+            ),
+        )
+
+        args = _make_quant_args(quant_target=["attn-linear"])
+        quant_attn = QuantGlmMoeDsaAttention(
+            args, _make_mock_attn_module(with_indexer=True)
+        )
+
+        assert isinstance(quant_attn.q_input_transform, _ScalingTransform)
+        assert isinstance(quant_attn.o_output_transform, _ScalingTransform)
+        assert (
+            quant_attn.q_b_proj.algo_refs["structure"] is quant_attn.q_input_transform
+        )
+        assert quant_attn.o_proj.algo_refs["structure"] is quant_attn.o_output_transform
+
+        _run_glm_attn_forward(quant_attn)
+
+        assert quant_attn.q_input_transform.calls == [False, True]
+        assert quant_attn.o_output_transform.calls == [False, True]
+
+    def test_forward_passes_raw_inputs_to_indexer(self, monkeypatch):
+        """Indexer receives raw hidden_states and q_resid; q_b_proj quantizes itself."""
         _register_dtype_once()
         self._patch_structure_transforms(monkeypatch)
         self._mock_rotary_and_attention(monkeypatch)
 
         args = _make_quant_args(quant_target=["attn-linear"])
-        attn_module = _make_mock_attn_module(with_indexer=True)
-        quant_attn = QuantGlmMoeDsaAttention(args, attn_module)
+        quant_attn = QuantGlmMoeDsaAttention(
+            args, _make_mock_attn_module(with_indexer=True)
+        )
 
-        q_input_transform = MagicMock(side_effect=lambda x, inv_t=False, name=None: x)
-        o_output_transform = MagicMock(side_effect=lambda x, inv_t=False, name=None: x)
-        quant_attn.q_input_transform = q_input_transform
-        quant_attn.o_output_transform = o_output_transform
-
-        recorded = {}
-
-        class _RecordingProjection(nn.Module):
-            def __init__(self, module, key, sink):
+        class _Recorder(nn.Module):
+            def __init__(self):
                 super().__init__()
-                self.module = module
-                self.key = key
-                self.sink = sink
+                self.inputs = []
 
-            def forward(self, x, structure_transform=None):
-                self.sink[self.key] = structure_transform
-                return self.module(x, structure_transform=structure_transform)
+            def forward(self, x, **kwargs):
+                self.inputs.append(x)
+                return x + 1
 
-        quant_attn.q_b_proj = _RecordingProjection(
-            quant_attn.q_b_proj, "q_b_proj", recorded
+        recorder = _Recorder()
+        proj = quant_attn.q_b_proj
+        quant_attn.q_b_proj = QuantLinear(
+            proj.args,
+            proj.linear,
+            w_bits=proj.w_bits,
+            a_bits=proj.a_bits,
+            name=proj.name,
+            structure=proj.algo_refs["structure"],
+            activation=recorder,
         )
-        quant_attn.o_proj = _RecordingProjection(quant_attn.o_proj, "o_proj", recorded)
-        quant_attn.indexer.forward = MagicMock(
-            return_value=torch.zeros(2, 4, 2, dtype=torch.long)
-        )
-
+        fake_topk = torch.zeros(2, 4, 2, dtype=torch.long)
+        quant_attn.indexer.forward = MagicMock(return_value=fake_topk)
         hidden = torch.randn(2, 4, 64)
         pos_emb = (torch.randn(2, 4, 16), torch.randn(2, 4, 16))
         mask = torch.zeros(2, 1, 4, 4)
+        expected_q_resid = quant_attn.q_a_layernorm(quant_attn.q_a_proj(hidden))
+
         quant_attn.forward(hidden, pos_emb, attention_mask=mask)
 
-        assert recorded["q_b_proj"] is q_input_transform
-        assert recorded["o_proj"] is o_output_transform
+        indexer_args = quant_attn.indexer.forward.call_args.args
+        assert len(recorder.inputs) == 1
+        assert indexer_args[0] is hidden
+        assert torch.equal(indexer_args[1], expected_q_resid)
 
     def test_forward_shared_layer(self, monkeypatch):
         """forward without indexer uses prev_topk_indices."""
@@ -947,7 +1002,7 @@ class TestQuantGlmIndexer:
         )
 
     def test_init_without_quant(self, monkeypatch):
-        """__init__ without use_quant creates PlainLinear for all projections."""
+        """__init__ without use_quant keeps raw nn.Linear for all projections."""
         _register_dtype_once()
 
         args = _make_quant_args(quant_target=["moe"])
@@ -955,38 +1010,107 @@ class TestQuantGlmIndexer:
         bits = args.bit_policy["attn-linear"]
         quant_indexer = QuantGlmIndexer(args, indexer, bits, use_quant=False)
 
-        assert isinstance(quant_indexer.wq_b, PlainLinear)
-        assert isinstance(quant_indexer.wk, PlainLinear)
+        assert isinstance(quant_indexer.wq_b, nn.Linear)
+        assert isinstance(quant_indexer.wk, nn.Linear)
         assert isinstance(quant_indexer.qr_afq, nn.Identity)
-        assert isinstance(quant_indexer.x_afq, nn.Identity)
         assert isinstance(quant_indexer.q_cache_quantizer, nn.Identity)
         assert isinstance(quant_indexer.k_cache_quantizer, nn.Identity)
 
     def test_init_with_attn_linear_int(self, monkeypatch):
-        """INT mode: wq_b quantized, wk PlainLinear, activation quantizers created."""
+        """INT mode: wq_b quantized, wk raw nn.Linear, activation quantizer created."""
         _register_dtype_once()
-        args = _make_quant_args(quant_target=["attn-linear"], quant_dtype="int")
+        args = _make_quant_args(
+            quant_target=["attn-linear"], quant_dtype="int", algos=["let"]
+        )
         indexer = self._make_mock_indexer()
         bits = args.bit_policy["attn-linear"]
         quant_indexer = QuantGlmIndexer(args, indexer, bits, use_quant=True)
 
         assert isinstance(quant_indexer.wq_b, QuantLinear)
-        assert isinstance(quant_indexer.wk, PlainLinear)
+        assert isinstance(quant_indexer.wq_b.algo_refs["structure"], nn.Identity)
+        assert quant_indexer.wq_b.algo_refs["activation"] is quant_indexer.qr_afq
+        assert isinstance(quant_indexer.wk, nn.Linear)
+        assert isinstance(quant_indexer.weights_proj, nn.Linear)
         from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
 
         assert isinstance(quant_indexer.qr_afq, ActivationQuantizer)
-        assert isinstance(quant_indexer.x_afq, ActivationQuantizer)
 
     def test_init_with_attn_linear_mxfp(self, monkeypatch):
-        """MXFP mode: both wq_b and wk quantized."""
+        """MXFP mode: both wq_b and wk quantized; wk requires shared input activation."""
         _register_dtype_once()
+        from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
+
         args = _make_quant_args(quant_target=["attn-linear"], quant_dtype="mxfp")
         indexer = self._make_mock_indexer()
         bits = args.bit_policy["attn-linear"]
-        quant_indexer = QuantGlmIndexer(args, indexer, bits, use_quant=True)
+
+        with pytest.raises(ValueError, match="wk_activation"):
+            QuantGlmIndexer(args, indexer, bits, use_quant=True)
+
+        shared_afq = ActivationQuantizer(args, 8)
+        quant_indexer = QuantGlmIndexer(
+            args, indexer, bits, use_quant=True, wk_activation=shared_afq
+        )
 
         assert isinstance(quant_indexer.wq_b, QuantLinear)
         assert isinstance(quant_indexer.wk, QuantLinear)
+        assert quant_indexer.wq_b.algo_refs["activation"] is quant_indexer.qr_afq
+        assert quant_indexer.wk.algo_refs["activation"] is shared_afq
+
+    def test_mxfp_wk_forward_applies_shared_input_activation(self, monkeypatch):
+        """MXFP mode binds wk_activation and applies it to wk input in forward."""
+        _register_dtype_once()
+        from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
+
+        args = _make_quant_args(quant_target=["attn-linear"], quant_dtype="mxfp")
+        indexer = self._make_mock_indexer()
+        bits = args.bit_policy["attn-linear"]
+        shared_afq = ActivationQuantizer(args, 8)
+        quant_indexer = QuantGlmIndexer(
+            args, indexer, bits, use_quant=True, wk_activation=shared_afq
+        )
+
+        assert quant_indexer.wq_b.algo_refs["activation"] is quant_indexer.qr_afq
+        assert quant_indexer.wk.algo_refs["activation"] is shared_afq
+
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.glm.glm5_2.quant_module.apply_rotary_pos_emb",
+            lambda q, k, cos, sin, unsqueeze_dim=0: (q, k),
+        )
+
+        calls = []
+        outputs = []
+        handles = [
+            shared_afq.register_forward_hook(
+                lambda module, args, output: calls.append(args[0])
+            ),
+            quant_indexer.wk.register_forward_hook(
+                lambda module, args, output: outputs.append(output.detach().clone())
+            ),
+        ]
+        batch, seq, hidden = 2, 4, 64
+        hidden_states = torch.linspace(-1.1, 1.7, batch * seq * hidden).reshape(
+            batch, seq, hidden
+        )
+        q_resid = torch.linspace(-0.9, 1.3, batch * seq * hidden).reshape(
+            batch, seq, hidden
+        )
+        pos_emb = (torch.randn(batch, seq, 16), torch.randn(batch, seq, 16))
+        mask = torch.zeros(batch, seq, seq)
+        try:
+            quant_indexer.forward(hidden_states, q_resid, pos_emb, mask, None)
+            assert len(calls) == 1
+            assert calls[0] is hidden_states
+
+            shared_afq.is_observe = True
+            quant_indexer.forward(hidden_states, q_resid, pos_emb, mask, None)
+        finally:
+            shared_afq.is_observe = False
+            for handle in handles:
+                handle.remove()
+
+        assert len(outputs) == 2
+        assert not torch.allclose(outputs[0], outputs[1])
 
     def test_init_with_attn_cache(self, monkeypatch):
         """attn-cache target creates cache quantizers."""
@@ -1451,8 +1575,10 @@ class _ScalingTransform:
 
     def __init__(self, scale):
         self.scale = scale
+        self.calls = []
 
     def __call__(self, tensor, inv_t=False, name=None):
+        self.calls.append(inv_t)
         return tensor / self.scale if inv_t else tensor * self.scale
 
 
@@ -1470,15 +1596,19 @@ def _run_glm_attn_forward(quant_attn, topk_width=2):
 def test_forward_passes_untransformed_q_resid_to_indexer(monkeypatch):
     """indexer receives q_a_layernorm output before the structure transform."""
     _register_dtype_once()
-    TestQuantGlmMoeDsaAttention._patch_structure_transforms(monkeypatch)
     TestQuantGlmMoeDsaAttention._mock_rotary_and_attention(monkeypatch)
+    transforms = iter((_ScalingTransform(2.0), _ScalingTransform(2.0)))
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.glm.glm5_2.quant_module.build_algorithms_by_target",
+        lambda args, target, *ctor_args: (
+            next(transforms) if target == "structure" else nn.ModuleDict()
+        ),
+    )
 
     quant_attn = QuantGlmMoeDsaAttention(
         _make_quant_args(quant_target=["attn-linear"]),
         _make_mock_attn_module(with_indexer=True),
     )
-    quant_attn.q_input_transform = _ScalingTransform(2.0)
-    quant_attn.o_output_transform = _ScalingTransform(2.0)
 
     layernorm_out = {}
     quant_attn.q_a_layernorm.register_forward_hook(
@@ -1501,24 +1631,14 @@ def test_forward_no_quant_equivalence_under_non_identity_transform(monkeypatch):
         _make_no_quant_args(quant_target=["attn-linear"]),
         _make_mock_attn_module(with_indexer=True),
     )
-    quant_attn.q_b_proj_afq = nn.Identity()
-    quant_attn.o_proj_afq = nn.Identity()
 
-    quant_attn.input_transform = None
-    quant_attn.out_transform = None
-    hidden = torch.randn(2, 4, 64)
-    pos_emb = (torch.randn(2, 4, 16), torch.randn(2, 4, 16))
-    mask = torch.zeros(2, 1, 4, 4)
-    quant_attn.indexer.forward = MagicMock(
-        return_value=torch.zeros(2, 4, 2, dtype=torch.long)
-    )
-    plain_out, _, _ = quant_attn.forward(hidden, pos_emb, attention_mask=mask)
+    plain_out = _run_glm_attn_forward(quant_attn)
 
-    quant_attn.q_input_transform = _ScalingTransform(3.0)
-    quant_attn.o_output_transform = _ScalingTransform(3.0)
-    quant_attn.indexer.forward = MagicMock(
-        return_value=torch.zeros(2, 4, 2, dtype=torch.long)
-    )
-    transformed_out, _, _ = quant_attn.forward(hidden, pos_emb, attention_mask=mask)
+    transform = _ScalingTransform(3.0)
+    quant_attn.q_input_transform = transform
+    quant_attn.o_output_transform = transform
+    quant_attn.q_b_proj.algo_refs["structure"] = transform
+    quant_attn.o_proj.algo_refs["structure"] = transform
+    transformed_out = _run_glm_attn_forward(quant_attn)
 
     assert torch.allclose(transformed_out, plain_out, atol=1e-5)

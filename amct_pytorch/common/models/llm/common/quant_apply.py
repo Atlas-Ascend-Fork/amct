@@ -30,20 +30,6 @@ from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.quantization.bit_policy import ensure_bit_policy
 
 
-class PlainLinear(nn.Module):
-    """
-    Wrap a plain nn.Linear so it accepts and ignores a ``structure_transform`` kwarg,
-    matching the call signature of QuantLinear at non-quantized attn projections.
-    """
-
-    def __init__(self, linear: nn.Module):
-        super().__init__()
-        self.linear = linear
-
-    def forward(self, x, structure_transform=None):
-        return self.linear(x)
-
-
 def set_model_to_observe(model, flag):
     for mod in model.modules():
         if hasattr(mod, "is_observe"):
@@ -150,15 +136,25 @@ class QuantGatedMLP(nn.Module):
 
         bits = quant_args.bit_policy[group]
         gate, up, down = bits["gate_proj"], bits["up_proj"], bits["down_proj"]
+        self.input_quant = ActivationQuantizer(quant_args, gate.a)
+        self.hidden_quant = ActivationQuantizer(quant_args, down.a)
         self.gate_proj = QuantLinear(
             quant_args,
             mlp_module.gate_proj,
             w_bits=gate.w,
             a_bits=gate.a,
             name="gate_proj",
+            structure=self.input_transform,
+            activation=self.input_quant,
         )
         self.up_proj = QuantLinear(
-            quant_args, mlp_module.up_proj, w_bits=up.w, a_bits=gate.a, name="up_proj"
+            quant_args,
+            mlp_module.up_proj,
+            w_bits=up.w,
+            a_bits=gate.a,
+            name="up_proj",
+            structure=self.input_transform,
+            activation=self.input_quant,
         )
         self.down_proj = QuantLinear(
             quant_args,
@@ -166,26 +162,15 @@ class QuantGatedMLP(nn.Module):
             w_bits=down.w,
             a_bits=down.a,
             name="down_proj",
+            structure=self.hidden_transform,
+            activation=self.hidden_quant,
         )
-        self.input_quant = ActivationQuantizer(quant_args, gate.a)
-        self.hidden_quant = ActivationQuantizer(quant_args, down.a)
 
     def forward(self, input_states):
-        if self.input_transform is not None:
-            input_states = self.input_transform(input_states)
-        x_q = self.input_quant(input_states)
-        up = self.up_proj(x_q, structure_transform=self.input_transform)
-        gate = self.gate_proj(x_q, structure_transform=self.input_transform)
-
+        up = self.up_proj(input_states)
+        gate = self.gate_proj(input_states)
         hidden = self.act_fn(gate) * up
-        if self.hidden_transform is not None:
-            hidden = self.hidden_transform(hidden)
-
-        hidden_q = self.hidden_quant(hidden)
-        down_states = self.down_proj(
-            hidden_q, structure_transform=self.hidden_transform
-        )
-        return down_states
+        return self.down_proj(hidden)
 
     def export_ptq_params(self):
         params = PtqParamHandler.export_module(self)

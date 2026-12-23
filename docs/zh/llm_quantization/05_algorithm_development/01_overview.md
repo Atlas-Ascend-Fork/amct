@@ -11,7 +11,7 @@
 | 组件 | 职责 | 源码入口 |
 | --- | --- | --- |
 | 模型 wrapper | 保留模型部位的计算顺序，决定结构变换和激活量化的位置。通用示例是 `QuantGatedMLP`。 | `amct_pytorch/common/models/llm/common/quant_apply.py` |
-| `QuantLinear` | 包装线性投影，可对权重应用配对的结构变换。权重经 `WeightQuantizer` 处理后，与 wrapper 传入的激活一起交给 `F.linear`。 | `amct_pytorch/quantization/modules/quant_linear.py` |
+| `QuantLinear` | 包装线性投影。前向按自身记录的 `algo_refs` 对输入依次执行可选结构变换和激活量化，权重侧复用同一结构变换折叠并量化，再执行 `F.linear`。 | `amct_pytorch/quantization/modules/quant_linear.py` |
 | `ActivationQuantizer / WeightQuantizer` | 分别组装激活算法和权重算法，并调用相应的 dtype 模块。 | `amct_pytorch/quantization/modules/quant_base.py` |
 | `QuantAlgorithmBase` | 定义算法前向、校准及 PTQ 状态接口。 | `amct_pytorch/algorithms/quant/base.py` |
 | dtype 模块 | 实现目标格式的量化与反量化。模型前向使用浮点 fake quant 结果，支持导出的格式还提供真实权重 payload。 | `amct_pytorch/quantization/dtypes/` |
@@ -156,15 +156,17 @@ flowchart TD
     algos["--algos lwc lac"] --> registry["LWC：weight / LAC：activation"]
     format["--quant_dtype int"] --> dtype["QuantDequantInt"]
     bits["--bit_config w4a8.yaml"] --> policy["BitPolicy：w_bits=4，a_bits=8"]
-    wrapper --> gate["组装 gate_proj 量化路径"]
+    wrapper --> gate["gate_proj 的 QuantLinear（绑定 input_quant）"]
     registry --> gate
     dtype --> gate
     policy --> gate
     gate --> weight["权重侧 LWC → INT4 fake quant"]
     gate --> activation["激活侧 LAC → INT8 fake quant"]
-    weight -->|"浮点权重"| linear["QuantLinear 调用 F.linear"]
+    weight -->|"浮点权重"| linear["F.linear(x_q, w_q, bias)"]
     activation -->|"浮点激活"| linear
 ```
+
+图中的激活量化由 `gate_proj` 的 `QuantLinear` 按 `algo_refs` 绑定的量化器执行，权重量化由 `QuantLinear` 自带的 `WeightQuantizer` 执行；启用结构算法时，绑定到该 `QuantLinear` 的结构变换在输入侧执行并在权重侧折叠。
 
 参数、位宽与组装的源码入口分别为 `amct_pytorch/cli/llm/args.py`、`amct_pytorch/quantization/bit_policy.py` 和 `amct_pytorch/quantization/modules/quant_base.py`。
 
@@ -198,13 +200,13 @@ flowchart TD
 
 #### QuantGatedMLP 的权重和激活路径
 
-`QuantGatedMLP` 用 `gate_proj` 的激活位宽构造输入量化器，处理后的激活由 `gate_proj` 和 `up_proj` 共用。各投影的 `QuantLinear` 则按自己的权重位宽处理权重。启用结构算法时，激活和配对权重使用同一个变换对象。下图以 `gate_proj` 为例。
+`QuantGatedMLP` 用 `gate_proj` 的激活位宽构造输入量化器，并把同一个结构变换对象和输入量化器绑定到 `gate_proj`、`up_proj` 的 `QuantLinear`；各投影前向时分别执行输入侧结构变换和激活量化，权重侧按自己的权重位宽处理权重。`down_proj` 绑定 `hidden_transform` 和 `hidden_quant`。启用结构算法时，激活和配对权重使用同一个变换对象。fan-out 投影共享同一算法对象，但各自执行输入变换与激活量化。下图以 `gate_proj` 为例。
 
 ```text
 QuantGatedMLP（gate_proj）
-├─ 激活 x → 可选结构变换 → ActivationQuantizer
-│                          └─ 可选激活算法 → dtype(a_bits, is_act=True) → x_q
-└─ QuantLinear
+└─ QuantLinear（绑定 input_transform / input_quant）
+   ├─ 激活 x → 可选结构变换 → ActivationQuantizer
+   │                          └─ 可选激活算法 → dtype(a_bits, is_act=True) → x_q
    ├─ 权重 w → 可选配对变换 → WeightQuantizer
    │                          └─ 可选权重算法 → dtype(w_bits, is_act=False) → w_q
    └─ F.linear(x_q, w_q, bias)

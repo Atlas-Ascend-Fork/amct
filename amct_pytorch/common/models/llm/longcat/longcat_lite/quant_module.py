@@ -25,10 +25,7 @@ from amct_pytorch.algorithms.quant import AlgoBuildContext
 from amct_pytorch.common.models.llm.common.attention_forward import (
     scaled_dot_product_attention,
 )
-from amct_pytorch.common.models.llm.common.quant_apply import (
-    PlainLinear,
-    QuantGatedMLP,
-)
+from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP
 from amct_pytorch.quantization.bit_policy import ensure_bit_policy
 from amct_pytorch.quantization.modules.quant_base import (
     ActivationQuantizer,
@@ -155,6 +152,15 @@ class QuantLongcatMLA(LongcatFlashMLA):
 
         bits = quant_args.bit_policy["attn-linear"]
         kv_a, kv_b, o = bits["kv_a_proj_with_mqa"], bits["kv_b_proj"], bits["o_proj"]
+        if self.enable_attn_linear:
+            self._init_structure_transforms()
+            self.inp_afq = ActivationQuantizer(quant_args, kv_a.a)
+            self.o_proj_afq = ActivationQuantizer(quant_args, o.a)
+        else:
+            self.input_transform = None
+            self.out_transform = None
+            self.inp_afq = nn.Identity()
+            self.o_proj_afq = nn.Identity()
         if hasattr(attn_module, "q_proj"):
             q = bits["q_proj"]
             self.q_proj = (
@@ -164,9 +170,11 @@ class QuantLongcatMLA(LongcatFlashMLA):
                     w_bits=q.w,
                     a_bits=q.a,
                     name="q_proj",
+                    structure=self.input_transform,
+                    activation=self.inp_afq,
                 )
                 if self.enable_attn_linear
-                else PlainLinear(attn_module.q_proj)
+                else attn_module.q_proj
             )
         else:
             q_a, q_b = bits["q_a_proj"], bits["q_b_proj"]
@@ -177,9 +185,11 @@ class QuantLongcatMLA(LongcatFlashMLA):
                     w_bits=q_a.w,
                     a_bits=q_a.a,
                     name="q_a_proj",
+                    structure=self.input_transform,
+                    activation=self.inp_afq,
                 )
                 if self.enable_attn_linear
-                else PlainLinear(attn_module.q_a_proj)
+                else attn_module.q_a_proj
             )
             self.q_a_layernorm = attn_module.q_a_layernorm
             self.q_b_proj = (
@@ -191,7 +201,7 @@ class QuantLongcatMLA(LongcatFlashMLA):
                     name="q_b_proj",
                 )
                 if self.enable_attn_linear
-                else PlainLinear(attn_module.q_b_proj)
+                else attn_module.q_b_proj
             )
 
         self.kv_a_proj_with_mqa = (
@@ -201,9 +211,11 @@ class QuantLongcatMLA(LongcatFlashMLA):
                 w_bits=kv_a.w,
                 a_bits=kv_a.a,
                 name="kv_a_proj_with_mqa",
+                structure=self.input_transform,
+                activation=self.inp_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.kv_a_proj_with_mqa)
+            else attn_module.kv_a_proj_with_mqa
         )
         self.kv_a_layernorm = attn_module.kv_a_layernorm
         self.kv_b_proj = (
@@ -215,14 +227,20 @@ class QuantLongcatMLA(LongcatFlashMLA):
                 name="kv_b_proj",
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.kv_b_proj)
+            else attn_module.kv_b_proj
         )
         self.o_proj = (
             QuantLinear(
-                quant_args, attn_module.o_proj, w_bits=o.w, a_bits=o.a, name="o_proj"
+                quant_args,
+                attn_module.o_proj,
+                w_bits=o.w,
+                a_bits=o.a,
+                name="o_proj",
+                structure=self.out_transform,
+                activation=self.o_proj_afq,
             )
             if self.enable_attn_linear
-            else PlainLinear(attn_module.o_proj)
+            else attn_module.o_proj
         )
         self.qk_matmul = QuantizedMatmul(
             self.quant_args,
@@ -237,15 +255,6 @@ class QuantLongcatMLA(LongcatFlashMLA):
             r_bits=quant_args.bit_policy.cache_bits("v"),
             right_dim=self.v_head_dim,
         )
-        self.input_transform = None
-        self.out_transform = None
-        if self.enable_attn_linear:
-            self._init_structure_transforms()
-            self.inp_afq = ActivationQuantizer(quant_args, kv_a.a)
-            self.o_proj_afq = ActivationQuantizer(quant_args, o.a)
-        else:
-            self.inp_afq = nn.Identity()
-            self.o_proj_afq = nn.Identity()
 
     def forward(
         self,
@@ -264,33 +273,17 @@ class QuantLongcatMLA(LongcatFlashMLA):
             -1,
             self.qk_nope_head_dim + self.v_head_dim,
         )
-        if self.input_transform is not None:
-            hidden_states = self.input_transform(hidden_states)
-        hidden_states = self.inp_afq(hidden_states)
-
         if hasattr(self, "q_proj"):
-            q_states = (
-                self.q_proj(hidden_states, structure_transform=self.input_transform)
-                .view(query_shape)
-                .transpose(1, 2)
-            )
+            q_states = self.q_proj(hidden_states).view(query_shape).transpose(1, 2)
         else:
-            q_states = self.q_b_proj(
-                self.q_a_layernorm(
-                    self.q_a_proj(
-                        hidden_states, structure_transform=self.input_transform
-                    )
-                )
-            )
+            q_states = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
             q_states = q_states.view(query_shape).transpose(1, 2)
 
         q_pass, q_rot = torch.split(
             q_states, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
 
-        compressed_kv = self.kv_a_proj_with_mqa(
-            hidden_states, structure_transform=self.input_transform
-        )
+        compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
         k_pass, k_rot = torch.split(
             compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -331,10 +324,7 @@ class QuantLongcatMLA(LongcatFlashMLA):
         )
 
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
-        if self.out_transform is not None:
-            attn_output = self.out_transform(attn_output)
-        attn_output = self.o_proj_afq(attn_output)
-        attn_output = self.o_proj(attn_output, structure_transform=self.out_transform)
+        attn_output = self.o_proj(attn_output)
         return attn_output, None
 
     def _init_structure_transforms(self):

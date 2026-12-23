@@ -22,7 +22,6 @@ from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
 )
 
 from amct_pytorch.algorithms.quant import AlgoBuildContext
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
 from amct_pytorch.quantization.bit_policy import ensure_bit_policy
 from amct_pytorch.quantization.modules.quant_base import (
     ActivationQuantizer,
@@ -54,10 +53,9 @@ class QuantGlmMoeDsaAttention(nn.Module):
 
         self._copy_attn_dimensions(attn_module)
         bits = args.bit_policy["attn-linear"]
+        self._build_algorithms(args, bits)
         self._build_mla_projections(args, attn_module, bits, use_quant)
         self._build_indexer_projections(args, attn_module, bits, use_quant)
-        self._build_activation_quantizers(args, bits, use_quant)
-        self._build_cache_quantizers(args)
 
     @staticmethod
     def _get_bits(bit_policy_entry, key):
@@ -77,19 +75,10 @@ class QuantGlmMoeDsaAttention(nn.Module):
     ):
         batch_size, seq_length = hidden_states.shape[:-1]
         cos, sin = position_embeddings
-        hidden_states = self.inp_afq(hidden_states)
 
         # ===== Query path (MLA with LoRA) =====
-        q_resid = self.q_a_layernorm(
-            self.q_a_proj(hidden_states, structure_transform=None)
-        )
-        q_resid_orig = q_resid
-        if self.enable_attn_linear and self.q_input_transform is not None:
-            q_resid = self.q_input_transform(q_resid)
-        q_resid = self.q_b_proj_afq(q_resid)
-        query_states = self.q_b_proj(
-            q_resid, structure_transform=self.q_input_transform
-        )
+        q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        query_states = self.q_b_proj(q_resid)
         query_states = query_states.view(
             batch_size, seq_length, -1, self.qk_head_dim
         ).transpose(1, 2)
@@ -98,12 +87,12 @@ class QuantGlmMoeDsaAttention(nn.Module):
         )
 
         # ===== KV path (MLA compressed) =====
-        compressed_kv = self.kv_a_proj_with_mqa(hidden_states, structure_transform=None)
+        compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
         k_compressed, k_pe = torch.split(
             compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
         k_compressed = self.kv_a_layernorm(k_compressed)
-        kv_expanded = self.kv_b_proj(k_compressed, structure_transform=None)
+        kv_expanded = self.kv_b_proj(k_compressed)
         kv_expanded = kv_expanded.view(
             batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
         )
@@ -132,7 +121,7 @@ class QuantGlmMoeDsaAttention(nn.Module):
             )
             topk_indices = self.indexer(
                 hidden_states,
-                q_resid_orig,
+                q_resid,
                 position_embeddings,
                 indexer_mask,
                 position_ids,
@@ -170,16 +159,11 @@ class QuantGlmMoeDsaAttention(nn.Module):
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
 
         # ===== Output projection =====
-        if self.enable_attn_linear and self.o_output_transform is not None:
-            attn_output = self.o_output_transform(attn_output)
-        attn_output = self.o_proj_afq(attn_output)
-        attn_output = self.o_proj(
-            attn_output, structure_transform=self.o_output_transform
-        )
+        attn_output = self.o_proj(attn_output)
         return attn_output, None, topk_indices
 
-    def _build_cache_quantizers(self, args):
-        """Build KV cache activation quantizers for attn-cache target."""
+    def _build_algorithms(self, args, bits):
+        """Build attn-linear transforms/activation quantizers and attn-cache quantizers."""
         self.q_cache_quantizer = (
             ActivationQuantizer(args, bits=args.bit_policy.cache_bits("q"))
             if self.enable_attn_cache
@@ -190,15 +174,11 @@ class QuantGlmMoeDsaAttention(nn.Module):
             if self.enable_attn_cache
             else nn.Identity()
         )
-
-    def _build_activation_quantizers(self, args, bits, use_quant):
-        """Build activation quantizers and structure transforms for attn-linear path."""
         if not self.enable_attn_linear:
             self.inp_afq = nn.Identity()
             self.q_b_proj_afq = nn.Identity()
             self.o_proj_afq = nn.Identity()
             return
-
         self._init_structure_transforms()
         q_b_a = self._get_bits(bits["q_b_proj"], _A)
         kv_a_a = self._get_bits(bits["kv_a_proj_with_mqa"], _A)
@@ -232,7 +212,7 @@ class QuantGlmMoeDsaAttention(nn.Module):
         """Build MLA linear projections.
 
         Aligns with infer repo convert_model.py:
-          q_a_proj / kv_a_proj_with_mqa: PlainLinear in INT, QuantLinear in mxfp
+          q_a_proj / kv_a_proj_with_mqa: raw nn.Linear in INT, QuantLinear in mxfp
           q_b_proj / o_proj: always quantized; kv_b_proj: never quantized
         """
         q_a = bits["q_a_proj"]
@@ -248,9 +228,10 @@ class QuantGlmMoeDsaAttention(nn.Module):
                 w_bits=self._get_bits(q_a, _W),
                 a_bits=self._get_bits(q_a, _A),
                 name="q_a_proj",
+                activation=self.inp_afq,
             )
             if quant_q_a
-            else PlainLinear(attn_module.q_a_proj)
+            else attn_module.q_a_proj
         )
         self.q_b_proj = (
             QuantLinear(
@@ -259,9 +240,11 @@ class QuantGlmMoeDsaAttention(nn.Module):
                 w_bits=self._get_bits(q_b, _W),
                 a_bits=self._get_bits(q_b, _A),
                 name="q_b_proj",
+                structure=self.q_input_transform,
+                activation=self.q_b_proj_afq,
             )
             if use_quant
-            else PlainLinear(attn_module.q_b_proj)
+            else attn_module.q_b_proj
         )
         self.kv_a_proj_with_mqa = (
             QuantLinear(
@@ -270,11 +253,12 @@ class QuantGlmMoeDsaAttention(nn.Module):
                 w_bits=self._get_bits(kv_a, _W),
                 a_bits=self._get_bits(kv_a, _A),
                 name="kv_a_proj_with_mqa",
+                activation=self.inp_afq,
             )
             if quant_q_a
-            else PlainLinear(attn_module.kv_a_proj_with_mqa)
+            else attn_module.kv_a_proj_with_mqa
         )
-        self.kv_b_proj = PlainLinear(attn_module.kv_b_proj)
+        self.kv_b_proj = attn_module.kv_b_proj
         self.o_proj = (
             QuantLinear(
                 args,
@@ -282,9 +266,11 @@ class QuantGlmMoeDsaAttention(nn.Module):
                 w_bits=self._get_bits(o, _W),
                 a_bits=self._get_bits(o, _A),
                 name="o_proj",
+                structure=self.o_output_transform,
+                activation=self.o_proj_afq,
             )
             if use_quant
-            else PlainLinear(attn_module.o_proj)
+            else attn_module.o_proj
         )
 
     def _build_indexer_projections(self, args, attn_module, bits, use_quant):
@@ -297,7 +283,9 @@ class QuantGlmMoeDsaAttention(nn.Module):
         if attn_module.indexer is None:
             self.indexer = None
             return
-        self.indexer = QuantGlmIndexer(args, attn_module.indexer, bits, use_quant)
+        self.indexer = QuantGlmIndexer(
+            args, attn_module.indexer, bits, use_quant, wk_activation=self.inp_afq
+        )
 
     def _init_structure_transforms(self):
         ctx = AlgoBuildContext(
@@ -319,13 +307,13 @@ class QuantGlmMoeDsaAttention(nn.Module):
 class QuantGlmIndexer(nn.Module):
     """Quantized wrapper for GLM-5.2 DSA Indexer.
 
-    Wraps GlmMoeDsaIndexer with QuantLinear/PlainLinear for weight quantization
+    Wraps GlmMoeDsaIndexer with QuantLinear / raw nn.Linear for weight quantization
     and inserts activation/cache quantizers into the forward path. The forward
-    logic mirrors HF GlmMoeDsaIndexer.forward exactly, adding quantization at
-    four points: before wq_b, before weights_proj, and on Q/K after RoPE.
+    logic mirrors HF GlmMoeDsaIndexer.forward exactly, adding quantization before
+    wq_b and on Q/K after RoPE; weights_proj stays unquantized.
     """
 
-    def __init__(self, args, indexer, bits, use_quant):
+    def __init__(self, args, indexer, bits, use_quant, *, wk_activation=None):
         super().__init__()
         self.quant_args = args
         self.enable_attn_linear = "attn-linear" in args.quant_target
@@ -343,6 +331,17 @@ class QuantGlmIndexer(nn.Module):
         wq_b = bits["wq_b"]
         wk = bits["wk"]
         quant_wk = use_quant and args.quant_dtype == "mxfp"
+        if quant_wk and wk_activation is None:
+            raise ValueError(
+                "wk_activation is required when wk is quantized in mxfp mode"
+            )
+
+        # Activation quantizer for attn-linear: qr_afq before wq_b.
+        if self.enable_attn_linear:
+            wq_b_a = QuantGlmMoeDsaAttention._get_bits(wq_b, _A)
+            self.qr_afq = ActivationQuantizer(args, wq_b_a)
+        else:
+            self.qr_afq = nn.Identity()
 
         self.wq_b = (
             QuantLinear(
@@ -351,9 +350,10 @@ class QuantGlmIndexer(nn.Module):
                 w_bits=QuantGlmMoeDsaAttention._get_bits(wq_b, _W),
                 a_bits=QuantGlmMoeDsaAttention._get_bits(wq_b, _A),
                 name="wq_b",
+                activation=self.qr_afq,
             )
             if use_quant
-            else PlainLinear(indexer.wq_b)
+            else indexer.wq_b
         )
         self.wk = (
             QuantLinear(
@@ -362,23 +362,14 @@ class QuantGlmIndexer(nn.Module):
                 w_bits=QuantGlmMoeDsaAttention._get_bits(wk, _W),
                 a_bits=QuantGlmMoeDsaAttention._get_bits(wk, _A),
                 name="wk",
+                activation=wk_activation,
             )
             if quant_wk
-            else PlainLinear(indexer.wk)
+            else indexer.wk
         )
         # k_norm and weights_proj are kept as raw modules (no weight quant).
         self.k_norm = indexer.k_norm
         self.weights_proj = indexer.weights_proj
-
-        # Activation quantizers for attn-linear: qr_afq before wq_b, x_afq before weights_proj.
-        if self.enable_attn_linear:
-            wq_b_a = QuantGlmMoeDsaAttention._get_bits(wq_b, _A)
-            wp_a = QuantGlmMoeDsaAttention._get_bits(bits["weights_proj"], _A)
-            self.qr_afq = ActivationQuantizer(args, wq_b_a)
-            self.x_afq = ActivationQuantizer(args, wp_a)
-        else:
-            self.qr_afq = nn.Identity()
-            self.x_afq = nn.Identity()
 
         # Cache quantizers for attn-cache: quantize Q/K after RoPE before scoring.
         self.q_cache_quantizer = (
@@ -397,14 +388,14 @@ class QuantGlmIndexer(nn.Module):
     ):
         """Compute DSA top-k indices with quantization inserted.
 
-        Mirrors HF GlmMoeDsaIndexer.forward exactly, adding activation/cache
-        quantization at four points.
+        Mirrors HF GlmMoeDsaIndexer.forward exactly, adding activation
+        quantization before wq_b (and before wk in mxfp mode) and cache
+        quantization on Q/K after RoPE; weights_proj stays unquantized.
         """
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
 
-        qr_q = self.qr_afq(q_resid)  # [INSERT] activation quant before wq_b
-        q = self.wq_b(qr_q)
+        q = self.wq_b(q_resid)
         q = q.view(batch_size, seq_len, self.n_heads, self.head_dim)
         q_rot, q_pass = torch.split(
             q, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
@@ -428,10 +419,9 @@ class QuantGlmIndexer(nn.Module):
         )
         scores = torch.relu(scores)
 
-        x_q = self.x_afq(hidden_states)  # [INSERT] activation quant before weights_proj
-        weights = self.weights_proj(x_q.to(self.weights_proj.weight.dtype)).float() * (
-            self.n_heads**-0.5
-        )
+        weights = self.weights_proj(
+            hidden_states.to(self.weights_proj.weight.dtype)
+        ).float() * (self.n_heads**-0.5)
         index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
         if attention_mask is not None:

@@ -27,7 +27,6 @@ import torch
 import torch.nn as nn
 from transformers.models.hy_v3.modeling_hy_v3 import HYV3Attention, HYV3MoE
 
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
 from amct_pytorch.common.models.llm.hyv3.quant_module import QuantHYV3Attn, QuantHYV3MoE
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
@@ -50,21 +49,26 @@ class TestQuantHYV3Attn:
     def test_init_attn_linear_uses_quant_linear_projections():
         cfg = tiny_config()
         attn = HYV3Attention(cfg, layer_idx=0)
-        qattn = QuantHYV3Attn(quant_args([ATTN_LINEAR]), attn)
+        qattn = QuantHYV3Attn(quant_args([ATTN_LINEAR], algos=["let"]), attn)
         for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj, qattn.o_proj):
             assert isinstance(proj, QuantLinear)
+        for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj):
+            assert proj.algo_refs["structure"] is qattn.input_transform
+            assert proj.algo_refs["activation"] is qattn.inp_afq
+        assert qattn.o_proj.algo_refs["structure"] is qattn.out_transform
+        assert qattn.o_proj.algo_refs["activation"] is qattn.o_proj_afq
         assert not isinstance(qattn.inp_afq, nn.Identity)
         assert not isinstance(qattn.o_proj_afq, nn.Identity)
         assert qattn.head_dim == cfg.head_dim
         assert qattn.value_dim == cfg.head_dim * cfg.num_attention_heads
 
     @staticmethod
-    def test_init_cache_only_uses_plain_linear_and_identity_afq():
+    def test_init_cache_only_uses_raw_linear_and_identity_afq():
         cfg = tiny_config()
         attn = HYV3Attention(cfg, layer_idx=0)
         qattn = QuantHYV3Attn(quant_args([ATTN_CACHE]), attn)
         for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj, qattn.o_proj):
-            assert isinstance(proj, PlainLinear)
+            assert isinstance(proj, nn.Linear)
         assert qattn.input_transform is None
         assert qattn.out_transform is None
         assert isinstance(qattn.inp_afq, nn.Identity)
@@ -103,22 +107,33 @@ class TestQuantHYV3Attn:
         assert torch.isfinite(out).all()
 
     @staticmethod
-    def test_forward_with_structure_transform_branches():
+    def test_forward_with_structure_transform_branches(monkeypatch):
+        class _IdentityTransform(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward(self, x, **kwargs):
+                self.calls += 1
+                return x
+
+        input_transform = _IdentityTransform()
+        out_transform = _IdentityTransform()
+        transforms = iter((input_transform, out_transform))
+        monkeypatch.setattr(
+            "amct_pytorch.common.models.llm.hyv3.quant_module.build_algorithms_by_target",
+            lambda *args, **kwargs: next(transforms),
+        )
         cfg = tiny_config()
         attn = HYV3Attention(cfg, layer_idx=0)
         qattn = QuantHYV3Attn(quant_args([ATTN_LINEAR]), attn)
-
-        class _IdentityTransform(nn.Module):
-            def forward(self, x, **kwargs):
-                return x
-
-        qattn.input_transform = _IdentityTransform()
-        qattn.out_transform = _IdentityTransform()
         bs, seq = 1, 4
         h = torch.randn(bs, seq, cfg.hidden_size)
         cos, sin = position_embeddings(bs, seq, cfg.head_dim)
         out, _ = qattn(h, position_embeddings=(cos, sin))
         assert out.shape == h.shape
+        assert input_transform.calls == 6
+        assert out_transform.calls == 2
 
 
 # ---------------------------------------------------------------------------

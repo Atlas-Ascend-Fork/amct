@@ -29,7 +29,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5TextConfig,
 )
 
-from amct_pytorch.common.models.llm.common.quant_apply import PlainLinear
+from amct_pytorch.algorithms.quant import register_algorithms
 from amct_pytorch.common.models.llm.qwen.qwen3_5.quant_module import (
     QuantQwen35Attn,
     QuantQwen35LinearAttn,
@@ -40,6 +40,7 @@ from amct_pytorch.quantization.dtypes import register_dtype
 from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
+register_algorithms()
 register_dtype()
 
 W_BITS = 'w_bits'
@@ -80,9 +81,9 @@ def _linear_attn_config():
     )
 
 
-def _quant_args(quant_target=("attn-linear",)):
+def _quant_args(quant_target=("attn-linear",), algos=()):
     return SimpleNamespace(
-        algos=[],
+        algos=list(algos),
         quant_dtype="int",
         w_bits=8,
         a_bits=8,
@@ -162,9 +163,16 @@ def test_quant_qwen35_mlp_export_ptq_params():
 def test_quant_qwen35_attn_attn_linear_branch_uses_quant_linear():
     cfg = _tiny_config()
     attn = Qwen3_5Attention(cfg, layer_idx=0)
-    qattn = QuantQwen35Attn(_quant_args(quant_target=["attn-linear"]), attn)
+    qattn = QuantQwen35Attn(
+        _quant_args(quant_target=["attn-linear"], algos=["let"]), attn
+    )
     for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj, qattn.o_proj):
         assert isinstance(proj, QuantLinear)
+    for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj):
+        assert proj.algo_refs["structure"] is qattn.input_transform
+        assert proj.algo_refs["activation"] is qattn.inp_afq
+    assert qattn.o_proj.algo_refs["structure"] is qattn.out_transform
+    assert qattn.o_proj.algo_refs["activation"] is qattn.o_proj_afq
 
 
 def test_quant_qwen35_attn_attn_linear_branch_has_activation_quantizers():
@@ -175,12 +183,12 @@ def test_quant_qwen35_attn_attn_linear_branch_has_activation_quantizers():
     assert isinstance(qattn.o_proj_afq, ActivationQuantizer)
 
 
-def test_quant_qwen35_attn_passthrough_branch_uses_plain_linear():
+def test_quant_qwen35_attn_passthrough_branch_uses_raw_linear():
     cfg = _tiny_config()
     attn = Qwen3_5Attention(cfg, layer_idx=0)
     qattn = QuantQwen35Attn(_quant_args(quant_target=["attn-cache"]), attn)
     for proj in (qattn.q_proj, qattn.k_proj, qattn.v_proj, qattn.o_proj):
-        assert isinstance(proj, PlainLinear)
+        assert isinstance(proj, nn.Linear)
     assert qattn.input_transform is None
     assert qattn.out_transform is None
 
@@ -223,15 +231,17 @@ def test_quant_qwen35_attn_batch_forward():
 # ---- QuantQwen35LinearAttn -----------------------------------------------
 
 
-def _make_linear_attn(quant_target):
+def _make_linear_attn(quant_target, algos=()):
     cfg = _linear_attn_config()
     gm = Qwen3_5GatedDeltaNet(cfg, layer_idx=0)
     gm.config = cfg
-    return QuantQwen35LinearAttn(_quant_args(quant_target=quant_target), gm)
+    return QuantQwen35LinearAttn(
+        _quant_args(quant_target=quant_target, algos=algos), gm
+    )
 
 
 def test_quant_qwen35_linear_attn_attn_linear_branch_uses_quant_linear():
-    qla = _make_linear_attn(["attn-linear"])
+    qla = _make_linear_attn(["attn-linear"], algos=["let"])
     for proj in (
         qla.in_proj_qkv,
         qla.in_proj_z,
@@ -240,6 +250,11 @@ def test_quant_qwen35_linear_attn_attn_linear_branch_uses_quant_linear():
         qla.out_proj,
     ):
         assert isinstance(proj, QuantLinear)
+    for proj in (qla.in_proj_qkv, qla.in_proj_z, qla.in_proj_b, qla.in_proj_a):
+        assert proj.algo_refs["structure"] is qla.input_transform
+        assert proj.algo_refs["activation"] is qla.inp_afq
+    assert qla.out_proj.algo_refs["structure"] is qla.out_transform
+    assert qla.out_proj.algo_refs["activation"] is qla.o_proj_afq
 
 
 def test_quant_qwen35_linear_attn_attn_linear_branch_has_activation_quantizers():
@@ -248,7 +263,7 @@ def test_quant_qwen35_linear_attn_attn_linear_branch_has_activation_quantizers()
     assert isinstance(qla.o_proj_afq, ActivationQuantizer)
 
 
-def test_quant_qwen35_linear_attn_passthrough_branch_uses_plain_linear():
+def test_quant_qwen35_linear_attn_passthrough_branch_uses_raw_linear():
     qla = _make_linear_attn(["attn-cache"])
     for proj in (
         qla.in_proj_qkv,
@@ -257,7 +272,7 @@ def test_quant_qwen35_linear_attn_passthrough_branch_uses_plain_linear():
         qla.in_proj_a,
         qla.out_proj,
     ):
-        assert isinstance(proj, PlainLinear)
+        assert isinstance(proj, nn.Linear)
     assert qla.input_transform is None
     assert qla.out_transform is None
 
@@ -305,30 +320,49 @@ def test_quant_qwen35_linear_attn_delegated_attributes():
 
 
 class _IdentityTransform(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
     def forward(self, x, **kwargs):
+        self.calls += 1
         return x
 
 
-def test_quant_qwen35_linear_attn_forward_with_structure_transform():
-    """Cover input_transform / out_transform branches (lines 101, 145)."""
+def test_quant_qwen35_linear_attn_forward_with_structure_transform(monkeypatch):
+    """Structure refs are bound by init and applied by QuantLinear."""
+    input_transform = _IdentityTransform()
+    out_transform = _IdentityTransform()
+    transforms = iter((input_transform, out_transform))
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.qwen.qwen3_5.quant_module.build_algorithms_by_target",
+        lambda *args, **kwargs: next(transforms),
+    )
     qla = _make_linear_attn(["attn-linear"])
-    qla.input_transform = _IdentityTransform()
-    qla.out_transform = _IdentityTransform()
     x = torch.randn(1, 4, 64)
     out = qla(x)
     assert out.shape == x.shape
+    assert input_transform.calls == 8
+    assert out_transform.calls == 2
 
 
-def test_quant_qwen35_attn_forward_with_structure_transform():
-    """Cover input_transform / out_transform branches (lines 229, 269)."""
+def test_quant_qwen35_attn_forward_with_structure_transform(monkeypatch):
+    """Structure refs are bound by init and applied by QuantLinear."""
+    input_transform = _IdentityTransform()
+    out_transform = _IdentityTransform()
+    transforms = iter((input_transform, out_transform))
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.qwen.qwen3_5.quant_module.build_algorithms_by_target",
+        lambda *args, **kwargs: next(transforms),
+    )
     cfg = _tiny_config()
     attn = Qwen3_5Attention(cfg, layer_idx=0)
     qattn = QuantQwen35Attn(_quant_args(quant_target=["attn-linear"]), attn)
-    qattn.input_transform = _IdentityTransform()
-    qattn.out_transform = _IdentityTransform()
     bs, seq = 1, 4
     h = torch.randn(bs, seq, cfg.hidden_size)
     cos = torch.randn(bs, seq, cfg.head_dim)
     sin = torch.randn(bs, seq, cfg.head_dim)
     out, weights = qattn(h, position_embeddings=(cos, sin))
     assert out.shape == h.shape
+    assert input_transform.calls == 6
+    assert out_transform.calls == 2

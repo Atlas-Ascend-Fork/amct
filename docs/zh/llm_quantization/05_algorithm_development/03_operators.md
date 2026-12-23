@@ -22,7 +22,7 @@ fake quant 将浮点输入量化后反量化，保留低比特格式带来的数
 | 路径 | 仓内模型示例与算子作用 |
 | --- | --- |
 | 权重量化 | Qwen3 MLP W4A8 的 `gate_proj` 对权重按输出通道计算 scale，模拟 INT4 舍入和反量化，再将浮点权重交给 `F.linear`。[Qwen3 MLP 常规适配](#41-qwen3-mlp-常规适配) |
-| 激活量化 | 同一 MLP 的 gate／up 投影共用一个输入量化点。INT8 fake quant 对输入的每个 token 动态求 scale，还原后的浮点激活供两个投影使用。输入为 FP16 时，使用 FP32 计算 scale、量化和反量化，最后转回 FP16，避免 scale 舍入使有限峰值溢出。[Qwen3 W4A8 样例图](01_overview.md#qwen3-int-w4a8-样例) |
+| 激活量化 | 同一 MLP 的 gate／up 投影共享同一个输入量化器对象，由各自的 `QuantLinear` 分别对输入执行激活量化。INT8 fake quant 对输入的每个 token 动态求 scale，还原后的浮点激活供对应投影使用。输入为 FP16 时，使用 FP32 计算 scale、量化和反量化，最后转回 FP16，避免 scale 舍入使有限峰值溢出。[Qwen3 W4A8 样例图](01_overview.md#qwen3-int-w4a8-样例) |
 | KV Cache 量化 | Qwen3 Attention 使用 `attn-cache` 的 K8／V8 配置时，在 QK 和 PV 计算前分别对 K、V 做 INT8 fake quant，模拟低比特表示对 Attention 的影响。推理时 KV Cache 的写入、读取和存储 dtype 由运行时决定。[Qwen3 Attention 封装示例](#42-qwen3-attention-封装示例) |
 | PTQ 计算 | Qwen3 MLP W4A8 样例使用 LWC 和 LAC。观察态生成浮点参考输出，量化态让裁剪和 fake quant 产生的输出差异进入重构损失，用于更新裁剪系数。[PTQ 量化误差传导](#ptq-量化误差传导) |
 | 部署推理 | DeepSeek-V4.1-Flash 在 Atlas A3 的路径导出 INT8 权重及 scale，并声明 `W8A8_DYNAMIC`。vLLM-Ascend 加载产物，按该方案动态量化激活并选择运行时算子。[DeepSeek-V4.1 Atlas A3 部署样例](../../../../examples/models/deepseekv4.1/README.md) |
@@ -155,7 +155,7 @@ flowchart LR
 
 ### 4.1 Qwen3 MLP 常规适配
 
-Qwen3 的 `QuantQwen3MLP` 复用 `QuantGatedMLP`。gate／up 各自通过 `QuantLinear` 持有 `WeightQuantizer`，共享的 `input_quant` 采用 `gate_proj` 的激活位宽。门控运算得到的中间激活再由 `hidden_quant` 按 `down_proj` 的激活位宽处理。用通用 `QuantGatedMLP` 封装的 routed expert 和 shared expert 同样按各自分组的位宽接入这些量化点。[量化组件 §2.3 Qwen3 INT W4A8 样例图](01_overview.md#qwen3-int-w4a8-样例)
+Qwen3 的 `QuantQwen3MLP` 复用 `QuantGatedMLP`。gate／up 各自通过 `QuantLinear` 持有 `WeightQuantizer`，共享的 `input_quant` 采用 `gate_proj` 的激活位宽，并由各投影的 `QuantLinear` 分别通过 `algo_refs` 执行。`down_proj` 通过自身绑定的 `hidden_quant` 按 `down_proj` 的激活位宽处理门控运算得到的中间激活。用通用 `QuantGatedMLP` 封装的 routed expert 和 shared expert 同样按各自分组的位宽接入这些量化点。[量化组件 §2.3 Qwen3 INT W4A8 样例图](01_overview.md#qwen3-int-w4a8-样例)
 
 ### 4.2 Qwen3 Attention 封装示例
 
@@ -163,7 +163,7 @@ Qwen3 的 `QuantQwen3MLP` 复用 `QuantGatedMLP`。gate／up 各自通过 `Quant
 
 | 位置 | 位宽与量化点 |
 | --- | --- |
-| Q／K／V 投影 | 各投影权重为 W4。wrapper 按 `q_proj` 的 A8 对三个投影共用的输入量化一次。 |
+| Q／K／V 投影 | 各投影权重为 W4。wrapper 将按 `q_proj` 的 A8 构造的输入量化器绑定到三个投影；每个投影的 `QuantLinear` 各自执行激活量化（共享同一算法对象，但分别执行）；启用结构算法时还各自执行输入结构变换。 |
 | 输出投影 | `o_proj` 采用 W8A16。权重执行 INT8 fake quant，激活的 dtype 模块直通。 |
 | QK | Q16／K8。K 以 `[B, H, S, D]` 进入右侧 Quantizer，沿最后一维 `D` 计算 scale。 |
 | PV | P16／V8。P 为 softmax 后的注意力概率。V 转置为 `[B, H, D, S]` 后进入右侧 Quantizer，沿序列维 `S` 计算 scale，再转回执行 Matmul。 |
