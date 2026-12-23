@@ -43,6 +43,7 @@ class QuantLongcatExperts(nn.Module):
         self.total_experts = experts_module.total_experts
         self.view_cls = view_cls
         self.quant_mlp_cls = quant_mlp_cls
+        self.group = "moe.routed"
 
         expert_modules = [
             self.quant_mlp_cls(
@@ -54,6 +55,7 @@ class QuantLongcatExperts(nn.Module):
                     intermediate_attr="intermediate_size",
                     materialize=False,
                 ),
+                group=self.group,
             )
             for expert_idx in range(self.num_routed_experts)
         ]
@@ -76,6 +78,7 @@ class QuantLongcatExperts(nn.Module):
                 intermediate_attr="intermediate_size",
                 materialize=True,
             ),
+            group=self.group,
         )
 
     def iter_ptq_expert_modules(self):

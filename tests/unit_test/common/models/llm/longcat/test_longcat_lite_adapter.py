@@ -179,3 +179,42 @@ def test_iter_ptq_units_for_load_excludes_identity_experts():
         assert unit.module is experts.expert_modules[idx]
         assert unit.save_name == f"expert_{idx}"
         assert unit.metadata == {"expert_idx": idx, "input_name": "moe"}
+
+
+def test_quant_longcat_experts_uses_moe_routed_bit_policy():
+    from amct_pytorch.common.models.llm.longcat.moe_common import QuantLongcatExperts
+    from amct_pytorch.quantization.bit_policy import BitPolicy
+    from amct_pytorch.quantization.dtypes import register_dtype
+
+    register_dtype()
+    args = SimpleNamespace(
+        bit_policy=BitPolicy(
+            {
+                "w_bits": 16,
+                "a_bits": 16,
+                "mlp": {"w_bits": 8, "a_bits": 8},
+                "moe": {"routed": {"w_bits": 4, "a_bits": 4}},
+            }
+        ),
+        quant_dtype="int",
+        algos=[],
+        k_size=4,
+    )
+    packed = torch.nn.Module()
+    packed.num_routed_experts = 2
+    packed.total_experts = 3
+    packed.hidden_size = 4
+    packed.intermediate_size = 8
+    packed.act_fn = torch.nn.SiLU()
+    packed.gate_up_proj = torch.nn.Parameter(torch.zeros(2, 16, 4))
+    packed.down_proj = torch.nn.Parameter(torch.zeros(2, 4, 8))
+
+    experts = QuantLongcatExperts(args, packed)
+    routed_mod = experts.expert_modules[0]
+    ptq_mod = experts.build_ptq_expert_module(0)
+    assert routed_mod.group == "moe.routed"
+    assert ptq_mod.group == "moe.routed"
+    assert routed_mod.gate_proj.weight_quantizer.bits == 4
+    assert routed_mod.input_quant.bits == 4
+    assert ptq_mod.gate_proj.weight_quantizer.bits == 4
+    assert ptq_mod.input_quant.bits == 4
