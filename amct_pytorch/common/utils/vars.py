@@ -65,11 +65,30 @@ GROUP_SIZE_SUPPORTED_MAP = {
 }
 
 ALGORITHM_SUPPORTED_QUANT_TYPE_COMB = {
-    'int8 int8': ['minmax', 'smoothquant', 'auto_smooth'],
-    'int8 int4': ['minmax', 'smoothquant', 'auto_smooth', 'flatquant'],
+    # ``lwc``/``autoround`` are solved by layerwise only; the CLI still refuses them.
+    'int8 int8': [
+        'minmax',
+        'smoothquant',
+        'auto_smooth',
+        'lwc',
+        'autoround',
+        'lac',
+        'let',
+    ],
+    'int8 int4': [
+        'minmax',
+        'smoothquant',
+        'auto_smooth',
+        'flatquant',
+    ],
     'int4 int4': ['flatquant'],
-    'NOT_QUANTIZE int8': ['minmax', 'awq', 'gptq'],
-    'NOT_QUANTIZE int4': ['minmax', 'awq', 'gptq'],
+    # ``lwc`` is listed so a config can name it: the classic path still
+    # refuses to calibrate it (its module has no calibration stage) and says
+    # so, while the layerwise path trains it with gradients.
+    # ``autoround`` is listed for the same reason: it trains the rounding offset
+    # with gradients, and its unit stores the rounded weight a reload reads.
+    'NOT_QUANTIZE int8': ['minmax', 'awq', 'gptq', 'lwc', 'autoround'],
+    'NOT_QUANTIZE int4': ['minmax', 'awq', 'gptq', 'lwc', 'autoround'],
     'hifloat8 hifloat8': ['ofmr', 'cast', 'quantile', 'smoothquant', 'auto_smooth'],
     'hifloat4 hifloat4': ['cast'],
     'float8_e4m3fn float8_e4m3fn': ['ofmr'],

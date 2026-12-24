@@ -18,9 +18,12 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
+from torch import nn
 
 from amct_pytorch.algorithms.quant.auto_clip import LAC, LWC
+from amct_pytorch.algorithms.quant.base import WeightAlgoContext
 
 # ---- LWC -----------------------------------------------------------------
 
@@ -178,3 +181,178 @@ def test_lac_trainable_params_returns_both_clip_factors():
     params = lac.trainable_params()
     assert any(p is lac.clip_factor_min for p in params)
     assert any(p is lac.clip_factor_max for p in params)
+
+
+def _auto_clip_config(
+    enable_quant=True,
+    strategy='tensor',
+    dynamic=None,
+    quant_type='int8',
+    weights_quant_type='int8',
+    symmetric=True,
+    weights_symmetric=True,
+    group_size=None,
+):
+    return {
+        'weights_cfg': {
+            'quant_type': weights_quant_type,
+            'symmetric': weights_symmetric,
+            'strategy': 'group' if group_size else 'channel',
+            'group_size': group_size,
+        },
+        'inputs_cfg': {
+            'enable_quant': enable_quant,
+            'quant_type': quant_type,
+            'symmetric': symmetric,
+            'strategy': strategy,
+            'dynamic': dynamic,
+        },
+        'algorithm': {'lac': {}},
+    }
+
+
+def test_lwc_export_with_asymmetric_weights_exports_offset():
+    linear = nn.Linear(8, 4, bias=False)
+    config = _auto_clip_config(enable_quant=False, weights_symmetric=False)
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    lwc = LWC(_lwc_args(w_size=(4, 8)), w_bits=4, context=context)
+
+    tensors, _ = lwc.export_deploy_params()
+
+    assert 'offset_w' in tensors
+
+
+def test_lac_calib_forward_frozen_is_noop():
+    lac = LAC(_lac_args(is_per_tensor=True))
+    lac._observe_frozen = True
+    x = torch.tensor([[-5.0, 6.0]])
+
+    assert lac.calib_forward(x) is x
+    assert lac.maxval.item() == 0.0
+    assert lac.minval.item() == 0.0
+
+
+def test_lac_forward_records_per_token_range():
+    args = SimpleNamespace(
+        is_per_tensor=False, input_strategy='token', input_dynamic=None
+    )
+    lac = LAC(args)
+    x = torch.randn(2, 3, 4)
+
+    lac(x)
+    lac(x * 2)
+
+    assert lac._clipped_max is not None
+    assert lac._clipped_min is not None
+    data_max, data_min = lac._clipped_range()
+    assert data_max.shape == torch.Size([1, 3, 1])
+    assert data_min.shape == torch.Size([1, 3, 1])
+
+
+def test_lac_clipped_range_per_tensor_without_accumulation():
+    lac = LAC(_lac_args(is_per_tensor=True))
+    with torch.no_grad():
+        lac.clip_factor_min.zero_()
+        lac.clip_factor_max.zero_()
+        lac.maxval.fill_(4.0)
+        lac.minval.fill_(-4.0)
+
+    data_max, data_min = lac._clipped_range()
+
+    assert data_max.item() == pytest.approx(2.0)
+    assert data_min.item() == pytest.approx(-2.0)
+
+
+def test_lac_export_requires_attached_context():
+    assert LAC(_lac_args()).export_deploy_params() is None
+
+
+def test_lac_export_static_activation_includes_clip_and_scales():
+    linear = nn.Linear(8, 4, bias=False)
+    config = _auto_clip_config()
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    lac = LAC(_lac_args(is_per_tensor=True), context=context)
+    with torch.no_grad():
+        lac.clip_factor_min.fill_(1.0)
+        lac.clip_factor_max.fill_(2.0)
+        lac.maxval.fill_(3.0)
+        lac.minval.fill_(-3.0)
+
+    tensors, _ = lac.export_deploy_params()
+
+    assert {'scale_w', 'scale_d', 'clip_factor_min', 'maxval'} <= set(tensors)
+    assert 'offset_w' not in tensors
+
+
+def test_lac_export_asymmetric_activation_includes_offset():
+    linear = nn.Linear(8, 4, bias=False)
+    config = _auto_clip_config(symmetric=False)
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    lac = LAC(_lac_args(is_per_tensor=True), context=context)
+
+    tensors, _ = lac.export_deploy_params()
+
+    assert 'offset_d' in tensors
+
+
+def test_lac_export_progressive_weights_exports_two_scales(monkeypatch):
+    from amct_pytorch.classic.quantize_op import utils as quant_utils
+
+    monkeypatch.setattr(
+        quant_utils,
+        'calculate_progressive_weights_scale_factor',
+        lambda weight, group_size=None: (
+            torch.ones((weight.shape[0], 1)),
+            torch.ones((1, 1)),
+        ),
+    )
+    linear = nn.Linear(32, 16, bias=False)
+    config = _auto_clip_config(
+        enable_quant=False,
+        quant_type='float8_e4m3fn',
+        weights_quant_type='float4_e2m1',
+        group_size=16,
+    )
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    lac = LAC(_lac_args(is_per_tensor=True), context=context)
+
+    tensors, _ = lac.export_deploy_params()
+
+    assert {'scale_w1', 'scale_w2', 'clip_factor_min'} <= set(tensors)
+    assert 'scale_d' not in tensors
+
+
+def test_lac_export_token_dynamic_skips_activation_scale():
+    linear = nn.Linear(8, 4, bias=False)
+    config = _auto_clip_config(strategy='token', dynamic=True)
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    lac = LAC(_lac_args(is_per_tensor=False), context=context)
+
+    tensors, _ = lac.export_deploy_params()
+
+    assert 'scale_w' in tensors
+    assert 'scale_d' not in tensors
+
+
+def test_lac_export_weight_only_has_no_activation_scale():
+    linear = nn.Linear(8, 4, bias=False)
+    config = _auto_clip_config(enable_quant=False)
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    lac = LAC(_lac_args(is_per_tensor=True), context=context)
+
+    tensors, _ = lac.export_deploy_params()
+
+    assert 'scale_w' in tensors
+    assert 'scale_d' not in tensors

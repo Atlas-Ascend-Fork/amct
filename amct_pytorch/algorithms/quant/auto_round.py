@@ -22,10 +22,25 @@ import torch.nn as nn
 
 from amct_pytorch.algorithms.quant.base import QuantAlgorithmBase
 from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+from amct_pytorch.classic.quantize_op.utils import calculate_int_channel_scale
 from amct_pytorch.quantization.dtypes.hifp_impl import (
     _STE_PRIMS,
     _hifx_three_level_quantize,
 )
+
+
+def _int_weight_scale(weight, bits):
+    """Per-output-channel scale AutoRound's integer grid rounds with."""
+    return calculate_int_channel_scale(weight, bits)
+
+
+def _int_pseudo_quantized_weight(weight, v, bits):
+    """The dequantized weight AutoRound's learned offset produces."""
+    qmax = 2 ** (bits - 1) - 1
+    scale = _int_weight_scale(weight, bits)
+    offset = v.to(device=weight.device, dtype=weight.dtype)
+    quantized = torch.round(weight / scale + offset).clamp(-qmax, qmax)
+    return (quantized * scale).to(weight.dtype)
 
 
 def _quant_hifp(x, qdim, k=None, v=None):
@@ -87,14 +102,21 @@ def _get_scale_shape(weight_shape, group_size: int):
     name="autoround",
     description="Learnable rounding offsets inspired by Intel AutoRound",
     targets=("weight",),
+    classic_algorithm="autoround",
+    requires_activations=True,
+    requires_training=True,
 )
 class AutoRound(QuantAlgorithmBase):
     HIFX4_GROUP_SIZE = 64
 
-    def __init__(self, args, w_bits):
+    def __init__(self, args, w_bits, context=None):
         super().__init__()
         self.args = args
         self.bits = w_bits
+        # Set by the layerwise pipeline before it exports this algorithm's
+        # deploy unit; ``None`` on the command-line path, which builds these
+        # before any layer exists and reads the PTQ params instead.
+        self.context = context
         self.group_size = self._get_group_size(args)
         self.q_scale_thresh = 1e-5
 
@@ -176,6 +198,68 @@ class AutoRound(QuantAlgorithmBase):
             return quant_obj.export_deploy(weight_q)
         clipped_weight, v = self.prepare_deploy_weight(weight)
         return quant_obj.export_deploy(clipped_weight, v=v)
+
+    def export_deploy_for_weight(self, weight, quant_config):
+        """Round an already-prepared weight (possibly LET-scaled / LWC-clipped)."""
+        weights_cfg = quant_config['weights_cfg']
+        if self.is_hif4:
+            raise RuntimeError(
+                "autoround with HiFloat4 of layer '{}' cannot be stored as a "
+                'per-Linear unit: its exponent compensation is learned outside '
+                'the integer grid a reload re-rounds on. Use an int weights '
+                'recipe, or train it through the command line.'.format(
+                    self._context_layer_name()
+                )
+            )
+        if weights_cfg.get('symmetric') is False:
+            raise RuntimeError(
+                "autoround stores a symmetric weight scale of layer '{}', which "
+                'the reload re-rounds on; an asymmetric weight recipe would '
+                'need the learned offset itself, which no reload class can '
+                'consume. Use a symmetric weights recipe.'.format(
+                    self._context_layer_name()
+                )
+            )
+        clipped_weight, v = self.prepare_deploy_weight(weight)
+        pseudo_weight = _int_pseudo_quantized_weight(clipped_weight, v, self.bits).to(
+            weight.dtype
+        )
+        # The scale the training grid rounded with, not the classic helper's:
+        # the reload re-rounds the stored weight with this factor, so it has to
+        # be the one whose divisions return the trained integers.
+        scale_w = _int_weight_scale(clipped_weight, self.bits).to(torch.float32)
+        return pseudo_weight, scale_w
+
+    def export_deploy_params(self):
+        """What a reload needs: the pseudo-quantized weight and its quant factors."""
+        weight = self._current_weight()
+        if weight is None:
+            return None
+        quant_config = self._quant_config()
+        pseudo_weight, scale_w = self.export_deploy_for_weight(weight, quant_config)
+        tensors = {'weight': pseudo_weight.detach().cpu(), 'scale_w': scale_w}
+        return tensors, {}
+
+    def _current_weight(self):
+        """The weight being rounded when a layer is attached, else ``None``."""
+        context = getattr(self, 'context', None)
+        module = getattr(context, 'ori_module', None)
+        return None if module is None else module.weight
+
+    def _context_layer_name(self):
+        context = getattr(self, 'context', None)
+        return getattr(context, 'layer_name', None) or '<unknown>'
+
+    def _quant_config(self):
+        context = getattr(self, 'context', None)
+        config = getattr(context, 'quant_config', None)
+        if config is None:
+            raise RuntimeError(
+                'autoround cannot export deploy parameters without a per-layer '
+                'recipe; the artifact records the dtype and granularity it was '
+                'trained with.'
+            )
+        return config
 
     def quantize(self, weight: torch.Tensor, quant_obj):
         if self.is_hif4:

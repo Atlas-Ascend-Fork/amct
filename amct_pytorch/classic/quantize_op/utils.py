@@ -85,6 +85,12 @@ def check_scale_offset(scale, offset):
         raise RuntimeError("Param offset has invalid value inf or nan!")
 
 
+def calculate_int_channel_scale(weight, bits):
+    """Per-output-channel symmetric scale the int training grid rounds with."""
+    qmax = 2 ** (bits - 1) - 1
+    return (torch.abs(weight).max(dim=1, keepdim=True)[0] / qmax).clamp_min(1e-9)
+
+
 def calculate_scale_offset(data_max, data_min, symmetric, data_type):
     """
     Function: calculate scale and offset using min-max algorithms

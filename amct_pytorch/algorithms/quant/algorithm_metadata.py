@@ -20,6 +20,7 @@ from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
 __all__ = [
     'classic_algorithm_name',
     'requires_activations',
+    'requires_training',
 ]
 
 
@@ -47,6 +48,20 @@ def requires_activations(name):
     """
     item = ALGO_REGISTRY.get_item(name)
     return bool(item.metadata.get('requires_activations', True))
+
+
+def requires_training(name):
+    """Return whether ``name`` optimizes learnable parameters with gradients.
+
+    Reads the ``requires_training`` metadata key declared next to the
+    algorithm. The declaration is metadata rather than a module attribute so
+    the layerwise pipeline can tell a calibration recipe from a gradient one
+    without constructing an algorithm instance first. A missing declaration
+    defaults to ``False``: a calibration algorithm is forward-only unless it
+    says otherwise.
+    """
+    item = ALGO_REGISTRY.get_item(name)
+    return bool(item.metadata.get('requires_training', False))
 
 
 def resolvable_artifact_algorithms():

@@ -245,6 +245,18 @@ def test_a_seed_that_is_not_a_non_negative_int_is_refused():
 # ---- config validation ---------------------------------------------------
 
 
+def test_an_explicit_min_lr_reaches_the_scheduler_config():
+    parsed = LayerwiseConfig.parse(dict(WEIGHT_ONLY, min_lr=5e-5))
+    assert parsed.training['min_lr'] == pytest.approx(5e-5)
+    assert parsed.adapter_args('/model', 'qwen3').min_lr == pytest.approx(5e-5)
+
+
+def test_an_unset_min_lr_keeps_the_scheduler_floor():
+    parsed = LayerwiseConfig.parse(dict(WEIGHT_ONLY))
+    assert parsed.training['min_lr'] is None
+    assert parsed.adapter_args('/model', 'qwen3').min_lr is None
+
+
 def test_unknown_config_key_is_rejected():
     with pytest.raises(LayerwiseConfigError, match="does not support 1 field"):
         LayerwiseConfig.parse(dict(WEIGHT_ONLY, learing_rate=1e-5))
@@ -398,6 +410,266 @@ def test_calibration_only_algorithms_have_no_trainable_params():
         args, args.w_bits, context=WeightAlgoContext(layer_name='l0')
     )
     assert module_has_trainable_params(algorithm) is False
+
+
+def test_lac_accepts_is_per_tensor_and_reaches_the_adapter_args():
+    config = dict(
+        ACTIVATION_CONFIG,
+        algorithm={'lac': {'is_per_tensor': True}},
+    )
+    parsed = LayerwiseConfig.parse(config)
+    assert parsed.solver_kind == 'block'
+    args = parsed.adapter_args('/model', 'qwen3')
+    assert args.algos == ['lac']
+    assert args.is_per_tensor is True
+
+
+def test_lac_requires_activation_quantization():
+    config = dict(WEIGHT_ONLY, algorithm={'lac'})
+    with pytest.raises(LayerwiseConfigError, match='quant_cfg.inputs'):
+        LayerwiseConfig.parse(config)
+
+
+def test_two_algorithms_are_rejected():
+    """A Linear cannot combine calibration and gradient algorithms."""
+    config = dict(WEIGHT_ONLY, algorithm={'minmax', 'lwc'})
+    with pytest.raises(LayerwiseConfigError, match='cannot combine calibration'):
+        LayerwiseConfig.parse(config)
+
+
+@pytest.mark.parametrize(
+    'algorithm,weights_config',
+    [
+        (
+            'autoround',
+            {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'tensor',
+            },
+        ),
+        (
+            'autoround',
+            {
+                'type': 'int4',
+                'symmetric': True,
+                'strategy': 'group',
+                'group_size': 32,
+            },
+        ),
+    ],
+)
+def test_gradient_recipes_reject_non_channel_weight_granularity(
+    algorithm, weights_config
+):
+    if weights_config['strategy'] == 'group':
+        config = dict(
+            WEIGHT_ONLY,
+            algorithm={algorithm},
+            quant_cfg={'weights': weights_config},
+        )
+    else:
+        config = dict(
+            ACTIVATION_CONFIG,
+            algorithm={algorithm},
+            quant_cfg={
+                'weights': weights_config,
+                'inputs': {
+                    'type': 'int8',
+                    'symmetric': True,
+                    'strategy': 'token',
+                    'dynamic': True,
+                },
+            },
+        )
+    with pytest.raises(LayerwiseConfigError, match='per-channel weight'):
+        LayerwiseConfig.parse(config)
+
+
+def test_gradient_recipes_reject_asymmetric_weights():
+    config = dict(
+        ACTIVATION_CONFIG,
+        algorithm={'autoround'},
+        quant_cfg={
+            'weights': {
+                'type': 'int8',
+                'symmetric': False,
+                'strategy': 'channel',
+            },
+            'inputs': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'token',
+                'dynamic': True,
+            },
+        },
+    )
+    with pytest.raises(
+        LayerwiseConfigError, match='only support symmetric weight quantization'
+    ):
+        LayerwiseConfig.parse(config)
+
+
+@pytest.mark.parametrize('algorithm', ['lwc', 'autoround'])
+def test_weight_only_gradient_recipes_reject_asymmetric_weights(algorithm):
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={algorithm},
+        quant_cfg={
+            'weights': {
+                'type': 'int8',
+                'symmetric': False,
+                'strategy': 'channel',
+            },
+        },
+    )
+    with pytest.raises(LayerwiseConfigError, match='require symmetric weight'):
+        LayerwiseConfig.parse(config)
+
+
+def test_gradient_recipes_reject_fuzzy_weight_granularity_override():
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lwc'},
+        quant_cfg={
+            'weights': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'channel',
+            },
+            '*down_proj.weights': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'tensor',
+            },
+        },
+    )
+    with pytest.raises(LayerwiseConfigError, match='per-channel weight'):
+        LayerwiseConfig.parse(config)
+
+
+def test_gradient_recipes_reject_fuzzy_group_weight_override():
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lwc'},
+        quant_cfg={
+            'weights': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'channel',
+            },
+            '*down_proj.weights': {
+                'type': 'int4',
+                'symmetric': True,
+                'strategy': 'group',
+                'group_size': 32,
+            },
+        },
+    )
+    with pytest.raises(LayerwiseConfigError, match='per-channel weight'):
+        LayerwiseConfig.parse(config)
+
+
+def test_gradient_recipes_reject_fuzzy_static_activation_override():
+    config = dict(
+        ACTIVATION_CONFIG,
+        algorithm={'lac'},
+        quant_cfg={
+            'weights': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'channel',
+            },
+            'inputs': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'token',
+                'dynamic': True,
+            },
+            '*q_proj.inputs': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'tensor',
+            },
+        },
+    )
+    with pytest.raises(LayerwiseConfigError, match='dynamic per-token'):
+        LayerwiseConfig.parse(config)
+
+
+def test_gradient_recipes_reject_static_activation_quantization():
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lac'},
+        quant_cfg={
+            'weights': {'type': 'int8', 'symmetric': True, 'strategy': 'channel'},
+            'inputs': {'type': 'int8', 'symmetric': True, 'strategy': 'tensor'},
+        },
+    )
+    with pytest.raises(LayerwiseConfigError, match='dynamic per-token'):
+        LayerwiseConfig.parse(config)
+
+
+def test_a_gradient_recipe_passes_the_dtype_combination_table():
+    """lwc/autoround are listed for the int combinations the layerwise path solves."""
+    for algorithm in ('lwc', 'autoround'):
+        config = dict(ACTIVATION_CONFIG, algorithm={algorithm})
+        parsed = LayerwiseConfig.parse(config)
+        assert parsed.algorithm_names == [algorithm]
+
+
+@pytest.mark.parametrize('algorithm', ['lwc', 'autoround', 'lac', 'let'])
+def test_gradient_recipes_are_rejected_on_int8_int4(algorithm):
+    config = dict(
+        ACTIVATION_CONFIG,
+        algorithm={algorithm},
+        quant_cfg={
+            'weights': {
+                'type': 'int4',
+                'symmetric': True,
+                'strategy': 'channel',
+            },
+            'inputs': {
+                'type': 'int8',
+                'symmetric': True,
+                'strategy': 'tensor',
+            },
+        },
+    )
+    with pytest.raises(
+        LayerwiseConfigError,
+        match='not supported for quantization type combination',
+    ):
+        LayerwiseConfig.parse(config)
+
+
+def test_two_gradient_algorithms_are_accepted():
+    config = dict(ACTIVATION_CONFIG, algorithm={'lwc', 'lac'})
+    parsed = LayerwiseConfig.parse(config)
+    assert set(parsed.algorithm_names) == {'lwc', 'lac'}
+    assert set(parsed.adapter_args('/model', 'qwen3').algos) == {'lwc', 'lac'}
+    quant_config = parsed.artifact_quant_config(
+        parsed.layer_config('model.layers.0.mlp.down_proj')
+    )
+    assert set(quant_config['algorithm']) == {'lwc', 'lac'}
+    assert set(quant_config['source_algorithm']) == {'lwc', 'lac'}
+
+
+def test_a_gradient_recipe_is_accepted_and_selects_the_block_solver():
+    """``lwc`` trains with gradients, and the recipe says so through metadata."""
+    config = dict(WEIGHT_ONLY, algorithm={'lwc'})
+    parsed = LayerwiseConfig.parse(config)
+    assert parsed.source_algorithm == 'lwc'
+    assert parsed.solver_kind == 'block'
+    assert parsed.adapter_args('/model', 'qwen3').algos == ['lwc']
+
+
+def test_calibration_only_algorithms_keep_the_calibration_solver():
+    """The solver comes from metadata, so the two recipes cannot disagree."""
+    config = dict(WEIGHT_ONLY, algorithm={'minmax'})
+    parsed = LayerwiseConfig.parse(config)
+    assert parsed.solver_kind == 'calibrate'
+    assert parsed.adapter_args('/model', 'qwen3').algos == ['minmax']
 
 
 def test_parsed_config_exposes_the_resolved_recipe():
@@ -667,7 +939,179 @@ def test_activation_recipe_produces_scale_d_for_every_unit(
     assert manifest['units'][0]['quant_config']['batch_num'] == 4
 
 
-def test_the_solve_block_is_dispatched_to_the_adapter_device(monkeypatch):
+# ---- gradient recipes ----------------------------------------------------
+
+
+@pytest.fixture
+def cpu_optimizer(monkeypatch):
+    """Keep torch's optimizers off the NPU probe."""
+    import torch.optim.optimizer as optimizer_module
+
+    if hasattr(optimizer_module, '_get_foreach_kernels_supported_devices'):
+        monkeypatch.setattr(
+            optimizer_module,
+            '_get_foreach_kernels_supported_devices',
+            lambda: ['cuda', 'xpu'],
+        )
+
+
+def test_lwc_trains_per_unit_and_writes_a_reloadable_artifact(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """A gradient recipe: capture unit I/O, train the unit, write per Linear."""
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lwc'},
+        batch_num=2,
+        num_calibration_samples=2,
+        max_seq_length=16,
+        epochs=1,
+        work_dir=str(tmp_path / 'work'),
+    )
+    (tmp_path / 'work').mkdir()
+    result_dir = tmp_path / 'lwc'
+    result_dir.mkdir()
+    quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+
+    manifest = load_quant_manifest(str(result_dir))
+    assert len(manifest['units']) == 14
+    for entry in manifest['units']:
+        assert entry['quant_module_type'] == 'GenericLinearQuant'
+        keys = {tensor['key'] for tensor in entry['tensors']}
+        assert keys == {'weight', 'scale_w'}, entry['layer_name']
+
+    from safetensors.torch import load_file
+
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(
+        tiny_checkpoint, torch_dtype=torch.bfloat16
+    )
+    entry = manifest['units'][0]
+    original = model.get_submodule(entry['layer_name']).weight.detach().clone()
+    tensors = load_file(os.path.join(str(result_dir), entry['file']))
+    reload_quant_params(model, str(result_dir))
+    reloaded = model.get_submodule(entry['layer_name'])
+    assert type(reloaded).__name__ == 'GenericLinearQuant'
+    # The trained clip narrowed the weight; the unit is what was reloaded.
+    assert not torch.equal(reloaded.weight.data.cpu(), original)
+    assert torch.equal(reloaded.weight.data.cpu(), tensors['weight'])
+
+
+def test_autoround_trains_per_unit_and_writes_a_reloadable_artifact(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """The second gradient recipe: same unit training, different stored state."""
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'autoround'},
+        batch_num=2,
+        num_calibration_samples=2,
+        max_seq_length=16,
+        epochs=1,
+        work_dir=str(tmp_path / 'work'),
+    )
+    (tmp_path / 'work').mkdir()
+    result_dir = tmp_path / 'autoround'
+    result_dir.mkdir()
+    quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+
+    manifest = load_quant_manifest(str(result_dir))
+    assert len(manifest['units']) == 14
+    for entry in manifest['units']:
+        assert entry['quant_module_type'] == 'GenericLinearQuant'
+        assert entry['ori_module_type'] == 'Linear'
+        keys = {tensor['key'] for tensor in entry['tensors']}
+        assert keys == {'weight', 'scale_w'}, entry['layer_name']
+        assert entry['quant_config']['algorithm'] == {'autoround': {}}
+
+    from safetensors.torch import load_file
+
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(
+        tiny_checkpoint, torch_dtype=torch.bfloat16
+    )
+    entry = manifest['units'][0]
+    tensors = load_file(os.path.join(str(result_dir), entry['file']))
+    reload_quant_params(model, str(result_dir))
+    reloaded = model.get_submodule(entry['layer_name'])
+    assert type(reloaded).__name__ == 'GenericLinearQuant'
+    assert torch.equal(reloaded.weight.data.cpu(), tensors['weight'])
+
+
+def test_the_written_weight_is_the_trained_clip_not_the_initial_one(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """Training must move the factors; ``sigmoid(4.0)`` = 0.98 clips almost nothing."""
+    from types import SimpleNamespace
+
+    from safetensors.torch import load_file
+
+    from amct_pytorch.algorithms.quant import register_algorithms
+    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
+    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    # The default learning rate is tuned for real checkpoints; on this 32-wide
+    # toy model one epoch at 1e-5 moves the factors by less than bfloat16 can
+    # represent, so the measurement below would be indistinguishable from "the
+    # optimizer never ran" -- which is the failure it exists to catch.
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lwc'},
+        batch_num=2,
+        num_calibration_samples=2,
+        max_seq_length=16,
+        epochs=3,
+        base_lr=5e-2,
+        work_dir=str(work_dir),
+    )
+    result_dir = tmp_path / 'lwc'
+    result_dir.mkdir()
+    quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+
+    manifest = load_quant_manifest(str(result_dir))
+    entry = manifest['units'][0]
+    written = load_file(os.path.join(str(result_dir), entry['file']))['weight']
+
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(
+        tiny_checkpoint, torch_dtype=torch.bfloat16
+    )
+    linear = model.get_submodule(entry['layer_name'])
+    register_algorithms()
+    untrained = ALGO_REGISTRY.get_item('lwc').target(
+        SimpleNamespace(
+            quant_dtype='int',
+            w_bits=4,
+            block_size_col=128,
+            scale_dtype='fp32',
+            w_size=tuple(linear.weight.shape),
+        ),
+        4,
+        context=WeightAlgoContext(
+            ori_module=linear,
+            layer_name=entry['layer_name'],
+            quant_config=entry['quant_config'],
+        ),
+    )
+    initial = untrained.apply_clip(linear.weight.data).float()
+    assert not torch.equal(written.float(), initial)
+
+
+@pytest.mark.parametrize('trains', [True, False])
+def test_the_solve_block_is_dispatched_to_the_adapter_device(monkeypatch, trains):
     """The block is run in place, so it has to live where the inputs are."""
     from types import SimpleNamespace
 
@@ -694,22 +1138,34 @@ def test_the_solve_block_is_dispatched_to_the_adapter_device(monkeypatch):
             return module
 
     adapter = _Adapter()
+    seen = {}
 
     def fake_plan(
         adapter, block, layer_idx, expected_names, algorithm_names, skip_layers=None
     ):
         return [SimpleNamespace(relative_name='hint', skip=True)]
 
+    def fake_train(adapter, block, layer_idx, planned, layer_input, config):
+        seen['block'] = block
+        return {}
+
     monkeypatch.setattr(quantize_layerwise, 'plan_layer_units', fake_plan)
     monkeypatch.setattr(quantize_layerwise, 'quant_target_scope', _noop_scope)
+    monkeypatch.setattr(quantize_layerwise, '_train_layer', fake_train)
+    monkeypatch.setattr(quantize_layerwise, '_solve_planned', lambda *a, **k: None)
     monkeypatch.setattr(quantize_layerwise, '_calibrate_layer', lambda *a, **k: None)
 
     config = SimpleNamespace(
+        trains=trains,
         skip_layers=set(),
         algorithm_names=['minmax'],
     )
     quantize_layerwise._solve_layer(adapter, 0, [], config, None)
     assert len(adapter.dispatched) == 1
+    if trains:
+        assert seen['block'] is adapter.dispatched[0]
+    else:
+        assert seen == {}
 
 
 def _noop_scope(adapter, targets):
@@ -720,6 +1176,32 @@ def _noop_scope(adapter, targets):
         yield adapter.args
 
     return scope()
+
+
+def test_units_outside_the_decoder_layers_cannot_be_trained(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """``lm_head`` has no quant block, so a gradient recipe has no float unit to match."""
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lwc'},
+        skip_layers=set(),
+        batch_num=2,
+        num_calibration_samples=2,
+        max_seq_length=16,
+        epochs=1,
+        work_dir=str(work_dir),
+    )
+    result_dir = tmp_path / 'lwc'
+    result_dir.mkdir()
+    with pytest.raises(LayerwiseConfigError, match='outside the decoder layers'):
+        quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+    assert not list(result_dir.iterdir())
 
 
 # ---- end to end ----------------------------------------------------------
@@ -1129,10 +1611,219 @@ def test_the_layerwise_path_propagates_error_the_full_pipeline_does_not(
     assert sorted(layerwise) == sorted(full)
 
 
+# ---- training settings (a gradient recipe's knobs) ------------------------
+
+
+def test_training_settings_default_to_the_command_line_values():
+    """Same recipe, same meaning: the two entry points share these defaults."""
+    config = LayerwiseConfig.parse(dict(WEIGHT_ONLY))
+    assert config.training['epochs'] == 15
+    assert config.training['base_lr'] == 1e-5
+    assert config.training['optimizer'] == 'adamw'
+
+
+def test_a_calibration_recipe_may_carry_training_settings_it_never_reads():
+    """Rejecting them would make one config file unusable for either recipe."""
+    config = LayerwiseConfig.parse(dict(WEIGHT_ONLY, epochs=3, base_lr=2e-4))
+    assert config.training['epochs'] == 3
+    assert config.solver_kind == 'calibrate'
+
+
+@pytest.mark.parametrize(
+    'key, value, message',
+    [
+        ('epochs', 0, 'positive int'),
+        ('epochs', True, 'positive int'),
+        ('base_lr', -1e-5, 'positive number'),
+        ('optimizer', '', 'non-empty str'),
+    ],
+)
+def test_a_malformed_training_setting_names_itself(key, value, message):
+    """The error must say which key, not "bad config"."""
+    with pytest.raises(LayerwiseConfigError, match=message):
+        LayerwiseConfig.parse(dict(WEIGHT_ONLY, **{key: value}))
+
+
+def test_training_settings_reach_the_adapter_args():
+    """The solver factory reads them off `args`, so they must be there."""
+    config = LayerwiseConfig.parse(dict(WEIGHT_ONLY, epochs=4, base_lr=3e-4))
+    args = config.adapter_args('/model', 'qwen3')
+    assert args.epochs == 4
+    assert args.base_lr == 3e-4
+    assert args.optimizer == 'adamw'
+    assert args.lr_scheduler == 'cosine'
+
+
+def test_a_gradient_recipe_announces_its_training_settings(caplog):
+    """The defaults match the CLI, and on some models they are too small."""
+    from types import SimpleNamespace
+
+    from amct_pytorch.classic.quantize_layerwise import pipeline as quantize_layerwise
+
+    config = SimpleNamespace(
+        trains=True,
+        needs_activations=True,
+        training={
+            'optimizer': 'adamw',
+            'base_lr': 1e-5,
+            'epochs': 15,
+            'lr_scheduler': 'cosine',
+        },
+    )
+    runner = quantize_layerwise._LayerwiseRunner(
+        SimpleNamespace(), config, SimpleNamespace()
+    )
+    with caplog.at_level('INFO'):
+        runner._log_training_settings()
+    assert 'lr=1e-05' in caplog.text
+    assert 'effective optimizer lr=0.0001' in caplog.text
+    assert 'epochs=15' in caplog.text
+    assert 'measure it rather than assuming' in caplog.text
+
+
 # ---- LAC (learnable activation clipping) ---------------------------------
 
 
+def test_lac_trains_the_clip_and_writes_a_reloadable_artifact(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """LAC clips activations; the unit stores clip state plus weight scale."""
+    from safetensors.torch import load_file
+
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    config = dict(
+        ACTIVATION_CONFIG,
+        algorithm={'lac'},
+        epochs=1,
+        base_lr=5e-2,
+    )
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    config['work_dir'] = str(work_dir)
+    result_dir = tmp_path / 'lac'
+    result_dir.mkdir()
+    quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+
+    manifest = load_quant_manifest(str(result_dir))
+    assert len(manifest['units']) == 14
+    for entry in manifest['units']:
+        assert entry['quant_module_type'] == 'GenericLinearQuant'
+        keys = {tensor['key'] for tensor in entry['tensors']}
+        assert keys == {
+            'scale_w',
+            'clip_factor_min',
+            'clip_factor_max',
+            'maxval',
+            'minval',
+        }, entry['layer_name']
+
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(
+        tiny_checkpoint, torch_dtype=torch.bfloat16
+    )
+    entry = manifest['units'][0]
+    tensors = load_file(os.path.join(str(result_dir), entry['file']))
+    # Training moved at least one clip factor away from the 4.0 init.
+    assert not torch.allclose(
+        tensors['clip_factor_max'], torch.full_like(tensors['clip_factor_max'], 4.0)
+    ) or not torch.allclose(
+        tensors['clip_factor_min'], torch.full_like(tensors['clip_factor_min'], 4.0)
+    )
+    reload_quant_params(model, str(result_dir))
+    reloaded = model.get_submodule(entry['layer_name'])
+    assert type(reloaded).__name__ == 'GenericLinearQuant'
+    assert torch.equal(reloaded.clip_factor_max, tensors['clip_factor_max'])
+    inputs = torch.randn(2, reloaded.weight.shape[1], dtype=torch.bfloat16)
+    assert reloaded(inputs).shape == (2, reloaded.weight.shape[0])
+
+
+def test_lac_per_token_dynamic_omits_scale_d_and_reloads(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """A dynamic per-token recipe computes its token scale at inference."""
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    config = dict(ACTIVATION_CONFIG, algorithm={'lac'}, epochs=1, base_lr=5e-2)
+    config['work_dir'] = str(work_dir)
+    result_dir = tmp_path / 'lac_dyn'
+    result_dir.mkdir()
+    quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+
+    manifest = load_quant_manifest(str(result_dir))
+    for entry in manifest['units']:
+        keys = {tensor['key'] for tensor in entry['tensors']}
+        assert keys == {
+            'scale_w',
+            'clip_factor_min',
+            'clip_factor_max',
+            'maxval',
+            'minval',
+        }, entry['layer_name']
+
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(
+        tiny_checkpoint, torch_dtype=torch.bfloat16
+    )
+    reload_quant_params(model, str(result_dir))
+    entry = manifest['units'][0]
+    reloaded = model.get_submodule(entry['layer_name'])
+    assert type(reloaded).__name__ == 'GenericLinearQuant'
+    x = torch.randn(2, reloaded.weight.shape[1], dtype=reloaded.weight.dtype)
+    assert reloaded(x).shape == (2, reloaded.weight.shape[0])
+
+
 # ---- artifact purity and recipe logging -----------------------------------
+
+
+def test_layerwise_artifact_has_no_training_state(
+    tiny_checkpoint, tmp_path, monkeypatch, cpu_optimizer
+):
+    """FR001-025: a training recipe publishes deployable state only."""
+    from safetensors.torch import load_file
+
+    from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
+
+    _fake_calibration_samples(monkeypatch)
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    config = dict(
+        WEIGHT_ONLY,
+        algorithm={'lwc'},
+        batch_num=2,
+        num_calibration_samples=2,
+        max_seq_length=16,
+        epochs=1,
+        work_dir=str(work_dir),
+    )
+    result_dir = tmp_path / 'lwc_pure'
+    result_dir.mkdir()
+    quantize_layerwise(tiny_checkpoint, config, str(result_dir))
+
+    manifest = load_quant_manifest(str(result_dir))
+    entry = manifest['units'][0]
+    assert entry['quant_config']['algorithm'] == {'lwc': {}}
+    assert set(entry['quant_config']) == {
+        'algorithm',
+        'batch_num',
+        'inputs_cfg',
+        'kvcache_cfg',
+        'source_algorithm',
+        'weights_cfg',
+    }
+    assert set(manifest) >= {'units'}
+    for file_name in os.listdir(str(result_dir)):
+        assert file_name in {MANIFEST_NAME} or file_name.endswith('.safetensors')
+    for name in os.listdir(str(result_dir)):
+        if name.endswith('.safetensors'):
+            for key in load_file(os.path.join(str(result_dir), name)):
+                assert key in {'weight', 'scale_w', 'offset_w'}
 
 
 def test_the_resolved_recipe_is_logged_at_startup(

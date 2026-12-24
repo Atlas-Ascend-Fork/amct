@@ -21,6 +21,7 @@ __all__ = [
     'QuantAlgorithmBase',
     'classic_algorithm_name',
     'requires_activations',
+    'requires_training',
     'resolvable_artifact_algorithms',
 ]
 
@@ -31,6 +32,7 @@ from .base import QuantAlgorithmBase
 from .algorithm_metadata import (
     classic_algorithm_name,
     requires_activations,
+    requires_training,
     resolvable_artifact_algorithms,
 )
 

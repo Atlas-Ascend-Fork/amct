@@ -68,6 +68,20 @@ _ALLOWED_KEYS = frozenset(
         'skip_layers',
         'algorithm',
         'quant_cfg',
+        # Training settings, consumed only by a gradient recipe; types are
+        # validated for every recipe.
+        'epochs',
+        'base_lr',
+        'optimizer',
+        'lr_scheduler',
+        'weight_decay',
+        'momentum',
+        'lr_step_size',
+        'lr_gamma',
+        'min_lr',
+        # Sampling seed. The command-line pipeline seeds both the sample
+        # shuffle and the global RNG; this key does the same for one run, so a
+        # repeated calibration is reproducible instead of tied to 42.
         'seed',
     }
 )
@@ -86,6 +100,16 @@ _DEFAULT_DEVICE = 'npu:0'
 #: Output directory of a layerwise run when the caller names none.
 _DEFAULT_QUANT_RESULT_DIR = './quant_result'
 
+#: Training defaults, matching the command line so a recipe means the same
+#: thing in both entry points (``cli/llm/args.py``).
+_DEFAULT_EPOCHS = 15
+_DEFAULT_BASE_LR = 1e-5
+_DEFAULT_OPTIMIZER = 'adamw'
+_DEFAULT_LR_SCHEDULER = 'cosine'
+_DEFAULT_WEIGHT_DECAY = 0.0
+_DEFAULT_MOMENTUM = 0.9
+_DEFAULT_LR_STEP_SIZE = 1
+_DEFAULT_LR_GAMMA = 0.1
 #: Default sampling seed, matching the CLI's --seed default.
 _DEFAULT_SEED = 42
 
@@ -137,6 +161,77 @@ def resolve_model_dtype(model_config, *, allow_float32=False):
             raw
         )
     )
+
+
+def _resolve_training(config):
+    """Return the training settings, with their types always validated."""
+    settings = {}
+    defaults = {
+        'epochs': (_DEFAULT_EPOCHS, 'int'),
+        'base_lr': (_DEFAULT_BASE_LR, 'positive_float'),
+        'optimizer': (_DEFAULT_OPTIMIZER, 'str'),
+        'lr_scheduler': (_DEFAULT_LR_SCHEDULER, 'str'),
+        'weight_decay': (_DEFAULT_WEIGHT_DECAY, 'non_negative_float'),
+        'momentum': (_DEFAULT_MOMENTUM, 'non_negative_float'),
+        'lr_step_size': (_DEFAULT_LR_STEP_SIZE, 'int'),
+        'lr_gamma': (_DEFAULT_LR_GAMMA, 'positive_float'),
+        # ``None`` keeps the scheduler's own floor (``base_lr * 1e-3``), which
+        # is what the command line gets: it feeds a documented placeholder of
+        # 0.0 there, so the two entries must not be mistaken for each other.
+        'min_lr': (None, 'optional_positive_float'),
+    }
+    for name, (default, kind) in defaults.items():
+        value = config.get(name, default)
+        if kind == 'optional_positive_float':
+            if value is None:
+                settings[name] = None
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0
+            ):
+                raise LayerwiseConfigError(
+                    'config.{} must be a positive number or None, got {!r}.'.format(
+                        name, value
+                    )
+                )
+            settings[name] = float(value)
+            continue
+        if kind == 'int':
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise LayerwiseConfigError(
+                    'config.{} must be a positive int, got {!r}.'.format(name, value)
+                )
+        elif kind == 'str':
+            if not isinstance(value, str) or not value.strip():
+                raise LayerwiseConfigError(
+                    'config.{} must be a non-empty str, got {!r}.'.format(name, value)
+                )
+        elif kind == 'positive_float':
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0
+            ):
+                raise LayerwiseConfigError(
+                    'config.{} must be a positive number, got {!r}.'.format(name, value)
+                )
+            value = float(value)
+        else:  # non_negative_float
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value < 0
+            ):
+                raise LayerwiseConfigError(
+                    'config.{} must be a non-negative number, got {!r}.'.format(
+                        name, value
+                    )
+                )
+            value = float(value)
+        settings[name] = value
+    return settings
 
 
 class LayerwiseConfigError(ValueError):
@@ -362,6 +457,7 @@ class LayerwiseConfig:
         dataset,
         data_dir,
         work_dir,
+        training=None,
         seed=None,
         model_dtype=None,
     ):
@@ -376,6 +472,8 @@ class LayerwiseConfig:
         self.dataset = dataset
         self.data_dir = data_dir
         self.work_dir = work_dir
+        # Only consulted by a gradient recipe; calibration never reads it.
+        self.training = dict(training or {})
         # Drives calibration sampling and the global RNG.
         self.seed = _DEFAULT_SEED if seed is None else seed
         self.model_dtype = model_dtype or torch.bfloat16
@@ -421,6 +519,28 @@ class LayerwiseConfig:
     def source_algorithm(self):
         """The first classic algorithm name, or ``None`` for plain min/max."""
         return self.algorithm_names[0] if self.algorithm_names else None
+
+    @property
+    def source_algorithms(self):
+        """All algorithm names in recipe order (one or many)."""
+        return list(self.algorithm_names)
+
+    @property
+    def solver_kind(self):
+        """The ``SOLVER_REGISTRY`` entry that drives this recipe."""
+        from amct_pytorch.algorithms.quant import register_algorithms, requires_training
+
+        if not self.algorithm_names:
+            return 'calibrate'
+        register_algorithms()
+        if any(requires_training(name) for name in self.algorithm_names):
+            return 'block'
+        return 'calibrate'
+
+    @property
+    def trains(self):
+        """Whether this recipe optimizes learnable parameters."""
+        return self.solver_kind == 'block'
 
     @property
     def algorithm_params(self):
@@ -504,11 +624,31 @@ class LayerwiseConfig:
             # Resolve the implicit default to an explicit minmax so it goes
             # through the same validation as a user-written algorithm.
             config = dict(config, algorithm={'minmax'})
-        parsed = QuantConfig(config, AlgorithmRegistry)
+        parsed = QuantConfig(config, AlgorithmRegistry, allow_multi_algorithm=True)
         cls._validate_quant_cfg(parsed)
+        if 'lac' in parsed.algorithm.names and not cls._activation_configured(
+            parsed.quant_cfg
+        ):
+            # LAC clips the activation a Linear consumes, so a weight-only
+            # recipe has no activation point for it and no scale to export.
+            raise LayerwiseConfigError(
+                "algorithm 'lac' clips quantization activations, so "
+                'quant_cfg.inputs must enable activation quantization.'
+            )
+        if 'let' in parsed.algorithm.names and not cls._activation_configured(
+            parsed.quant_cfg
+        ):
+            # LET folds its learned per-channel scale into the deploy linear's
+            # activation path, which only exists when activations are quantized.
+            raise LayerwiseConfigError(
+                "algorithm 'let' moves the activation range into the weight and "
+                'the deploy linear applies the inverse on its input, so '
+                'quant_cfg.inputs must enable activation quantization.'
+            )
         algorithm_names = cls._resolve_algorithm_names(parsed)
         cls._validate_parser_rules(parsed, algorithm_names)
         cls._validate_against_source_dtype(parsed, model_config)
+        cls._validate_gradient_recipe(parsed, algorithm_names)
 
         batch_num, batch_size, num_samples = resolve_calibration_shape(config)
         device = resolve_device(config.get('device'))
@@ -550,6 +690,7 @@ class LayerwiseConfig:
             dataset=config.get('dataset'),
             data_dir=data_dir,
             work_dir=work_dir,
+            training=_resolve_training(config),
             seed=seed,
             model_dtype=resolve_model_dtype(model_config),
         )
@@ -640,9 +781,15 @@ class LayerwiseConfig:
                 weights_cfg=weights_field, inputs_cfg=inputs_field
             )
         )
+        extra_algorithms = frozenset(algorithm_names)
         for name in algorithm_names:
             try:
-                check_config(combo, check_cfg, name)
+                check_config(
+                    combo,
+                    check_cfg,
+                    name,
+                    extra_algorithms=extra_algorithms,
+                )
             except ValueError as error:
                 raise LayerwiseConfigError(str(error)) from None
 
@@ -668,6 +815,75 @@ class LayerwiseConfig:
                         ),
                     )
                 )
+
+    @staticmethod
+    def _validate_gradient_recipe(parsed, algorithm_names):
+        """Reject gradient recipes the training quantizers cannot honour.
+
+        The training forward runs the shared int quantizers, which are fixed
+        to per-channel symmetric weights and dynamic per-token activations.
+        Export and reload follow the configured granularity, so a tensor,
+        group or asymmetric weight grid or static activation grid would train
+        and deploy on different grids.
+        """
+        from amct_pytorch.algorithms.quant import (
+            register_algorithms,
+            requires_training,
+        )
+
+        from amct_pytorch.common.config.fields import (
+            InputsCfgField,
+            WeightsCfgField,
+        )
+
+        register_algorithms()
+        gradient = [name for name in algorithm_names if requires_training(name)]
+        if not gradient:
+            return
+
+        def check_weights(value, where=''):
+            strategy = value.get('strategy')
+            if strategy != 'channel' or value.get('group_size') is not None:
+                raise LayerwiseConfigError(
+                    "gradient algorithm(s) {} train with per-channel weight "
+                    "quantization; set quant_cfg.weights.strategy='channel' "
+                    '(got {!r}){}.'.format(gradient, strategy, where)
+                )
+            if value.get('symmetric') is False:
+                raise LayerwiseConfigError(
+                    "gradient algorithm(s) {} require symmetric weight "
+                    'quantization; set quant_cfg.weights.symmetric=True{}.'.format(
+                        gradient, where
+                    )
+                )
+
+        def check_inputs(value, where=''):
+            strategy = value.get('strategy')
+            dynamic = value.get('dynamic')
+            if strategy != 'token' or dynamic is not True:
+                raise LayerwiseConfigError(
+                    "gradient algorithm(s) {} train through dynamic per-token "
+                    "activation quantization; set quant_cfg.inputs.strategy="
+                    "'token' and dynamic=True (got strategy={!r}, dynamic={!r}){}.".format(
+                        gradient, strategy, dynamic, where
+                    )
+                )
+
+        quant_cfg = parsed.quant_cfg
+        weights_value = _effective_weights_field(quant_cfg).get_value()
+        if weights_value is not None:
+            check_weights(weights_value)
+        for entry in quant_cfg.fuzzy_configs.get('weights', ()):
+            value = WeightsCfgField(entry['config']).get_value()
+            if value is not None:
+                check_weights(value, ' for fuzzy entry {!r}'.format(entry['pattern']))
+        inputs_value = effective_inputs_value(quant_cfg)
+        if inputs_value is not None:
+            check_inputs(inputs_value)
+        for entry in quant_cfg.fuzzy_configs.get('inputs', ()):
+            value = _enabled_input_value(InputsCfgField(entry['config']).get_value())
+            if value is not None:
+                check_inputs(value, ' for fuzzy entry {!r}'.format(entry['pattern']))
 
     @staticmethod
     def _validate_quant_cfg(parsed):
@@ -786,9 +1002,86 @@ class LayerwiseConfig:
                 )
             )
 
-        # Several algorithms are validated by the classic parser's map rules
-        # (each src_op is owned by exactly one algorithm); every name still has
-        # to pass this pipeline's dtype-combination table.
+        if len(names) > 1:
+            return LayerwiseConfig._resolve_multiple_algorithm_names(parsed, names)
+
+        combo, supported = LayerwiseConfig._supported_combination(parsed)
+        unsupported = [
+            name for name in names if classic_algorithm_name(name) not in supported
+        ]
+        if unsupported:
+            raise LayerwiseConfigError(
+                "algorithm(s) {} are not supported for quantization type "
+                "combination '{}'; supported for that combination: {}.".format(
+                    ', '.join(repr(name) for name in unsupported),
+                    combo,
+                    ', '.join(supported) if supported else '<none>',
+                )
+            )
+        return names
+
+    @staticmethod
+    def _resolve_multiple_algorithm_names(parsed, names):
+        """Validate a recipe naming more than one algorithm."""
+        from amct_pytorch.algorithms.quant import (
+            classic_algorithm_name,
+            register_algorithms,
+            requires_training,
+        )
+        from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+
+        register_algorithms()
+        gradient = []
+        calibration = []
+        structure = []
+        for name in names:
+            item = ALGO_REGISTRY.get_item(name)
+            if requires_training(name):
+                gradient.append(name)
+            else:
+                calibration.append(name)
+            targets = tuple(item.metadata.get('targets', ()))
+            if 'structure' in targets:
+                structure.append(name)
+        if calibration and gradient:
+            raise LayerwiseConfigError(
+                "a Linear cannot combine calibration algorithm(s) {} with "
+                'gradient algorithm(s) {}: one layer has a single pass, and a '
+                'calibrated layer cannot also be trained. Configure either '
+                'calibration or gradient algorithms for the run.'.format(
+                    ', '.join(repr(name) for name in calibration),
+                    ', '.join(repr(name) for name in gradient),
+                )
+            )
+        if len(calibration) > 1:
+            # Classic allows several algorithms only when their src_ops do not
+            # clash; keep that rule for calibration recipes and name the pair
+            # the classic parser would have reported.
+            claimed_src_op = {}
+            for name in sorted(calibration):
+                for src_op in (AlgorithmRegistry.algo.get(name) or {}).keys():
+                    if src_op is None:
+                        continue
+                    if src_op in claimed_src_op:
+                        raise LayerwiseConfigError(
+                            f'One src_op only support one algorithm, current '
+                            f'algo {name} support src_op {src_op} is duplicate, '
+                            f'which is already claimed by algo '
+                            f'{claimed_src_op[src_op]}'
+                        )
+                    claimed_src_op[src_op] = name
+            raise LayerwiseConfigError(
+                'a Linear cannot combine calibration algorithm(s) {}: they all '
+                'decide the same weight/activation quantization parameters, so '
+                'only one calibration algorithm is allowed per run.'.format(
+                    ', '.join(repr(name) for name in calibration)
+                )
+            )
+        if len(structure) > 1:
+            raise LayerwiseConfigError(
+                "a Linear can carry at most one structure-transform algorithm, "
+                'got {}.'.format(', '.join(repr(name) for name in structure))
+            )
         combo, supported = LayerwiseConfig._supported_combination(parsed)
         unsupported = [
             name for name in names if classic_algorithm_name(name) not in supported
@@ -826,6 +1119,12 @@ class LayerwiseConfig:
         inputs_value = effective_inputs_value(self.quant_cfg)
         if self.activation_enabled and inputs_value is not None:
             _, a_bits = quant_dtype_and_bits(inputs_value['quant_type'], 'inputs')
+        algorithm_value = self.parsed.algorithm.get_value()['algorithm']
+        lac_params = algorithm_value.get('lac') or {}
+        if 'is_per_tensor' in lac_params:
+            is_per_tensor = bool(lac_params.get('is_per_tensor', False))
+        else:
+            is_per_tensor = bool(self.algorithm_params.get('is_per_tensor', False))
         # 4-bit fp weights use an e8m0 scale.
         scale_dtype = 'e8m0' if (quant_dtype == 'fp' and w_bits == 4) else 'fp32'
 
@@ -841,6 +1140,7 @@ class LayerwiseConfig:
                 weights_value.get('group_size') if weights_value is not None else None
             ),
             algos=list(self.algorithm_names) or ['minmax'],
+            is_per_tensor=is_per_tensor,
             scale_dtype=scale_dtype,
             input_strategy=(
                 inputs_value.get('strategy') if inputs_value is not None else None
@@ -858,6 +1158,7 @@ class LayerwiseConfig:
             dataset=self.dataset,
             work_dir=self.work_dir,
             data_dir=self.data_dir,
+            **self.training,
             quant_target=[],
             layerwise=True,
             **_FIXED_ADAPTER_ARGS,

@@ -731,3 +731,208 @@ def test_unplanned_algorithms_do_not_observe_calibration_inputs():
     assert planned.weight_quantizer.algorithms['gptq'].nsamples.item() > 0
     assert unplanned.weight_quantizer.algorithms['gptq'].nsamples.item() == 0
     assert unplanned.weight_quantizer.algorithms['gptq']._observe_frozen is True
+
+
+def test_unplanned_gradient_trainable_params_are_frozen():
+    from amct_pytorch.classic.quantize_layerwise.pipeline import (
+        _freeze_unplanned_algorithms,
+    )
+    from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+
+    args = _quant_args(algos=['lwc'])
+    args.layerwise = True
+    planned = QuantLinear(
+        args,
+        nn.Linear(HIDDEN, 4, bias=False),
+        w_bits=8,
+        a_bits=8,
+        name='planned',
+    )
+    unplanned = QuantLinear(
+        args,
+        nn.Linear(HIDDEN, 1, bias=False),
+        w_bits=8,
+        a_bits=8,
+        name='unplanned',
+    )
+    block = nn.Module()
+    block.planned = planned
+    block.unplanned = unplanned
+
+    _freeze_unplanned_algorithms(block, [SimpleNamespace(module=planned, skip=False)])
+
+    assert planned.weight_quantizer.trainable_params()
+    assert unplanned.weight_quantizer.trainable_params() == []
+
+
+def test_train_layer_excludes_unplanned_gradient_modules(monkeypatch):
+    from amct_pytorch.classic.quantize_layerwise import blocks, pipeline
+    from amct_pytorch.common.optimization import SOLVER_REGISTRY
+    from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+
+    args = _quant_args(algos=['lwc'])
+    args.layerwise = True
+    args.device = 'cpu'
+    planned = QuantLinear(
+        args,
+        nn.Linear(HIDDEN, 4, bias=False),
+        w_bits=8,
+        a_bits=8,
+        name='planned',
+    )
+    unplanned = QuantLinear(
+        args,
+        nn.Linear(HIDDEN, 4, bias=False),
+        w_bits=8,
+        a_bits=8,
+        name='unplanned',
+    )
+    container = nn.Module()
+    container.planned = planned
+    container.unplanned = unplanned
+    block = nn.Module()
+    block.container = container
+
+    class _Adapter:
+        def __init__(self):
+            self.args = args
+            self.quant_target = []
+            self.num_layers = 1
+
+        def iter_ptq_units(self, layer_idx, block):
+            return iter(())
+
+        def get_block_forward_kwargs(self):
+            return {}
+
+    class _UnplannedOnlySolver:
+        def __init__(self, args, layer_idx, unit, max_iters=1):
+            self.unit = unit
+
+        def solve(self, batches, forward_kwargs=None):
+            algorithm = unplanned.weight_quantizer.algorithms['lwc']
+            with torch.no_grad():
+                algorithm.clip_factor_min.add_(1.0)
+
+    unit_input = torch.randn(1, 1, HIDDEN)
+    unit_target = torch.randn(1, 1, 4)
+    monkeypatch.setattr(
+        blocks,
+        'capture_layer_unit_io_with_linear_inputs',
+        lambda adapter, block, layer_idx, inputs, units, linear_paths=None: (
+            {'container': (unit_input, unit_target)},
+            None,
+            {'layer.container.planned': unit_input},
+        ),
+    )
+    monkeypatch.setattr(
+        SOLVER_REGISTRY, 'get', lambda solver_kind: _UnplannedOnlySolver
+    )
+    item = SimpleNamespace(
+        relative_name='container.planned',
+        layer_name='layer.container.planned',
+        module=planned,
+        source_type='Linear',
+        source_module=planned.linear,
+        skip=False,
+    )
+    config = SimpleNamespace(
+        algorithm_names=('lwc',),
+        batch_size=1,
+        batch_num=1,
+        training={'epochs': 1},
+        solver_kind='block',
+    )
+
+    with pytest.raises(RuntimeError, match='left every trainable parameter unchanged'):
+        pipeline._train_layer(_Adapter(), block, 0, [item], unit_input, config)
+
+    assert planned.weight_quantizer.trainable_params()
+    assert unplanned.weight_quantizer.trainable_params() == []
+    assert unplanned.weight_quantizer.algorithms['lwc']._observe_frozen is True
+
+
+def test_train_layer_excludes_unplanned_lac_activation_params(monkeypatch):
+    from amct_pytorch.classic.quantize_layerwise import blocks, pipeline
+    from amct_pytorch.common.optimization import SOLVER_REGISTRY
+    from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
+    from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+
+    args = _quant_args(algos=['lac'])
+    args.layerwise = True
+    args.device = 'cpu'
+    planned_afq = ActivationQuantizer(args, 8)
+    planned = QuantLinear(
+        args,
+        nn.Linear(HIDDEN, 4, bias=False),
+        w_bits=8,
+        a_bits=8,
+        name='planned',
+        activation=planned_afq,
+    )
+    unplanned_afq = ActivationQuantizer(args, 8)
+    unplanned = nn.Module()
+    unplanned.hidden_quant = unplanned_afq
+    container = nn.Module()
+    container.planned = planned
+    container.planned_afq = planned_afq
+    container.unplanned = unplanned
+    block = nn.Module()
+    block.container = container
+
+    class _Adapter:
+        def __init__(self):
+            self.args = args
+            self.quant_target = []
+            self.num_layers = 1
+
+        def iter_ptq_units(self, layer_idx, block):
+            return iter(())
+
+        def get_block_forward_kwargs(self):
+            return {}
+
+    class _UnplannedOnlySolver:
+        def __init__(self, args, layer_idx, unit, max_iters=1):
+            self.unit = unit
+
+        def solve(self, batches, forward_kwargs=None):
+            algorithm = unplanned_afq.algorithms['lac']
+            with torch.no_grad():
+                algorithm.clip_factor_min.add_(1.0)
+
+    unit_input = torch.randn(1, 1, HIDDEN)
+    unit_target = torch.randn(1, 1, 4)
+    monkeypatch.setattr(
+        blocks,
+        'capture_layer_unit_io_with_linear_inputs',
+        lambda adapter, block, layer_idx, inputs, units, linear_paths=None: (
+            {'container': (unit_input, unit_target)},
+            None,
+            {'layer.container.planned': unit_input},
+        ),
+    )
+    monkeypatch.setattr(
+        SOLVER_REGISTRY, 'get', lambda solver_kind: _UnplannedOnlySolver
+    )
+    item = SimpleNamespace(
+        relative_name='container.planned',
+        layer_name='layer.container.planned',
+        module=planned,
+        source_type='Linear',
+        source_module=planned.linear,
+        skip=False,
+    )
+    config = SimpleNamespace(
+        algorithm_names=('lac',),
+        batch_size=1,
+        batch_num=1,
+        training={'epochs': 1},
+        solver_kind='block',
+    )
+
+    with pytest.raises(RuntimeError, match='left every trainable parameter unchanged'):
+        pipeline._train_layer(_Adapter(), block, 0, [item], unit_input, config)
+
+    assert planned_afq.trainable_params()
+    assert unplanned_afq.trainable_params()

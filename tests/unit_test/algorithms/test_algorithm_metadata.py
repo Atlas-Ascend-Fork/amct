@@ -20,6 +20,7 @@ import pytest
 from amct_pytorch.algorithms.quant import (
     classic_algorithm_name,
     requires_activations,
+    requires_training,
     register_algorithms,
     resolvable_artifact_algorithms,
 )
@@ -40,10 +41,21 @@ def test_artifact_name_comes_from_metadata(name, expected):
     assert classic_algorithm_name(name) == expected
 
 
-def test_artifacts_cover_exactly_the_calibration_algorithms():
+@pytest.mark.parametrize('name', ['lwc', 'let', 'lac', 'autoround'])
+def test_a_recipe_without_a_fold_keeps_its_own_name(name):
+    """No folding: a transform of the weight has its own unit, or no unit."""
+    assert classic_algorithm_name(name) == name
+
+
+def test_artifacts_cover_exactly_the_loaded_algorithms():
+    """Only what a reload class reads back is listed."""
     assert resolvable_artifact_algorithms() == [
+        'autoround',
         'awq',
         'gptq',
+        'lac',
+        'let',
+        'lwc',
         'minmax',
         'smoothquant',
     ]
@@ -54,10 +66,30 @@ def test_artifacts_cover_exactly_the_calibration_algorithms():
     [
         # Plain weight min/max decides from the weights alone.
         ('minmax', False),
+        ('lwc', False),
         ('awq', True),
         ('gptq', True),
         ('smoothquant', True),
+        ('let', True),
+        ('lac', True),
     ],
 )
 def test_activation_need_is_declared_per_algorithm(name, expected):
     assert requires_activations(name) is expected
+
+
+@pytest.mark.parametrize(
+    'name, expected',
+    [
+        ('minmax', False),
+        ('awq', False),
+        ('gptq', False),
+        ('smoothquant', False),
+        ('lwc', True),
+        ('lac', True),
+        ('let', True),
+        ('autoround', True),
+    ],
+)
+def test_training_need_is_declared_per_algorithm(name, expected):
+    assert requires_training(name) is expected

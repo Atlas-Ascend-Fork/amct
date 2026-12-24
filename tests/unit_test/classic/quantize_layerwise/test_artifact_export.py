@@ -79,6 +79,21 @@ def test_resolve_artifact_algorithm_name_rejects_out_of_scope_algorithms(source)
         resolve_artifact_algorithm_name(source)
 
 
+def test_a_stored_gradient_recipe_names_its_own_unit():
+    """``lwc`` neither folds into ``minmax`` nor is rejected -- it stores itself."""
+    assert resolve_artifact_algorithm_name('lwc') == 'lwc'
+
+
+def test_let_folds_into_each_paired_linear():
+    """``let`` stores its learned scale per Linear as a generic gradient unit."""
+    assert resolve_artifact_algorithm_name('let') == 'let'
+
+
+def test_lac_resolves_to_its_own_reload_class():
+    """LAC persists its clip state; the deploy linear applies it with torch ops."""
+    assert resolve_artifact_algorithm_name('lac') == 'lac'
+
+
 def test_resolve_artifact_algorithm_name_rejects_unknown_name():
     with pytest.raises(ValueError, match='no classic artifact equivalent'):
         resolve_artifact_algorithm_name('no_such_algorithm')
@@ -437,6 +452,20 @@ def test_build_calibration_module_rejects_multi_algorithm_config():
         build_calibration_module(nn.Linear(8, 4), 'l0', config)
 
 
+def test_build_calibration_module_accepts_the_generic_gradient_class():
+    config = normalize_layer_quant_config(_layer_config(WEIGHT_INT4), batch_num=1)
+    config['algorithm'] = {'lwc': {}, 'lac': {}}
+    config['inputs_cfg'] = {
+        'enable_quant': True,
+        'quant_type': 'int8',
+        'symmetric': True,
+        'strategy': 'tensor',
+        'dynamic': None,
+    }
+    module = build_calibration_module(nn.Linear(8, 4), 'l0', config)
+    assert type(module).__name__ == 'GenericLinearQuant'
+
+
 def test_build_calibration_module_rejects_unknown_algorithm():
     config = normalize_layer_quant_config(_layer_config(WEIGHT_INT4), batch_num=1)
     config['algorithm'] = {'no_such_algorithm': {}}
@@ -468,3 +497,14 @@ def test_built_minmax_module_skips_activation_params_without_calibration():
     module(torch.randn(1, 3, 8))
     tensors, _ = module.export_quant_params()
     assert 'scale_d' not in tensors
+
+
+def test_multi_algorithm_recipe_checks_every_algorithm_against_the_table():
+    """A composite recipe cannot bypass the dtype/algorithm combination gate."""
+    with pytest.raises(ValueError, match='not supported for quantization type'):
+        normalize_layer_quant_config(
+            _layer_config(WEIGHT_INT8),
+            batch_num=1,
+            source_algorithm=['lwc', 'smoothquant'],
+            algorithm_params={'lwc': {}, 'smoothquant': {'smooth_strength': 0.5}},
+        )

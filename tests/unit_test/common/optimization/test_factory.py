@@ -134,6 +134,32 @@ def test_build_lr_scheduler_cosine_uses_args_for_t_max():
     assert sched.eta_min == pytest.approx(1e-3 * 1e-3)
 
 
+def test_build_lr_scheduler_cosine_honours_an_explicit_min_lr():
+    """A caller-supplied floor replaces the historic ``base_lr * 1e-3`` ratio."""
+    args = SimpleNamespace(
+        lr_scheduler="cosine",
+        base_lr=1e-3,
+        nsamples=64,
+        cali_bsz=8,
+        epochs=4,
+        min_lr=5e-5,
+    )
+    assert factory.build_lr_scheduler(args, _adam()).eta_min == pytest.approx(5e-5)
+
+
+def test_build_lr_scheduler_cosine_keeps_the_ratio_for_the_cli_placeholder():
+    """``--min_lr`` is a reserved flag whose documented default is 0.0."""
+    args = SimpleNamespace(
+        lr_scheduler="cosine",
+        base_lr=1e-3,
+        nsamples=64,
+        cali_bsz=8,
+        epochs=4,
+        min_lr=0.0,
+    )
+    assert factory.build_lr_scheduler(args, _adam()).eta_min == pytest.approx(1e-6)
+
+
 def test_build_lr_scheduler_step_uses_args_step_and_gamma():
     args = SimpleNamespace(lr_scheduler="step", lr_step_size=3, lr_gamma=0.5)
     sched = factory.build_lr_scheduler(args, _adam())

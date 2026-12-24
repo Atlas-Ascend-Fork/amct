@@ -88,10 +88,15 @@ def build_lr_scheduler(args: Any, optimizer):
         cali_bsz = getattr(args, "cali_bsz", 1)
         epochs = getattr(args, "epochs", 20)
         t_max = epochs * ((nsamples + cali_bsz - 1) // cali_bsz)
+        # A positive min_lr overrides the default floor; 0.0 keeps the CLI ratio.
+        min_lr = getattr(args, "min_lr", None)
+        if isinstance(min_lr, bool) or not isinstance(min_lr, (int, float)):
+            min_lr = None
+        eta_min = float(min_lr) if min_lr and min_lr > 0 else base_lr * 1e-3
         return torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
             T_max=t_max,
-            eta_min=base_lr * 1e-3,
+            eta_min=eta_min,
         )
 
     if scheduler_name == "step":

@@ -26,6 +26,7 @@ from amct_pytorch.classic.quantize_op.gptq_module import GPTQuant
 from amct_pytorch.classic.quantize_op.linear_awq_module import LinearAWQuant
 from amct_pytorch.classic.quantize_op.smooth_quant_module import SmoothQuant
 from amct_pytorch.classic.quantize_op.minmax_module import MinMaxQuant
+from amct_pytorch.classic.quantize_op.generic_linear_module import GenericLinearQuant
 from amct_pytorch.classic.quantize_op.ofmr_quant_module import OfmrQuant
 from amct_pytorch.classic.quantize_op.quantile_module import QuantileQuant
 from amct_pytorch.classic.quantize_op.cast_module import HIF8CastQuant
@@ -92,6 +93,16 @@ AlgorithmRegistry.register('gptq', 'Linear', GPTQuant, NpuWeightQuantizedLinear)
 AlgorithmRegistry.register('awq', 'Linear', LinearAWQuant, NpuWeightQuantizedLinear)
 AlgorithmRegistry.register('smoothquant', 'Linear', SmoothQuant, NpuQuantizationLinear)
 AlgorithmRegistry.register('auto_smooth', 'Linear', SmoothQuant, NpuQuantizationLinear)
+# Gradient recipes (``lwc`` / ``lac`` / ``autoround`` / ``let``) reload as one
+# generic class; the deploy pass picks the operator from the unit's own fields.
+_GRADIENT_LINEAR_DEPLOY_OPS = [
+    NpuWeightQuantizedLinear,
+    NpuQuantizationLinear,
+]
+for _name in ('lwc', 'lac', 'autoround', 'let'):
+    AlgorithmRegistry.register(
+        _name, 'Linear', GenericLinearQuant, _GRADIENT_LINEAR_DEPLOY_OPS
+    )
 AlgorithmRegistry.register(
     'minmax', 'Linear', MinMaxQuant, [NpuWeightQuantizedLinear, NpuQuantizationLinear]
 )

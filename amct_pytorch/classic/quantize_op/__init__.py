@@ -22,6 +22,7 @@ __all__ = [
     'SmoothQuant',
     'MinMaxQuant',
     'OfmrQuant',
+    'GenericLinearQuant',
 ]
 
 from amct_pytorch.quantize_op.base_quant_module import BaseQuantizeModule
@@ -33,3 +34,6 @@ from amct_pytorch.classic.quantize_op.linear_awq_module import LinearAWQuant
 from amct_pytorch.classic.quantize_op.smooth_quant_module import SmoothQuant
 from amct_pytorch.classic.quantize_op.minmax_module import MinMaxQuant
 from amct_pytorch.classic.quantize_op.ofmr_quant_module import OfmrQuant
+from amct_pytorch.classic.quantize_op.generic_linear_module import (  # noqa: F401
+    GenericLinearQuant,
+)

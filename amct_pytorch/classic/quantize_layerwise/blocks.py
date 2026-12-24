@@ -14,16 +14,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+import inspect
+
 import torch
 
 __all__ = [
     'build_capture_block',
     'build_solve_block',
     'capture_head_units',
+    'capture_layer_unit_io',
+    'capture_layer_unit_io_with_linear_inputs',
     'capture_linear_inputs',
+    'pair_calibration_batches',
     'run_block_batches',
     'run_block_samples',
     'split_calibration_batches',
+    'unit_forward_kwargs',
 ]
 
 
@@ -195,6 +201,147 @@ def capture_linear_inputs(adapter, block, layer_idx, inputs, planned):
     return captured, outputs
 
 
+def capture_layer_unit_io(adapter, block, layer_idx, inputs, units):
+    """Capture each training unit's input and output from one forward of ``block``."""
+    pairs, outputs, _ = capture_layer_unit_io_with_linear_inputs(
+        adapter, block, layer_idx, inputs, units
+    )
+    return pairs, outputs
+
+
+def capture_layer_unit_io_with_linear_inputs(
+    adapter, block, layer_idx, inputs, units, linear_paths=None
+):
+    """Like :func:`capture_layer_unit_io`, also capturing per-Linear inputs."""
+    if not units:
+        raise ValueError('capturing unit I/O needs at least one unit.')
+    captured = {}
+    linear_captured = {}
+    handles = []
+    linear_paths = linear_paths or {}
+
+    def _make_input_hook(unit_path):
+        def _hook(module, args, kwargs):
+            value = _first_tensor_input(args, kwargs)
+            if value is None:
+                raise RuntimeError(
+                    "unit '{}' was called without a tensor input, so it cannot "
+                    'be captured.'.format(unit_path)
+                )
+            captured.setdefault(unit_path, {}).setdefault('input', []).append(
+                value.detach().cpu()
+            )
+
+        return _hook
+
+    def _make_output_hook(unit_path):
+        def _hook(module, args, kwargs, output):
+            value = output[0] if isinstance(output, (tuple, list)) else output
+            if not isinstance(value, torch.Tensor):
+                raise RuntimeError(
+                    "unit '{}' returned {}, not a tensor; a gradient recipe "
+                    'compares hidden states and has nothing to compare '
+                    'otherwise.'.format(unit_path, type(value).__name__)
+                )
+            captured.setdefault(unit_path, {}).setdefault('output', []).append(
+                value.detach().cpu()
+            )
+
+        return _hook
+
+    def _make_linear_hook(layer_name):
+        def _hook(module, args, kwargs):
+            value = _first_tensor_input(args, kwargs)
+            if value is None:
+                raise RuntimeError(
+                    "Linear '{}' was called without a tensor input, so its "
+                    'activation range cannot be captured.'.format(layer_name)
+                )
+            linear_captured.setdefault(layer_name, []).append(value.detach().cpu())
+
+        return _hook
+
+    try:
+        for unit_path, module in units.items():
+            handles.append(
+                module.register_forward_pre_hook(
+                    _make_input_hook(unit_path), with_kwargs=True
+                )
+            )
+            handles.append(
+                module.register_forward_hook(
+                    _make_output_hook(unit_path), with_kwargs=True
+                )
+            )
+        for layer_name, module in linear_paths.items():
+            handles.append(
+                module.register_forward_pre_hook(
+                    _make_linear_hook(layer_name), with_kwargs=True
+                )
+            )
+        outputs = run_block_samples(adapter, block, inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    # Sample and token axes, which every unit of a decoder layer keeps; the
+    # channel axis legitimately changes (an FFN's ``down_proj`` reads a wider
+    # tensor than it writes). Extra leading axes (DeepSeek-V4 HC input) still
+    # keep the token axis second.
+    samples, tokens = inputs[0].shape[0], inputs[0].shape[1]
+    expected_axes = (samples, tokens)
+    for unit_path, halves in captured.items():
+        for half in ('input', 'output'):
+            calls = len(halves.get(half, ()))
+            if calls != len(inputs):
+                raise RuntimeError(
+                    "unit '{}' was called {} time(s) for {} sample(s); it must "
+                    'be called exactly once per sample for its capture to line '
+                    'up with the layer input.'.format(unit_path, calls, len(inputs))
+                )
+            values = halves[half]
+            for index, value in enumerate(values):
+                if value.dim() == 2 and value.shape[0] == samples * tokens:
+                    # MoE flattens [b, s, d] to [b * s, d]; restore axes.
+                    values[index] = value.view(samples, tokens, -1)
+            shape = values[0].shape
+            if (shape[0], shape[1]) != expected_axes:
+                raise RuntimeError(
+                    "unit '{}' was called on {} but the layer input is {}; a "
+                    'unit fed a subset of the tokens (a routed expert) cannot '
+                    'be trained from an in-block capture, because its target '
+                    'would only cover the tokens routed to it.'.format(
+                        unit_path,
+                        tuple(shape),
+                        tuple(inputs[0].shape),
+                    )
+                )
+    missing = [name for name in units if name not in captured]
+    if missing:
+        raise RuntimeError(
+            'capturing the gradient target reached no input/output for unit(s) '
+            '{}; the block forward does not consume them, so they cannot be '
+            'trained from this data.'.format(missing)
+        )
+    pairs = {
+        name: (
+            torch.cat(halves['input'], dim=0),
+            torch.cat(halves['output'], dim=0),
+        )
+        for name, halves in captured.items()
+    }
+    linear_inputs = {}
+    for name, chunks in linear_captured.items():
+        restored = []
+        for value in chunks:
+            if value.dim() == 2 and value.shape[0] == samples * tokens:
+                # MoE flattens [b, s, d] to [b * s, d]; restore axes per call.
+                value = value.view(samples, tokens, -1)
+            restored.append(value)
+        linear_inputs[name] = torch.cat(restored, dim=0)
+    return pairs, outputs, linear_inputs
+
+
 def _first_tensor_input(args, kwargs):
     """The first positional tensor, or ``hidden_states`` from the keywords."""
     if args and isinstance(args[0], torch.Tensor):
@@ -207,6 +354,35 @@ def _first_tensor_input(args, kwargs):
         if isinstance(value, torch.Tensor):
             return value
     return None
+
+
+def unit_forward_kwargs(adapter, unit):
+    """The block-forward kwargs this unit's own ``forward`` accepts."""
+    kwargs = adapter.get_block_forward_kwargs()
+    if not kwargs:
+        return {}
+    parameters = inspect.signature(unit.forward).parameters
+    if any(p.kind == p.VAR_KEYWORD for p in parameters.values()):
+        return dict(kwargs)
+    return {name: value for name, value in kwargs.items() if name in parameters}
+
+
+def pair_calibration_batches(unit_input, unit_output, cali_bsz, batch_num, device=None):
+    """Split a unit's capture into the ``(input, target)`` pairs a solver takes."""
+    inputs = split_calibration_batches(unit_input, cali_bsz, batch_num)
+    targets = split_calibration_batches(unit_output, cali_bsz, batch_num)
+    for pair_input, pair_target in zip(inputs, targets):
+        if tuple(pair_input.shape[:2]) != tuple(pair_target.shape[:2]):
+            raise ValueError(
+                'a unit input of shape {} cannot be compared against an output '
+                'of shape {}; the sample and token axes must agree even when '
+                'the channel axis does not.'.format(
+                    tuple(pair_input.shape), tuple(pair_target.shape)
+                )
+            )
+    if device is None:
+        return list(zip(inputs, targets))
+    return [(x.to(device), y.to(device)) for x, y in zip(inputs, targets)]
 
 
 def split_calibration_batches(activation, cali_bsz, batch_num):

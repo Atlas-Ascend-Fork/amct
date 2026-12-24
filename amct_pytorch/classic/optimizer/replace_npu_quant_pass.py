@@ -156,6 +156,9 @@ class ReplaceNpuQuantModulePass(BaseModuleFusionPass):
             return deploy_op == NpuQuantizationLinear
         elif hasattr(object_module, 'scale_d') and object_module.scale_d is not None:
             return deploy_op == NpuQuantizationLinear
+        elif getattr(object_module, 'lac_is_per_tensor', None) is not None:
+            # Trained LAC clip state requires the deploy linear with clip.
+            return deploy_op == NpuQuantizationLinear
         elif not hasattr(object_module, 'scale_d') or object_module.scale_d is None:
             return deploy_op == NpuWeightQuantizedLinear
         return False

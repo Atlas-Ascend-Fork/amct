@@ -111,7 +111,14 @@ def check_skip_layer(layer_name, skip_layers):
     return False
 
 
-def check_config(quant_data_comb, quant_config, algo):
+def _is_built_in_algorithm(algo, extra_algorithms=None):
+    """Whether ``algo`` is validated by the built-in parser tables."""
+    return algo in BUILT_IN_ALGORITHM or (
+        extra_algorithms is not None and algo in extra_algorithms
+    )
+
+
+def check_config(quant_data_comb, quant_config, algo, extra_algorithms=None):
     """
     Check whether the config is valid
     Params:
@@ -220,7 +227,13 @@ def _resolve_layer_quant_type_comb(layer_quant_cfg, global_comb):
     return '{} {}'.format(act_type, weights_cfg.get('quant_type'))
 
 
-def check_layer_config(quant_data_comb, layer_quant_cfg, algo, layer_name=None):
+def check_layer_config(
+    quant_data_comb,
+    layer_quant_cfg,
+    algo,
+    layer_name=None,
+    extra_algorithms=None,
+):
     """
     Check whether the resolved config of a single layer is valid.
 
@@ -234,7 +247,7 @@ def check_layer_config(quant_data_comb, layer_quant_cfg, algo, layer_name=None):
     layer_name: str or None, name of the layer being checked, tells the user
     which layer (and thus which fuzzy pattern) produced the error
     """
-    if quant_data_comb is None or algo not in BUILT_IN_ALGORITHM:
+    if quant_data_comb is None or not _is_built_in_algorithm(algo, extra_algorithms):
         return
     # Layer level checks run per layer, so several fuzzy patterns of one model
     # can raise the same error. Naming the layer tells which pattern is wrong;
@@ -512,7 +525,9 @@ def check_kv_config(quant_config, algo):
         )
 
 
-def _build_layer_types_and_quant_type(quant_config, registed_alg):
+def _build_layer_types_and_quant_type(
+    quant_config, registed_alg, extra_algorithms=None
+):
     '''Build layer types mapping and get quant type combination'''
     algos = quant_config.algorithm.names
     layer_types = dict()
@@ -521,7 +536,7 @@ def _build_layer_types_and_quant_type(quant_config, registed_alg):
         src_ops = registed_alg.algo.get(algo).keys()
         for src_op in src_ops:
             layer_types[src_op] = algo
-        if algo not in BUILT_IN_ALGORITHM:
+        if not _is_built_in_algorithm(algo, extra_algorithms):
             LOGGER.logd("Customized Algorithm {} is used for quant".format(algo))
         else:
             act_type = (
@@ -536,7 +551,7 @@ def _build_layer_types_and_quant_type(quant_config, registed_alg):
                 quant_type_comb = None
             else:
                 quant_type_comb = act_type + ' ' + wts_type
-                check_config(quant_type_comb, quant_config, algo)
+                check_config(quant_type_comb, quant_config, algo, extra_algorithms)
     return layer_types, quant_type_comb
 
 
@@ -574,10 +589,16 @@ def _is_layer_supported(mod, name, layer_types, quant_type_comb, quant_config):
 
 
 def _check_layer_constraints(
-    mod, name, algo, quant_type_comb, quant_config, layer_quant_cfg=None
+    mod,
+    name,
+    algo,
+    quant_type_comb,
+    quant_config,
+    layer_quant_cfg=None,
+    extra_algorithms=None,
 ):
     '''Check layer constraints for built-in algorithms'''
-    if algo not in BUILT_IN_ALGORITHM:
+    if not _is_built_in_algorithm(algo, extra_algorithms):
         return True
     if quant_type_comb is not None and hasattr(mod, "weight"):
         allowed_dtypes = ALLOWED_WEIGHT_DTYPES.get(quant_type_comb)
@@ -617,10 +638,10 @@ def _check_layer_constraints(
     return True
 
 
-def get_supported_layers(model, quant_config, registed_alg):
+def get_supported_layers(model, quant_config, registed_alg, extra_algorithms=None):
     '''get supported layers based on quant config and registered algorithm'''
     layer_types, quant_type_comb = _build_layer_types_and_quant_type(
-        quant_config, registed_alg
+        quant_config, registed_alg, extra_algorithms
     )
 
     detail_config = dict()
@@ -648,7 +669,13 @@ def get_supported_layers(model, quant_config, registed_alg):
         layer_quant_type_comb = _resolve_layer_quant_type_comb(
             layer_quant_cfg, quant_type_comb
         )
-        check_layer_config(layer_quant_type_comb, layer_quant_cfg, algo, name)
+        check_layer_config(
+            layer_quant_type_comb,
+            layer_quant_cfg,
+            algo,
+            name,
+            extra_algorithms=extra_algorithms,
+        )
 
         if not _check_layer_constraints(
             mod,
@@ -657,6 +684,7 @@ def get_supported_layers(model, quant_config, registed_alg):
             layer_quant_type_comb,
             quant_config,
             layer_quant_cfg,
+            extra_algorithms=extra_algorithms,
         ):
             continue
 

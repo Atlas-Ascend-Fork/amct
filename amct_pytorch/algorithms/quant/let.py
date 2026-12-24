@@ -25,6 +25,9 @@ from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
     name="let",
     description="Learnable equivalent transformation",
     targets=("structure",),
+    classic_algorithm="let",
+    requires_activations=True,
+    requires_training=True,
 )
 class LET(QuantAlgorithmBase):
     """Learnable equivalent transformation from the OmniQuant paper.
@@ -60,7 +63,7 @@ class LET(QuantAlgorithmBase):
     def calib_forward(
         self, x: torch.Tensor, inv_t: bool = False, name: str = None
     ) -> torch.Tensor:
-        if inv_t:
+        if inv_t or getattr(self, "_observe_frozen", False):
             return x
 
         hidden_dim = x.shape[-1]

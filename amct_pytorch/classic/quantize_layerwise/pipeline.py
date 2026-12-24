@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import contextlib
+import weakref
 import copy
 import gc
 
@@ -313,6 +314,7 @@ def solve_linear(
     blocks,
     algorithm_name=None,
     args=None,
+    trained_algorithm=None,
 ):
     """Solve one Linear and return ``(quant_module_type, tensors, non_tensor)``."""
     solved = solve_unit(
@@ -322,6 +324,7 @@ def solve_linear(
         blocks,
         algorithm_name=algorithm_name,
         args=args,
+        trained_algorithm=trained_algorithm,
     )
     return solved.module_type, solved.tensors, solved.non_tensor
 
@@ -386,6 +389,7 @@ def solve_unit(
     blocks,
     algorithm_name=None,
     args=None,
+    trained_algorithm=None,
     source_type='Linear',
 ):
     """Solve one artifact unit through its ``ALGO_REGISTRY`` algorithm."""
@@ -409,35 +413,42 @@ def solve_unit(
     artifact_algorithm = registered[0] if len(registered) == 1 else registered
     algorithm_name = algorithm_name or registered[0]
 
-    context = WeightAlgoContext(
-        ori_module=module, layer_name=layer_name, quant_config=quant_config
-    )
-    algorithm_cls = ALGO_REGISTRY.get_item(algorithm_name).target
-    algorithm = _build_algorithm_for_unit(
-        algorithm_cls, args, context, module, layer_name
-    )
-    # Same rule as mainline block_calibrator: trainable parameters mean the
-    # gradient solver owns the unit; none means forward-only calibration.
-    solver_name = 'block' if module_has_trainable_params(algorithm) else 'calibrate'
-    register_solvers()
-    if not SOLVER_REGISTRY.has(solver_name):
-        raise ValueError(
-            "layerwise quantization solves layer '{}' with the '{}' solver, "
-            'which this pipeline does not drive; supported solvers are '
-            '{}.'.format(layer_name, solver_name, ', '.join(SOLVER_REGISTRY.list_all()))
+    if trained_algorithm is not None:
+        exported = _export_trained_algorithm(
+            trained_algorithm, module, layer_name, quant_config
         )
-    if solver_name != 'calibrate':
-        raise ValueError(
-            "algorithm '{}' of layer '{}' exposes trainable parameters; "
-            'gradient recipes are trained on the block, not solved per Linear '
-            'by the calibration pipeline.'.format(algorithm_name, layer_name)
+    else:
+        context = WeightAlgoContext(
+            ori_module=module, layer_name=layer_name, quant_config=quant_config
         )
+        algorithm_cls = ALGO_REGISTRY.get_item(algorithm_name).target
+        algorithm = _build_algorithm_for_unit(
+            algorithm_cls, args, context, module, layer_name
+        )
+        # Same rule as mainline block_calibrator: trainable parameters mean the
+        # gradient solver owns the unit; none means forward-only calibration.
+        solver_name = 'block' if module_has_trainable_params(algorithm) else 'calibrate'
+        register_solvers()
+        if not SOLVER_REGISTRY.has(solver_name):
+            raise ValueError(
+                "layerwise quantization solves layer '{}' with the '{}' solver, "
+                'which this pipeline does not drive; supported solvers are '
+                '{}.'.format(
+                    layer_name, solver_name, ', '.join(SOLVER_REGISTRY.list_all())
+                )
+            )
+        if solver_name != 'calibrate':
+            raise ValueError(
+                "algorithm '{}' of layer '{}' exposes trainable parameters; "
+                'gradient recipes are trained on the block, not solved per Linear '
+                'by the calibration pipeline.'.format(algorithm_name, layer_name)
+            )
 
-    solver = SOLVER_REGISTRY.get(solver_name)(
-        _solver_args(quant_config, module), 0, algorithm, max_iters=len(blocks)
-    )
-    solver.solve(blocks or ())
-    exported = solver.finalize()
+        solver = SOLVER_REGISTRY.get(solver_name)(
+            _solver_args(quant_config, module), 0, algorithm, max_iters=len(blocks)
+        )
+        solver.solve(blocks or ())
+        exported = solver.finalize()
 
     return _reload_solved_unit(
         exported,
@@ -470,10 +481,61 @@ def _reload_solved_unit(
     return SolvedUnit(quant_cls.__name__, tensors, non_tensor, reloaded)
 
 
+def _attach_recipe_context(algorithm, linear, layer_name, quant_config):
+    """Attach the full layer name and per-layer recipe to a trained algorithm."""
+    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
+
+    context = getattr(algorithm, 'context', None)
+    if context is None:
+        context = WeightAlgoContext()
+        try:
+            algorithm.context = context
+        except AttributeError:
+            raise RuntimeError(
+                "layer '{}' was trained through a block, so its algorithm must "
+                'carry the context it was built with.'.format(layer_name)
+            ) from None
+    context.ori_module = linear
+    context.layer_name = layer_name
+    context.quant_config = quant_config
+    return context
+
+
+def _export_trained_algorithm(trained, linear, layer_name, quant_config):
+    """Return the deploy payload of one trained Linear."""
+    from amct_pytorch.classic.quantize_layerwise.compose import (
+        TrainedAlgorithms,
+        compose_gradient_export,
+    )
+
+    if isinstance(trained, TrainedAlgorithms):
+        exported = compose_gradient_export(linear, layer_name, quant_config, trained)
+        _freeze_trained(trained)
+    else:
+        _attach_recipe_context(trained, linear, layer_name, quant_config)
+        exported = trained.export_deploy_params()
+        _freeze_algorithm(trained)
+    if exported is None:
+        raise RuntimeError(
+            "algorithm(s) of layer '{}' have no deploy form; they were trained "
+            'but cannot be written to a per-Linear artifact.'.format(layer_name)
+        )
+    return exported
+
+
 def _freeze_algorithm(algorithm):
     """Stop an exported algorithm from changing in later observe forwards."""
     if algorithm is not None and hasattr(algorithm, '_observe_frozen'):
         algorithm._observe_frozen = True
+
+
+def _freeze_trained(trained):
+    """Freeze every algorithm instance a trained unit composed into its payload."""
+    for algorithm in trained.weight.values():
+        _freeze_algorithm(algorithm)
+    for algorithm in trained.activation.values():
+        _freeze_algorithm(algorithm)
+    _freeze_algorithm(trained.structure)
 
 
 def _freeze_module_algorithms(module):
@@ -494,6 +556,8 @@ def _solver_args(quant_config, linear):
 
 def requires_calibration_input(layerwise_config):
     """Return whether solving this recipe needs captured activations."""
+    if getattr(layerwise_config, 'trains', False):
+        return True
     if layerwise_config.activation_enabled:
         return True
     from amct_pytorch.algorithms.quant import (
@@ -643,6 +707,7 @@ def plan_units(adapter, layerwise_config):
         adapter.model,
         layerwise_config.parsed,
         AlgorithmRegistry,
+        extra_algorithms=frozenset(layerwise_config.algorithm_names),
     )
     prefixes = [adapter.module_prefix(index) for index in range(adapter.num_layers)]
     unit_filter = getattr(adapter, 'layerwise_unit_filter', None)
@@ -722,15 +787,29 @@ def _solve_layer(
             layerwise_config.algorithm_names,
             layerwise_config.skip_layers,
         )
-        _calibrate_layer(
-            adapter,
-            block,
-            layer_idx,
-            planned,
-            layer_input,
-            layerwise_config,
-            writer,
-        )
+        if getattr(layerwise_config, 'trains', False):
+            trained = _train_layer(
+                adapter, block, layer_idx, planned, layer_input, layerwise_config
+            )
+            _solve_planned(
+                adapter,
+                layer_idx,
+                planned,
+                None,
+                layerwise_config,
+                writer,
+                trained,
+            )
+        else:
+            _calibrate_layer(
+                adapter,
+                block,
+                layer_idx,
+                planned,
+                layer_input,
+                layerwise_config,
+                writer,
+            )
         if layer_input is None:
             return None
         return _forward_solved(adapter, block, layer_input)
@@ -890,6 +969,468 @@ def _export_calibrated_unit(item, layerwise_config):
     return solved, quant_config
 
 
+def _layer_units(adapter, block, layer_idx, planned):
+    """Return ``{unit_path: module}`` for the units this layer trains."""
+    units = {}
+    module_paths = {}
+    for path, module in block.named_modules():
+        module_paths.setdefault(id(module), path)
+    for target in targets_for_units(planned_paths(planned), unit_markers(adapter)):
+        with quant_target_scope(adapter, target):
+            for unit in adapter.iter_ptq_units(layer_idx, block):
+                module = unit.module
+                path = module_paths.get(id(module))
+                if path is None:
+                    raise ValueError(
+                        "unit '{}' of layer {} is not a submodule of the block, "
+                        'so a gradient recipe cannot train it in place. This is '
+                        'a routed expert with packed weights, which layerwise '
+                        'quantization does not support: convert() cannot replace '
+                        'it per Linear.'.format(unit.name, layer_idx)
+                    )
+                units[path] = module
+    uncovered = [
+        _block_relative_name(item)
+        for item in planned
+        if not item.skip and _unit_of(_block_relative_name(item), units) is None
+    ]
+    # Group units the iterator does not name under their parent module, unless
+    # that parent overlaps another group; then fall back to the Linear itself.
+    groups = {}
+    for block_path in uncovered:
+        parent_path = block_path.rpartition('.')[0]
+        if not parent_path:
+            raise ValueError(
+                "Linear '{}' of layer {} is not covered by any training unit "
+                'reported by the adapter, and has no parent module to train '
+                'it as a unit.'.format(block_path, layer_idx)
+            )
+        groups.setdefault(parent_path, []).append(block_path)
+    candidates = set(groups)
+    for parent_path, block_paths in groups.items():
+        overlaps = any(
+            other != parent_path
+            and (
+                other.startswith(parent_path + '.')
+                or parent_path.startswith(other + '.')
+            )
+            for other in candidates
+        )
+        unit_paths = block_paths if overlaps else [parent_path]
+        for unit_path in unit_paths:
+            try:
+                module = block.get_submodule(unit_path)
+            except AttributeError:
+                raise ValueError(
+                    "Linear '{}' of layer {} is not covered by any training "
+                    'unit and its module {} is not in the block.'.format(
+                        block_paths[0], layer_idx, unit_path
+                    )
+                ) from None
+            units[unit_path] = module
+    if not units:
+        raise ValueError(
+            'layer {} selects {} Linear(s) but the adapter reports no training '
+            'unit to hold them, so a gradient recipe has nothing to train.'.format(
+                layer_idx, len(planned)
+            )
+        )
+    return units
+
+
+def planned_paths(planned):
+    """Relative module paths of the planned (non-skipped) Linears, in plan order."""
+    return [item.relative_name for item in planned if not item.skip]
+
+
+def _block_relative_name(item):
+    """The module path of ``item`` inside the rebuilt block."""
+    return getattr(item, 'block_relative_name', None) or item.relative_name
+
+
+def _unit_of(relative_name, unit_paths):
+    """The unit that owns ``relative_name``, or ``None`` when none does."""
+    for unit_path in unit_paths:
+        if relative_name == unit_path or relative_name.startswith(unit_path + '.'):
+            return unit_path
+    return None
+
+
+def _train_layer(adapter, block, layer_idx, planned, layer_input, layerwise_config):
+    """Capture each unit's input/target and train the units of one layer."""
+    from amct_pytorch.classic.quantize_layerwise.blocks import (
+        capture_layer_unit_io_with_linear_inputs,
+        pair_calibration_batches,
+    )
+
+    if layer_input is None:
+        raise RuntimeError(
+            'layer {} is solved by training, which needs the layer input; the '
+            'capture pass never produced it.'.format(layer_idx)
+        )
+    _freeze_unplanned_algorithms(block, planned)
+    units = _layer_units(adapter, block, layer_idx, planned)
+
+    LOGGER.logi(
+        'capturing gradient targets for layer {} of {}'.format(
+            layer_idx + 1, adapter.num_layers
+        ),
+        'layerwise',
+    )
+    algorithm_names = tuple(layerwise_config.algorithm_names)
+    linear_paths = {item.layer_name: item.module for item in planned if not item.skip}
+    planned_module_ids = set()
+    for item in planned:
+        if item.skip:
+            continue
+        for module in item.module.modules():
+            planned_module_ids.add(id(module))
+        refs = getattr(item.module, 'algo_refs', None) or {}
+        for ref in refs.values():
+            if ref is not None and hasattr(ref, 'modules'):
+                planned_module_ids.update(id(sub) for sub in ref.modules())
+        for attr in ('activation_quantizer', 'structure_transform'):
+            ref = getattr(item.module, attr, None)
+            if ref is not None and hasattr(ref, 'modules'):
+                planned_module_ids.update(id(sub) for sub in ref.modules())
+    set_model_to_observe(block, True)
+    mapping_handles, links = _observe_algorithm_links(block, planned, algorithm_names)
+    try:
+        pairs, _, linear_inputs = capture_layer_unit_io_with_linear_inputs(
+            adapter, block, layer_idx, layer_input, units, linear_paths=linear_paths
+        )
+    finally:
+        for handle in mapping_handles:
+            handle.remove()
+        set_model_to_observe(block, False)
+
+    device = getattr(adapter.args, 'device', 'cpu')
+    for unit_path, (unit_input, unit_target) in pairs.items():
+        batches = pair_calibration_batches(
+            unit_input,
+            unit_target,
+            layerwise_config.batch_size,
+            layerwise_config.batch_num,
+            device=device,
+        )
+        _train_unit(
+            adapter,
+            units[unit_path],
+            layer_idx,
+            batches,
+            layerwise_config,
+            allowed_module_ids=planned_module_ids,
+        )
+
+    trained = {}
+    for item in planned:
+        if item.skip:
+            continue
+        unit_path = _unit_of(_block_relative_name(item), units)
+        if unit_path is None:
+            raise RuntimeError(
+                "Linear '{}' of layer {} belongs to no training unit, so the "
+                'recipe cannot train it and it has no result to write.'.format(
+                    item.relative_name, layer_idx
+                )
+            )
+        trained[item.layer_name] = _trained_algorithms_for_item(
+            item, algorithm_names, links, linear_inputs, layer_idx
+        )
+    return trained
+
+
+def _observe_algorithm_links(block, planned, algorithm_names):
+    """Record which activation quantizer / structure transform feeds each Linear."""
+    from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
+
+    wanted = set(algorithm_names)
+    activation_outputs = {}
+    structure_outputs = {}
+    activation_links = {}
+    structure_links = {}
+    structure_consumers = set()
+    handles = []
+
+    def _activation_hook(module):
+        def _hook(_mod, _inputs, output):
+            if not isinstance(output, torch.Tensor):
+                return
+            # Weakref avoids matching a later tensor that reuses the id.
+            activation_outputs[id(output)] = (
+                weakref.ref(output),
+                module,
+                wanted,
+            )
+
+        return _hook
+
+    def _lookup_activation(value):
+        entry = activation_outputs.get(id(value))
+        if entry is None:
+            return None
+        held, module, keys = entry
+        if held() is not value:
+            return None
+        for key, algorithm in module.algorithms.items():
+            if key in keys:
+                return key, algorithm
+        return None
+
+    def _structure_hook(transform):
+        def _hook(_mod, args, kwargs, output):
+            inv_t = bool(kwargs.get('inv_t', False)) if kwargs else False
+            if inv_t or not isinstance(output, torch.Tensor):
+                return
+            structure_outputs[id(output)] = (weakref.ref(output), transform)
+
+        return _hook
+
+    def _lookup_structure(value):
+        entry = structure_outputs.get(id(value))
+        if entry is None:
+            return None
+        held, transform = entry
+        return transform if held() is value else None
+
+    def _linear_hook(item):
+        def _hook(_mod, args, kwargs):
+            value = _first_tensor_input(args, kwargs)
+            structure_ref = _structure_reference(item.module)
+            if structure_ref is not None:
+                structure_links[item.layer_name] = structure_ref
+            if value is None:
+                return
+            source = _lookup_activation(value)
+            if source is not None:
+                kind, algorithm = source
+                activation_links.setdefault(item.layer_name, {})[kind] = algorithm
+            if _lookup_structure(value) is not None:
+                structure_consumers.add(item.layer_name)
+                if structure_ref is None:
+                    raise LayerwiseConfigError(
+                        "Linear '{}' consumes the output of a structure "
+                        'transform but does not carry it as its structure '
+                        'reference; its weight would not receive the inverse '
+                        'transform, so the recipe cannot be folded into its '
+                        'unit.'.format(item.layer_name)
+                    )
+
+        return _hook
+
+    from amct_pytorch.classic.quantize_layerwise.blocks import _first_tensor_input
+
+    wrapper_owned = set()
+    for item in planned:
+        if item.skip:
+            continue
+        refs = getattr(item.module, 'algo_refs', None) or {}
+        wrapper_activation = refs.get('activation')
+        if wrapper_activation is None:
+            wrapper_activation = getattr(item.module, 'activation_quantizer', None)
+        if isinstance(wrapper_activation, ActivationQuantizer):
+            wrapper_owned.add(id(wrapper_activation))
+            for key, algorithm in wrapper_activation.algorithms.items():
+                if key in wanted:
+                    activation_links.setdefault(item.layer_name, {})[key] = algorithm
+        wrapper_transform = _structure_reference(item.module)
+        if wrapper_transform is not None:
+            wrapper_owned.add(id(wrapper_transform))
+            structure_links[item.layer_name] = wrapper_transform
+
+    transforms = []
+    for module in block.modules():
+        if id(module) in wrapper_owned:
+            continue
+        if isinstance(module, ActivationQuantizer) and any(
+            key in wanted for key in module.algorithms.keys()
+        ):
+            handles.append(module.register_forward_hook(_activation_hook(module)))
+        elif hasattr(module, 'log_scale') and hasattr(module, '_get_scale'):
+            transforms.append(module)
+    for transform in transforms:
+        handles.append(
+            transform.register_forward_hook(
+                _structure_hook(transform), with_kwargs=True
+            )
+        )
+    for item in planned:
+        if item.skip:
+            continue
+        handles.append(
+            item.module.register_forward_pre_hook(_linear_hook(item), with_kwargs=True)
+        )
+    return handles, {
+        'activation': activation_links,
+        'structure': structure_links,
+        'structure_consumers': structure_consumers,
+        'transforms': len(transforms),
+    }
+
+
+def _structure_reference(module):
+    """The structure transform a QuantLinear applies, or ``None`` for identity."""
+    import torch.nn as nn
+
+    refs = getattr(module, 'algo_refs', None) or {}
+    transform = refs.get('structure')
+    if transform is None:
+        transform = getattr(module, 'structure_transform', None)
+    if transform is None or isinstance(transform, nn.Identity):
+        return None
+    return transform
+
+
+def _trained_algorithms_for_item(
+    item, algorithm_names, links, linear_inputs, layer_idx
+):
+    """Collect every trained algorithm instance behind one planned Linear."""
+    from amct_pytorch.classic.quantize_layerwise.compose import TrainedAlgorithms
+
+    quantizer = getattr(item.module, 'weight_quantizer', None)
+    if quantizer is None:
+        raise LayerwiseConfigError(
+            "the trained unit '{}' of layer {} is a '{}', not a per-projection "
+            'module; a gradient recipe on a block-level unit has no agreed '
+            'place to read its trained algorithm from yet, and writing the '
+            'unit without it would store an untrained result.'.format(
+                item.layer_name, layer_idx, item.source_type
+            )
+        )
+    weight_algorithms = {}
+    activation_algorithms = {}
+    structure_transform = None
+    structure_unpaired = False
+    for name in algorithm_names:
+        in_weight = name in quantizer.algorithms
+        linked = links['activation'].get(item.layer_name, {})
+        in_activation = name in linked
+        item_is_structure = _item_structure_name(item, name, links)
+        if in_weight:
+            weight_algorithms[name] = quantizer.algorithms[name]
+        elif in_activation:
+            activation_algorithms[name] = linked[name]
+        elif item_is_structure:
+            structure_transform = links['structure'].get(item.layer_name)
+            if structure_transform is None:
+                message = (
+                    "Linear '{}' of layer {} selects structure algorithm '{}' "
+                    'but no structure transform was linked to it during the '
+                    'forward; the transform would be exported inconsistently '
+                    'with the block it trained in.'.format(
+                        item.layer_name, layer_idx, name
+                    )
+                )
+                module_args = getattr(item.module, 'args', None)
+                module_algos = getattr(module_args, 'algos', None)
+                if module_algos is not None and name not in module_algos:
+                    raise LayerwiseConfigError(
+                        message + ' The wrapper was built without that '
+                        'algorithm in args.algos, so it has no transform to '
+                        'apply.'
+                    )
+                if not links.get('transforms'):
+                    raise LayerwiseConfigError(
+                        message + ' The block wraps no structure transform at '
+                        'all, so this model adapter cannot carry the recipe; '
+                        'use a model whose quantized wrappers build and pass '
+                        'structure transforms, or drop the structure algorithm.'
+                    )
+                structure_unpaired = True
+        else:
+            raise RuntimeError(
+                "Linear '{}' was built without the trained algorithm '{}'; the "
+                'block and the recipe disagree about what is being trained.'.format(
+                    item.layer_name, name
+                )
+            )
+    return TrainedAlgorithms(
+        algorithm_names=tuple(algorithm_names),
+        weight=weight_algorithms,
+        activation=activation_algorithms,
+        structure=structure_transform,
+        structure_unpaired=structure_unpaired,
+        linear_input=linear_inputs.get(item.layer_name),
+    )
+
+
+def _item_structure_name(item, name, links):
+    """Whether ``name`` is a structure algorithm paired with this Linear."""
+    from amct_pytorch.algorithms.quant import register_algorithms
+    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+
+    register_algorithms()
+    targets = tuple(ALGO_REGISTRY.get_item(name).metadata.get('targets', ()))
+    return 'structure' in targets
+
+
+def _train_unit(
+    adapter,
+    unit,
+    layer_idx,
+    batches,
+    layerwise_config,
+    allowed_module_ids=None,
+):
+    """Run one unit's reconstruction training; the result stays on its Linears."""
+    from amct_pytorch.classic.quantize_layerwise.blocks import unit_forward_kwargs
+    from amct_pytorch.common.optimization import SOLVER_REGISTRY, register_solvers
+
+    trainable = [
+        parameter
+        for module in unit.modules()
+        if allowed_module_ids is None or id(module) in allowed_module_ids
+        if hasattr(module, 'trainable_params')
+        for parameter in module.trainable_params()
+        if parameter is not None
+    ]
+    if not trainable:
+        raise RuntimeError(
+            "unit '{}' of layer {} exposes no trainable parameter; the recipe "
+            'declares a gradient solve but the built module has nothing to '
+            'train.'.format(getattr(unit, 'name', type(unit).__name__), layer_idx)
+        )
+    before = [parameter.detach().clone() for parameter in trainable]
+
+    register_solvers()
+    solver_cls = SOLVER_REGISTRY.get(layerwise_config.solver_kind)
+    solver = solver_cls(
+        adapter.args,
+        layer_idx,
+        unit,
+        max_iters=layerwise_config.training['epochs'],
+    )
+    solver.solve(batches, forward_kwargs=unit_forward_kwargs(adapter, unit))
+
+    if all(torch.equal(old, new.detach()) for old, new in zip(before, trainable)):
+        raise RuntimeError(
+            "training unit '{}' of layer {} left every trainable parameter "
+            'unchanged; the reconstruction loss or the optimizer is not '
+            'reaching them, and writing the result would ship an untrained '
+            'unit.'.format(type(unit).__name__, layer_idx)
+        )
+
+
+def _solve_planned(
+    adapter, layer_idx, planned, activations, layerwise_config, writer, trained
+):
+    """Solve, persist and install the planned (non-skipped) units of one layer."""
+    for item in planned:
+        if item.skip:
+            continue
+        solved, quant_config = _solved_unit(
+            item.source_module,
+            item.layer_name,
+            None if activations is None else activations[item.layer_name],
+            layerwise_config,
+            adapter.args,
+            None if trained is None else trained[item.layer_name],
+            source_type=item.source_type,
+        )
+        _persist_unit(item.layer_name, solved, quant_config, writer, item.source_type)
+        _install(item, solved)
+
+
 def _forward_solved(adapter, block, layer_input):
     """Run ``block`` with every solved Linear replaced by its deployed numerics."""
     from amct_pytorch.classic.quantize_layerwise.blocks import run_block_samples
@@ -924,6 +1465,7 @@ def _solved_unit(
     blocks,
     layerwise_config,
     solver_args,
+    trained=None,
     source_type='Linear',
 ):
     """Solve one module and return ``(solved_unit, quant_config)``."""
@@ -934,6 +1476,7 @@ def _solved_unit(
         quant_config,
         blocks or (),
         args=solver_args,
+        trained_algorithm=trained,
         source_type=source_type,
     )
     return solved, quant_config
@@ -1007,6 +1550,13 @@ def quantize_layerwise(model, config, quant_result_dir):
     _log_resolved_recipe(layerwise_config, adapter.args)
     try:
         per_layer, outside = plan_units(adapter, layerwise_config)
+        if layerwise_config.trains and outside:
+            raise LayerwiseConfigError(
+                'units outside the decoder layers ({}) cannot be trained by a '
+                'gradient recipe: they are wrapped in no quant block, so there '
+                'is no float unit to compare against and no quantizer to train. '
+                'Add them to skip_layers.'.format(list(outside))
+            )
         writer = QuantResultWriter.create(
             quant_result_dir,
             tuple(name for names in per_layer for name in names) + tuple(outside),
@@ -1038,19 +1588,22 @@ class _LayerwiseRunner:
         self.adapter = adapter
         self.config = layerwise_config
         self.writer = writer
+        self.trains = getattr(layerwise_config, 'trains', False)
         self.needs_activations = requires_calibration_input(layerwise_config)
         self._hidden = None
 
     @property
     def runs_forward(self):
         """Whether solving needs the model's activations at all."""
-        return self.needs_activations
+        return self.needs_activations or self.trains
 
     def run(self, per_layer, outside):
         """Solve every layer, then the units that live outside every block."""
         seed_everything(self.config.seed)
         if self.runs_forward:
             self._hidden = self._embedding_output()
+        if self.trains:
+            self._log_training_settings()
         for layer_idx, expected_names in enumerate(per_layer):
             if not expected_names:
                 # Skipped layer still runs forward for the next layer's input.
@@ -1079,6 +1632,24 @@ class _LayerwiseRunner:
                 'layerwise',
             )
         self._solve_outside(outside)
+
+    def _log_training_settings(self):
+        """Announce the optimizer settings once, at the start of the run."""
+        settings = self.config.training
+        effective_lr = settings['base_lr'] * 10
+        LOGGER.logi(
+            'training with optimizer={}, lr={:g} (effective optimizer '
+            'lr={:g} = base_lr * 10), epochs={}, lr_scheduler={}. '
+            'These match the command line; the right lr depends on the model, '
+            'so measure it rather than assuming the default fits.'.format(
+                settings['optimizer'],
+                settings['base_lr'],
+                effective_lr,
+                settings['epochs'],
+                settings['lr_scheduler'],
+            ),
+            'layerwise',
+        )
 
     def _embedding_output(self):
         """Tokenize the calibration set and run the embedding pass over it."""
@@ -1114,6 +1685,13 @@ class _LayerwiseRunner:
         """Solve the units outside every decoder block."""
         if not outside:
             return
+        if self.trains:
+            raise LayerwiseConfigError(
+                'units outside the decoder layers ({}) cannot be trained by a '
+                'gradient recipe: they are wrapped in no quant block, so there '
+                'is no float unit to compare against and no quantizer to train. '
+                'Add them to skip_layers.'.format(list(outside))
+            )
         from amct_pytorch.classic.quantize_layerwise.blocks import (
             capture_head_units,
             split_calibration_batches,

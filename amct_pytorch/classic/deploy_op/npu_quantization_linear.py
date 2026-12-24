@@ -16,6 +16,7 @@
 # ----------------------------------------------------------------------------
 import torch
 from amct_pytorch.common.utils.quant_util import quant_weight, apply_smooth_weight
+from amct_pytorch.common.utils.activation_clip import apply_activation_clip
 from amct_pytorch.classic.quantize_op.utils import apply_progressive_quant
 from amct_pytorch.common.utils.vars import (
     HIFLOAT8,
@@ -56,6 +57,7 @@ class NpuQuantizationLinear(torch.nn.Module):
         self.dynamic = getattr(quant_module, 'dynamic', None)
         self.input_quant_disabled = getattr(quant_module, 'input_quant_disabled', False)
         self.smooth_scale_skipped = getattr(quant_module, 'smooth_scale_skipped', False)
+        self._init_activation_clip(quant_module, device)
         self._init_weight_quant(quant_module, device)
         self._init_deq_weight_scale(quant_module, device)
         self._init_bias(quant_module)
@@ -78,6 +80,15 @@ class NpuQuantizationLinear(torch.nn.Module):
 
         if hasattr(self, 'scale_factor') and not self.input_quant_disabled:
             x = x * self.scale_factor
+        if self.lac_is_per_tensor is not None:
+            x = apply_activation_clip(
+                x,
+                self.lac_clip_factor_min,
+                self.lac_clip_factor_max,
+                self.lac_maxval,
+                self.lac_minval,
+                is_per_tensor=self.lac_is_per_tensor,
+            )
 
         matmul_token_scale = self.pertoken_scale
         if self.input_quant_disabled:
@@ -139,6 +150,46 @@ class NpuQuantizationLinear(torch.nn.Module):
             output = output.reshape(*ori_shape[:-1], -1)
         return output
 
+    def _init_activation_clip(self, quant_module, device):
+        """Copy the trained LAC clip state, when this unit carries one."""
+        self.lac_is_per_tensor = None
+        # A generic reload module declares every optional field and leaves the
+        # ones its recipe did not produce as ``None``; presence alone is not
+        # enough -- the trained values must exist.
+        values = [
+            getattr(quant_module, name, None)
+            for name in (
+                'lac_is_per_tensor',
+                'clip_factor_min',
+                'clip_factor_max',
+                'maxval',
+                'minval',
+            )
+        ]
+        if any(value is None for value in values):
+            return
+        self.lac_is_per_tensor = bool(quant_module.lac_is_per_tensor)
+        self.register_buffer(
+            'lac_clip_factor_min',
+            quant_module.clip_factor_min.detach().to(
+                device=device, dtype=torch.float32
+            ),
+        )
+        self.register_buffer(
+            'lac_clip_factor_max',
+            quant_module.clip_factor_max.detach().to(
+                device=device, dtype=torch.float32
+            ),
+        )
+        self.register_buffer(
+            'lac_maxval',
+            quant_module.maxval.detach().to(device=device, dtype=torch.float32),
+        )
+        self.register_buffer(
+            'lac_minval',
+            quant_module.minval.detach().to(device=device, dtype=torch.float32),
+        )
+
     def _init_act_quant_params(self, quant_module, device):
         """
         Function: Initialize activation quantization parameters
@@ -176,7 +227,8 @@ class NpuQuantizationLinear(torch.nn.Module):
         weight = quant_module.weight.data
         self.scale_w_tensor = None
         if quant_module.scale is not None and not self.smooth_scale_skipped:
-            weight = apply_smooth_weight(quant_module.scale, weight)
+            if not getattr(quant_module, 'scale_weight_preapplied', False):
+                weight = apply_smooth_weight(quant_module.scale, weight)
             self.register_buffer(
                 'scale_factor', (1 / quant_module.scale).to(device=device)
             )

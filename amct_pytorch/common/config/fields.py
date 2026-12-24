@@ -515,11 +515,16 @@ def required_algorithm_params(algorithm_name):
 
 
 class AlgorithmField:
-    def __init__(self, alg_cfg, alg_reg):
+    def __init__(self, alg_cfg, alg_reg, allow_multi_algorithm=False):
         alg_names, alg_attrs = get_alg_name_from_config(alg_cfg)
         assert len(alg_names) == len(alg_attrs), (
             "alg_names and alg_attrs should have the same length"
         )
+        if allow_multi_algorithm and len(alg_names) > 1:
+            # Sort so recipe order does not depend on PYTHONHASHSEED.
+            pairs = sorted(zip(alg_names, alg_attrs), key=lambda pair: pair[0])
+            alg_names = [name for name, _ in pairs]
+            alg_attrs = [attrs for _, attrs in pairs]
         for alg_name in alg_names:
             if alg_reg.algo.get(alg_name) is None:
                 raise ValueError(
@@ -533,20 +538,21 @@ class AlgorithmField:
         # (e.g. {'minmax', 'gptq'}) always reports the same conflicting pair instead of
         # swapping roles with PYTHONHASHSEED. self.algs below keeps the config order.
         claimed_src_op = {}
-        for alg_name in sorted(alg_names):
-            for src_op in alg_reg.algo.get(alg_name).keys():
-                # A None src_op is a registry placeholder (e.g. cast's FP8Linear) and
-                # maps to no real source op, so it is excluded from the
-                # "one src_op is owned by exactly one algorithm" duplicate check.
-                if src_op is None:
-                    continue
-                if src_op in claimed_src_op:
-                    raise ValueError(
-                        f'One src_op only support one algorithm, current algo {alg_name} '
-                        f'support src_op {src_op} is duplicate, which is already '
-                        f'claimed by algo {claimed_src_op[src_op]}'
-                    )
-                claimed_src_op[src_op] = alg_name
+        if not allow_multi_algorithm:
+            for alg_name in sorted(alg_names):
+                for src_op in alg_reg.algo.get(alg_name).keys():
+                    # A None src_op is a registry placeholder (e.g. cast's FP8Linear) and
+                    # maps to no real source op, so it is excluded from the
+                    # "one src_op is owned by exactly one algorithm" duplicate check.
+                    if src_op is None:
+                        continue
+                    if src_op in claimed_src_op:
+                        raise ValueError(
+                            f'One src_op only support one algorithm, current algo {alg_name} '
+                            f'support src_op {src_op} is duplicate, which is already '
+                            f'claimed by algo {claimed_src_op[src_op]}'
+                        )
+                    claimed_src_op[src_op] = alg_name
 
         for alg_name, alg_attr in zip(alg_names, alg_attrs):
             if registed_algo_field.get(alg_name):
@@ -591,10 +597,14 @@ class SkipLayersField:
 
 
 class QuantConfig:
-    def __init__(self, config, registed_alg):
+    def __init__(self, config, registed_alg, allow_multi_algorithm=False):
         self.batch_num = BatchNumField(config.get('batch_num', 1))
         self.quant_cfg = QuantCfgField(config.get('quant_cfg', {}))
-        self.algorithm = AlgorithmField(config.get('algorithm', {}), registed_alg)
+        self.algorithm = AlgorithmField(
+            config.get('algorithm', {}),
+            registed_alg,
+            allow_multi_algorithm=allow_multi_algorithm,
+        )
         self.skip_layers = SkipLayersField(config.get('skip_layers', []))
         self._layer_config_cache = {}
 
