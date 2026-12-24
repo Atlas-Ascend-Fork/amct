@@ -83,7 +83,7 @@ class BlockwiseSolver(BaseSolver):
             if unit_gt.device != outputs.device:
                 unit_gt = unit_gt.to(outputs.device)
             loss = self._reconstruction_loss(outputs, unit_gt)
-            total_loss += loss.detach().cpu()
+            total_loss += loss.detach().cpu().item()
             normalization = loss.detach()
             normalization = torch.where(
                 normalization == 0, torch.ones_like(normalization), normalization
@@ -95,7 +95,7 @@ class BlockwiseSolver(BaseSolver):
 
         if num_batches == 0:
             return 0.0
-        return total_loss
+        return total_loss / num_batches
 
     def _collect_trainable_param_groups(self, layer: nn.Module):
         set_require_grad_all(layer, False)

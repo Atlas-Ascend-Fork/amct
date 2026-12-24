@@ -238,3 +238,27 @@ def test_optimize_block_moves_target_to_output_device():
     solver._optimize_block([(torch.randn(2, 4), target)])
     assert target.moved_to == [torch.device("cpu")]
     assert solver.current_iter == 1
+
+
+def test_solve_logs_averaged_float_loss_across_batches(monkeypatch):
+    import math
+
+    from amct_pytorch.common.optimization import blockwise_solver as solver_mod
+
+    layer = _TrainableLinear(2, 2)
+    with torch.no_grad():
+        layer.weight.zero_()
+        layer.bias.zero_()
+    solver = BlockwiseSolver(_args(epochs=1, base_lr=0.0), layer_idx=0, model=layer)
+    inps = torch.ones(4, 2)
+    targets = torch.ones(4, 2)
+    loader = DataLoader(TensorDataset(inps, targets), batch_size=1)
+
+    logged = []
+    monkeypatch.setattr(solver_mod.logger, "info", lambda *args: logged.append(args))
+    solver.solve(loader)
+
+    assert len(logged) == 1
+    avg_loss = logged[0][-1]
+    assert isinstance(avg_loss, float)
+    assert math.isclose(avg_loss, 1.0, rel_tol=1e-6)
