@@ -57,8 +57,8 @@ flowchart TD
 ## 6. casebook 设计
 
 - **目的**：让 agent 适配新模型能力更强——是手工/自动适配过程沉淀下来的可复用经验。
-- **组织**：按 vendor 系列、对齐源码 `amct_pytorch/common/models/llm/<vendor>/`（qwen / deepseek / glm / longcat）；`<vendor>/README.md` 系列总览 + `<vendor>/<model>.md` 个案。
-- **模板**（`case-template.md`）：速览 → 结构与适配要点（参考与差异 / 复用·新增 / 起步复用清单）→ 适配验证结论 → 关键陷阱（现象→根因→处理→教训）→ 量化结论 → 适配建议（先做 / 不建议）→ 精度速查表。
+- **组织**：按 vendor 系列、对齐源码 `amct_pytorch/common/models/llm/<vendor>/`（qwen / deepseek / glm / longcat）；`<vendor>/README.md` 系列总览 + `<vendor>/<model>/` 个案目录，目录内按约定放置 `adapter.md` 和 `accuracy.md`。
+- **模板**：`case-template.md` 是完整 L3 个案模板，包含速览、结构与适配要点、适配验证结论、关键陷阱、量化结论、适配建议和精度速查表；`acc-template.md` 是可独立使用的精度记录模板。
 - **收录原则**：只放典型/关键、模型或框架内在、可迁移的 bug/陷阱 + 适配重点 + 精度；agent 环境配置/过度推断类、一次性过程流水不入库。
 
 ## 7. 运行与验证

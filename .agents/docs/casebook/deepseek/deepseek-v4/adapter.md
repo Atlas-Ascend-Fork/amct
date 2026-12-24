@@ -1,7 +1,7 @@
 # DeepSeek-V4 (DeepSeek-V4-Pro) · 系列 deepseek · 结构 mla-moe
 
 > **速览**：代码侧适配完成、**等权重**补 baseline/等价/PTQ smoke。结构最特殊：MLA 单 head 共享 KV + `o_groups` 分组低秩 `wo` + Compressor/Indexer 双子模块 + Hyper-Connections 4D hidden + 自定义 forward 签名 `(x, start_pos, input_ids)`。下次遇 MLA+Compressor+Indexer+HC 类模型，首参考本案 + `deepseek_v3_2`(MLA) + `longcat`(Next：PreTrainedModel 化与 AutoModel 注册)。**本案是仓内"接非 transformers 自定义 modeling"L2 经验的首遇例**——下方 L3 只留 v4 独有结构坑，通用接入坑见 L2。modeling 上游源自 DeepSeek-V4-Flash `inference/model.py`，Pro/Flash 结构同源、共用本 adapter（Pro BF16 ppl 1.9946 / Flash 4.1517）。
-> **触发信号**：`architectures:["DeepseekV4ForCausalLM"]` 不在 transformers（需自实现注册）；config `kv_lora_rank`（MLA）+ `n_routed_experts`（MoE）。读 [L2 · 接非 transformers 自定义 modeling + MLA 类 + MoE 类](../structure-family-pitfalls.md) + [L1](../cross-model-pitfalls.md)。
+> **触发信号**：`architectures:["DeepseekV4ForCausalLM"]` 不在 transformers（需自实现注册）；config `kv_lora_rank`（MLA）+ `n_routed_experts`（MoE）。读 [L2 · 接非 transformers 自定义 modeling + MLA 类 + MoE 类](../../structure-family-pitfalls.md) + [L1](../../cross-model-pitfalls.md)。
 
 ## 为什么值得记录
 

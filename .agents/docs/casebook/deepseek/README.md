@@ -27,6 +27,14 @@
 - 哪类模块通常更敏感：attention / rotary / cache 相关路径，以及 expert / shared expert 路由
 - 什么时候通常要进入 PTQ：直转量化 `delta > 0.2`，或者已经做过一轮粗粒度误差定位之后
 
+## 适配经验和精度验证结果
+
+|模型|适配经验|量化精度验证结果|
+|-|-|-|
+|deepseek-v32|-|[deepseek-v32量化精度结果](deepseek-v32/accuracy.md)|
+|deepseek-v4|[deepseek-v4适配经验](deepseek-v4/adapter.md)|[deepseek-v4量化精度结果](deepseek-v4/accuracy.md)|
+|deepseek-v41|-|[deepseek-v41量化精度结果](deepseek-v41/accuracy.md)|
+
 ## 常见问题
 
 - 问题 1：blockwise attention 路径和真实 decoder 对不齐
@@ -35,8 +43,3 @@
 - 问题 2：MoE PTQ unit 枚举或输入匹配失败
   - 现象：expert 输入文件匹配不到、`iter_ptq_units()` 枚举结果异常，或者 routed/shared expert 混在一起
   - 优先检查：`iter_ptq_units()`、`_resolve_unit_input_files()` 里的命名约定，以及 expert metadata 是否和数据落盘命名一致
-
-## 已有个案
-
-- [DeepSeek-V3.2](deepseek-v3.2.md) — 待补（DeepseekV32 基类：MLA+MoE+DSA，moe-only，仅精度）
-- [deepseekv4](deepseekv4.md) — 厚（MLA + Compressor + Indexer + HC + grouped wo + 自定义 forward；代码侧适配完成，等权重补 BF16/PTQ）

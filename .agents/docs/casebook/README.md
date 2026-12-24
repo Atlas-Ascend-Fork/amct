@@ -8,7 +8,7 @@
 
 1. **L1 跨网络通用** [`cross-model-pitfalls.md`](cross-model-pitfalls.md) —— 与具体结构无关，**任何新模型都先通读**。
 2. **L2 结构家族通用** [`structure-family-pitfalls.md`](structure-family-pitfalls.md) —— 仅对某类结构成立（MoE / 混合 attention / 自定义 modeling / MLA）。按**触发信号**判断新模型属哪几类（可多属），**叠加** L1 读对应小节。
-3. **L3 模型专属** —— 各 `<vendor>/<model>.md` 个案，只放该模型/家族独有、不可迁移的坑。
+3. **L3 模型专属** —— 各 `<vendor>/<model>/` 个案，记录该模型或家族的适配经验与量化精度。
 
 > agent 用法：新模型进来 → 读 L1 → 按 config/checkpoint 信号选中的 L2 家族（取并集）→ 找结构最近的 L3 个案起步。没有专属个案时，L1+L2 仍给强先验。
 
@@ -16,23 +16,53 @@
 
 L3 个案**按厂商系列**组织，与源码 `amct_pytorch/common/models/llm/<vendor>/` 对齐。**同一源类、或纯子类（零/单方法 delta）的不同尺寸模型合并为一个个案**（同结构归一）。
 
+每个模型目录按以下约定归档两份文档：
+
+- `adapter.md` 记录模型结构、适配要点、验证结论和模型专属问题，参考 [适配模板](case-template.md)。
+- `accuracy.md` 记录量化方案、各点位的配置，以及基线和量化后的实测精度，参考 [精度模板](acc-template.md)。
+
 ```text
 casebook/
-  cross-model-pitfalls.md   # L1
-  structure-family-pitfalls.md   # L2
-  case-template.md     # L3 模板
-  qwen/   deepseek/   glm/   longcat/   hunyuan/   # L3 + 各系列 README
+├── cross-model-pitfalls.md        # L1
+├── structure-family-pitfalls.md   # L2
+├── case-template.md               # L3 适配模板
+├── acc-template.md                # L3 精度模板
+├── qwen/
+│   └── <model>/
+│       ├── adapter.md
+│       └── accuracy.md
+├── deepseek/
+│   └── <model>/
+│       ├── adapter.md
+│       └── accuracy.md
+├── glm/
+│   └── <model>/
+│       ├── adapter.md
+│       └── accuracy.md
+├── longcat/
+│   └── <model>/
+│       ├── adapter.md
+│       └── accuracy.md
+└── hunyuan/
+    └── <model>/
+        ├── adapter.md
+        └── accuracy.md
 ```
 
 ### L3 个案导航（按系列）
 
 - **qwen/**：`qwen3-dense`(4B/8B)、`qwen3-moe`(30B-A3B/235B-A22B)、`qwen3.5-3.6`(35B-A3B/35B/27B Dense)、`qwen3-next-80b-a3b-instruct`
-- **deepseek/**：`deepseekv4`、`deepseek-v3.2`
+- **deepseek/**：`deepseek-v32`、`deepseek-v4`、`deepseek-v41`
 - **glm/**：`glm-5.1`（继承 DeepseekV32，瘦案例）
 - **longcat/**：`longcat`(Flash-Lite/Next)
 - **hunyuan/**：`hy3-preview`（Tencent Hy3，278B sigmoid-route MoE + shared expert）
 
 > 个案均对应源码 `register_llm_models()` 已注册的 adapter（casebook ⊆ 已适配）。
+
+### 阅读约定
+- `W`、`A`、`C` 分别表示权重、激活和 Cache；后面的数字表示位宽。例如，`A8W4` 表示 8 bit 激活与 4 bit 权重。
+- `Layer name / 量化点位` 同时列出权重层和运行时量化点位。Cache、Query 等运行时张量不是 checkpoint 中的权重层。
+- 层名使用原始模型命名。`*` 表示层号或专家编号；`{w1,w2,w3}` 等写法表示分别列举这些层，仅用于文档展示。
 
 ## 维护规则
 
