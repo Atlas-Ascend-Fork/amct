@@ -584,7 +584,12 @@ def _build_adapter(layerwise_config, model_path, model_name):
 
     _register_pipeline_components()
     args = layerwise_config.adapter_args(model_path, model_name or 'generic')
-    adapter = build_model_adapter(model_path, args, model_name=model_name)
+    adapter = build_model_adapter(
+        model_path,
+        args,
+        model_name=model_name,
+        block_spec=layerwise_config.block_spec,
+    )
     validator = getattr(adapter, 'validate_layerwise_recipe', None)
     if callable(validator):
         validator(layerwise_config.algorithm_names)
@@ -1542,8 +1547,10 @@ def quantize_layerwise(model, config, quant_result_dir):
     ensure_classic_registrations()
     adapter = _build_adapter(layerwise_config, model, model_name)
     LOGGER.logi(
-        'resolved the model structure through the registered adapter {!r}'.format(
-            model_name
+        'resolved the model structure through {}'.format(
+            'the registered adapter {!r}'.format(model_name)
+            if model_name is not None
+            else "config['block_spec'] and the generic adapter"
         ),
         'layerwise',
     )

@@ -68,6 +68,10 @@ _ALLOWED_KEYS = frozenset(
         'skip_layers',
         'algorithm',
         'quant_cfg',
+        # The structure declaration a checkpoint without a built-in adapter
+        # needs. Validated when the adapter is built -- after the model_type is
+        # known -- because a whitelisted model must keep working without it.
+        'block_spec',
         # Training settings, consumed only by a gradient recipe; types are
         # validated for every recipe.
         'epochs',
@@ -458,6 +462,7 @@ class LayerwiseConfig:
         data_dir,
         work_dir,
         training=None,
+        block_spec=None,
         seed=None,
         model_dtype=None,
     ):
@@ -474,6 +479,7 @@ class LayerwiseConfig:
         self.work_dir = work_dir
         # Only consulted by a gradient recipe; calibration never reads it.
         self.training = dict(training or {})
+        self.block_spec = block_spec
         # Drives calibration sampling and the global RNG.
         self.seed = _DEFAULT_SEED if seed is None else seed
         self.model_dtype = model_dtype or torch.bfloat16
@@ -672,6 +678,13 @@ class LayerwiseConfig:
             )
         data_dir = os.path.join(work_dir, 'ptq_data') if work_dir else None
 
+        block_spec = config.get('block_spec')
+        if block_spec is not None and not isinstance(block_spec, dict):
+            raise LayerwiseConfigError(
+                'config.block_spec must be a dict or None, got {}.'.format(
+                    type(block_spec).__name__
+                )
+            )
         seed = config.get('seed', _DEFAULT_SEED)
         if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
             raise LayerwiseConfigError(
@@ -691,6 +704,7 @@ class LayerwiseConfig:
             data_dir=data_dir,
             work_dir=work_dir,
             training=_resolve_training(config),
+            block_spec=block_spec,
             seed=seed,
             model_dtype=resolve_model_dtype(model_config),
         )

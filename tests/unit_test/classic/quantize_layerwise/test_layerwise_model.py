@@ -137,6 +137,7 @@ def test_resolve_model_type_lists_supported_types_on_miss():
     assert 'not_supported' in message
     assert 'qwen3' in message
     assert 'deepseek_v4' in message
+    assert 'block_spec' in message
 
 
 def test_resolve_model_type_returns_none_when_not_required():
@@ -230,3 +231,27 @@ def test_build_model_adapter_uses_the_registry_adapter_when_named():
         _layerwise_model.MODEL_REGISTRY = original
     assert isinstance(adapter, _Registered)
     assert built == ['args']
+
+
+def test_build_model_adapter_without_a_name_or_spec_names_the_required_fields():
+    from amct_pytorch.classic.quantize_layerwise.adapter import build_model_adapter
+
+    with pytest.raises(ValueError) as excinfo:
+        build_model_adapter('/nonexistent', 'args', model_name=None, block_spec=None)
+    message = str(excinfo.value)
+    assert "config['block_spec']" in message
+    for field in ('num_layers', 'attn_name', 'mlp_name', 'decoder_cls_path'):
+        assert field in message
+    assert 'model_type' in message or 'supported model' in message
+
+
+def test_build_model_adapter_rejects_a_malformed_spec_before_loading():
+    """The declaration is validated before the adapter -- and its model -- exist."""
+    from amct_pytorch.classic.quantize_layerwise.adapter import build_model_adapter
+
+    # A malformed declaration is answered by the parser, so the model path is
+    # never touched: this call passes a directory that does not exist.
+    with pytest.raises(ValueError, match='incomplete'):
+        build_model_adapter(
+            '/nonexistent', 'args', model_name=None, block_spec={'num_layers': 2}
+        )

@@ -79,6 +79,63 @@ def test_get_embed_load_specs_falls_back_to_untied_when_attr_missing():
     assert specs[2][1] == "lm_head."
 
 
+def _block_with_mlp(mlp):
+    block = nn.Module()
+    block.mlp = mlp
+    return block
+
+
+def test_build_quant_block_wraps_a_dense_layer_asked_for_by_mlp(monkeypatch):
+    """``first_k_dense_replace > 0`` leaves ordinary dense FFNs in the prefix."""
+    adapter = object.__new__(DeepseekV32)
+    adapter.quant_target = ['mlp']
+    dense = nn.Module()
+    dense.gate_proj = nn.Linear(4, 8, bias=False)
+    block = _block_with_mlp(dense)
+    monkeypatch.setattr(DeepseekV32, 'block', lambda self, layer_idx: block)
+    wrapped = []
+
+    def record(self, decoder_layer):
+        wrapped.append(decoder_layer)
+
+    monkeypatch.setattr(DeepseekV32, 'apply_quant_moe_mlp', record)
+
+    assert adapter.build_quant_block(0) is block
+    assert wrapped == [block]
+
+
+def test_build_quant_block_still_refuses_mlp_on_a_moe_layer(monkeypatch):
+    """A MoE layer's ``mlp`` owns its experts; ``mlp`` did not select them."""
+    adapter = object.__new__(DeepseekV32)
+    adapter.quant_target = ['mlp']
+    moe = nn.Module()
+    moe.experts = nn.ModuleList([nn.Module()])
+    block = _block_with_mlp(moe)
+    monkeypatch.setattr(DeepseekV32, 'block', lambda self, layer_idx: block)
+
+    with pytest.raises(ValueError, match="does not support quant_target='mlp'"):
+        adapter.build_quant_block(7)
+
+
+def test_build_quant_block_with_moe_and_mlp_targets_does_not_raise(monkeypatch):
+    """A layer plan may carry both targets; the moe branch already wrapped it."""
+    adapter = object.__new__(DeepseekV32)
+    adapter.quant_target = ['moe', 'mlp']
+    moe = nn.Module()
+    moe.experts = nn.ModuleList([nn.Module()])
+    block = _block_with_mlp(moe)
+    monkeypatch.setattr(DeepseekV32, 'block', lambda self, layer_idx: block)
+    wrapped = []
+
+    def record(self, decoder_layer):
+        wrapped.append(decoder_layer)
+
+    monkeypatch.setattr(DeepseekV32, 'apply_quant_moe_mlp', record)
+
+    assert adapter.build_quant_block(7) is block
+    assert wrapped == [block]
+
+
 def test_init_requires_trust_remote_code():
     args = SimpleNamespace(
         model_name="deepseek_v3_2",
@@ -90,3 +147,24 @@ def test_init_requires_trust_remote_code():
         match="deepseek_v3_2 requires --trust_remote_code",
     ):
         DeepseekV32(args)
+
+
+def test_layerwise_filter_drops_raw_attention_projections():
+    adapter = _build_adapter()
+    for name in (
+        'self_attn.q_a_proj',
+        'self_attn.kv_a_proj_with_mqa',
+        'self_attn.kv_b_proj',
+        'self_attn.indexer.wk',
+        'self_attn.indexer.weights_proj',
+    ):
+        assert adapter.layerwise_unit_filter(0, name) is False
+    assert adapter.layerwise_unit_filter(0, 'self_attn.q_b_proj') is True
+    assert adapter.layerwise_unit_filter(0, 'mlp.gate_proj') is True
+
+
+def test_layerwise_recipe_refuses_let():
+    adapter = _build_adapter()
+    with pytest.raises(ValueError, match="'let'"):
+        adapter.validate_layerwise_recipe(['let', 'lwc'])
+    assert adapter.validate_layerwise_recipe(['lwc']) is None

@@ -98,24 +98,37 @@ def resolve_model_type(model_config, registry=MODEL_REGISTRY, *, required=True):
             )
         )
     raise ValueError(
-        "model_type '{}' has no built-in adapter. Supported model types: {}.".format(
+        "model_type '{}' has no built-in adapter. Declare the checkpoint's "
+        "structure in config['block_spec'] to quantize it with the generic "
+        'adapter, or pass a supported model. Supported model types: {}.'.format(
             model_type, ', '.join(sorted(available)) if available else '<none>'
         )
     )
 
 
-def build_model_adapter(model_path, args, model_name=None):
-    """Return the registered adapter a layerwise run can operate this checkpoint with."""
+def build_model_adapter(model_path, args, model_name=None, block_spec=None):
+    """Return the adapter a layerwise run can operate this checkpoint with."""
+    from amct_pytorch.common.models.llm.generic.block_spec import parse_block_spec
+    from amct_pytorch.common.models.llm.generic.generic_model import GenericModel
+
     if model_name is not None:
         return MODEL_REGISTRY.get(model_name)(args)
-    available = available_adapter_model_types()
-    raise ValueError(
-        "the checkpoint's model_type has no built-in PTQ adapter. Supported model "
-        'types: {}. Deployment-only adapters (tensorwise deploy) cannot run '
-        'layerwise quantization.'.format(
-            ', '.join(sorted(available)) if available else '<none>'
+
+    if block_spec is None:
+        available = available_adapter_model_types()
+        raise ValueError(
+            "the checkpoint's model_type has no built-in PTQ adapter, and "
+            "config['block_spec'] was not provided. Deployment-only adapters "
+            '(tensorwise deploy) cannot run layerwise quantization. Declare the '
+            'structure (fields: num_layers, attn_name, mlp_name, attn_norm_name, '
+            'ffn_norm_name, decoder_cls_path; optional: layer_prefix, '
+            'embed_prefixes, embed_module_paths) to quantize it, or use a '
+            'supported model. '
+            'Supported model types: {}.'.format(
+                ', '.join(sorted(available)) if available else '<none>'
+            )
         )
-    )
+    return GenericModel(args, parse_block_spec(block_spec))
 
 
 def available_adapter_model_types(registry=MODEL_REGISTRY):

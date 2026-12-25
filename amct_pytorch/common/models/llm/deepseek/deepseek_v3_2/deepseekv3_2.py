@@ -61,6 +61,30 @@ class DeepseekV32(BaseModel):
     def empty_weights_model(self):
         return super().empty_weights_model()
 
+    #: Attention projections the quant wrapper leaves as raw ``nn.Linear``.
+    _RAW_ATTN_PROJECTIONS = frozenset(
+        {
+            "self_attn.q_a_proj",
+            "self_attn.kv_a_proj_with_mqa",
+            "self_attn.kv_b_proj",
+            "self_attn.indexer.wk",
+            "self_attn.indexer.weights_proj",
+        }
+    )
+
+    def layerwise_unit_filter(self, layer_idx, relative_name):
+        return relative_name not in self._RAW_ATTN_PROJECTIONS
+
+    def validate_layerwise_recipe(self, algorithm_names):
+        if "let" in algorithm_names:
+            raise ValueError(
+                "algorithm 'let' is not supported by the deepseek_v3_2 adapter: "
+                'its quant attention calls the structure transforms manually and '
+                'passes structure_transform=None to the projections, so the '
+                'learned scale cannot be paired with a per-Linear unit.'
+            )
+        return None
+
     def get_layer_weight_prefix(self, layer_idx: int) -> str:
         return f"model.layers.{layer_idx}."
 
@@ -84,15 +108,16 @@ class DeepseekV32(BaseModel):
         decoder_layer = self.cls(layer_idx, self.config)
         state_dict = self.load_layer_weight(self.get_layer_weight_prefix(layer_idx))
         decoder_layer.load_state_dict(state_dict, strict=True)
-        decoder_layer.eval().bfloat16()
+        decoder_layer.eval().to(self.model_dtype)
         return decoder_layer
 
-    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
+        dtype = self.model_dtype if dtype is None else dtype
         outs = []
         self.load_embed_state_dict()
         layers = self.model.layers
         layers[0] = self.block(0)
-        layers[0] = layers[0].bfloat16()
+        layers[0] = layers[0].to(dtype)
         layers[0] = Catcher(layers[0], outs)
         with torch.no_grad():
             for bs, inputs in tqdm(
@@ -148,9 +173,28 @@ class DeepseekV32(BaseModel):
         if "moe" in self.quant_target:
             self.apply_quant_moe_mlp(decoder_layer)
         if "mlp" in self.quant_target:
-            raise ValueError(
-                "Deepseek V32 is a moe model and does not support quant_target='mlp'."
-            )
+            # A checkpoint with ``first_k_dense_replace > 0`` (GLM-5 is one) has
+            # ordinary dense FFNs in its first layers, and those are the layers
+            # the layerwise pipeline targets with ``mlp``. The MoE layers of the
+            # same model still refuse it: ``apply_quant_to_moe_mlp`` would walk
+            # into ``experts`` and quantize them under the ``moe.routed`` group,
+            # which is not what a caller asking for ``mlp`` selected.
+            mlp = getattr(decoder_layer, "mlp", None)
+            if mlp is not None and hasattr(mlp, "experts"):
+                if "moe" in self.quant_target:
+                    # The moe branch above already wrapped this MoE layer's FFN;
+                    # the mlp target only covers the checkpoint's dense layers.
+                    return decoder_layer
+                raise ValueError(
+                    "Layer {} of this Deepseek V32 model is a moe layer, which does "
+                    "not support quant_target='mlp'.".format(layer_idx)
+                )
+            if mlp is None:
+                raise ValueError(
+                    "Layer {} of this Deepseek V32 model has no mlp, which does "
+                    "not support quant_target='mlp'.".format(layer_idx)
+                )
+            self.apply_quant_moe_mlp(decoder_layer)
 
         return decoder_layer
 
