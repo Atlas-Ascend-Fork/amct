@@ -1,6 +1,6 @@
 # AMCT PyTorch LLM Quantization Tool Usage Guide
 
-<!-- md-trans-meta sourceCommit=d6d6703a20d913bc6cd256ccf1d000139f5c7c3f translatedAt=2026-10-16T07:51:47.000Z pushedAt=2026-11-05T01:12:03.398Z nl=2 -->
+<!-- md-trans-meta sourceCommit=7d69ce580c8764ff422223e4107e924c4c65ca9d translatedAt=2026-12-08T03:10:11.532Z pushedAt=2026-12-21T10:26:27.371Z nl=2 -->
 
 This document describes the quantization tool for large language models (LLMs) in `amct_pytorch`. Centered on a **command-line workflow**, the tool connects key capabilities such as PPL (Perplexity) measurement, PTQ (Post-Training Quantization) data extraction, PTQ parameter training, and quantized weight deployment and export. Meanwhile, with the help of **model adapters**, the **quantization algorithm registry**, and the **quantization data type registry**, it enables flexible combinations of different model architectures and quantization strategies.
 
@@ -48,7 +48,7 @@ Ensure that the model directory is in HuggingFace/safetensors format and contain
 
 ## CLI Entries and Corresponding Instantiation Operations
 
-The implementations of the four entries described in this section are located in the `amct_pytorch/cli/llm/` directory. The package top level also provides wrapper modules with the same names (such as amct_pytorch/eval.py), and you can start them through `python -m amct_pytorch.eval`. Both ultimately run the same workflow. The bash examples in this document uniformly use the top-level module form.
+The implementations of the four entries described in this section are located in the `amct_pytorch/cli/llm/` directory. The package top level also provides wrapper modules with the same names (**amct_pytorch/eval.py**, etc.), which can be started via `python -m amct_pytorch.eval`. Both ultimately execute the same workflow. The bash examples in this document uniformly use the top-level module form.
 
 ### `eval`
 
@@ -65,6 +65,7 @@ The implementations of the four entries described in this section are located in
 
 - Considering the limitations of the user environment, select `block` for `granularity` whenever possible.
 - Configure `bit_config` and `model` with local paths. For the yaml file corresponding to `bit_config`, refer to the files in `amct_pytorch/configs` in the repository.
+- The resume-from-checkpoint `--dump` only supports `granularity=block`.
 
 #### BF16 Baseline PPL Measurement
 
@@ -104,7 +105,7 @@ For parameter details, see [Parameters](#parameters).
 
 #### PPL Test of Quantized Model with PTQ Training Results
 
-Quantization evaluation rebuilds the quantized block and determines whether to enable the quantizer based on `bit_config`.
+Quantization evaluation rebuilds the quantization block and determines whether to enable the quantizer based on `bit_config`.
 
 ```bash
 python -m amct_pytorch.eval \
@@ -221,12 +222,13 @@ For parameter details, see [Parameters](#parameters).
 - Manage unreplaced weights: The original weights that are not processed during quantization are re-sharded and stored in the `rest_*.safetensors` file for recovery or further use.
 - Update the configuration files: After the operation is complete, the system updates the core configuration files `model.safetensors.index.json` and `config.json` to ensure file integrity and consistency.
 
-**Output**: Deployment model directory. The blockwise export includes `layer_*.safetensors`, `rest_*.safetensors`, the updated `model.safetensors.index.json`, and `config.json`; the tensorwise export preserves the source weight sharding layout and refreshes the weight index. When `deploy_format=ascend`, `quant_model_description.json` and `deployment_validation.json` are also generated.
+**Output**: Deployment model directory. The blockwise export includes `layer_*.safetensors`, `rest_*.safetensors`, the updated `model.safetensors.index.json`, and `config.json`; the tensorwise export preserves the source weight sharding layout and refreshes the weight index. In the tensorwise case, `quant_model_description.json` and `deployment_validation.json` are also generated.
 
 **Constraints**:
 
 - Module granularity: blockwise quantization export supports only `granularity=block`; `granularity=tensor` converts weights at tensor granularity (for example, FP8/FP4 → BF16 weight conversion, as shown in the DeepSeek-V4-Flash example). The two paths are mutually exclusive.
 - Custom hook constraint: If a custom `quantize()` hook (used for the weight quantization algorithm) is used, the current version does not support deployment through the `export_deploy()` function.
+- Structure-based algorithm limitations (such as `learnable_had` and `flatquant`): the blockwise export currently **does not** apply the structure transformation cube (the transformation cube is not persisted/applied with the deployment artifacts). Therefore, the standard `deploy` artifacts are **not equivalent** to the `eval` results that include structure transformation. If the deployment result must be consistent with eval, a custom loader is required to process the transformation cube. This end-to-end integration is a framework-level pending item.
 
 For the single-device startup command of `ptq`, see [ptq_single_npu.sh](../../examples/ptq_single_npu.sh).
 For the multi-device startup command of `ptq`, see [ptq_multi_npu.sh](../../examples/ptq_multi_npu.sh).
@@ -234,6 +236,8 @@ For the multi-device startup command of `ptq`, see [ptq_multi_npu.sh](../../exam
 #### Export Deployment Weights
 
 `deploy` currently supports block-granularity export. This process copies the model's non-weight auxiliary files, exports the quantized weights layer by layer, rewrites `model.safetensors.index.json`, and writes `quantization_config` into `config.json`.
+
+The block export writes the exact module configuration according to the weight and input activation bit widths actually adopted by each Linear. 16 bit indicates that the corresponding tensor remains floating-point: for W16A8, the weight configuration is `null` and the input activation remains 8 bit; for W8A16, the input activation configuration is `null`. Only when both the weight and activation are 16 bit is the entire module added to `ignore`. Projections that share the same activation quantizer use their actual input bit width.
 
 ```bash
 python -m amct_pytorch.deploy \
@@ -266,13 +270,13 @@ For parameter details, see [Parameters](#parameters).
 }
 ```
 
-`deploy_format=legacy` outputs the existing AMCT deployment format; `deploy_format=ascend` outputs vLLM-Ascend ModelSlim-compatible W8A8 dynamic quantization weights and description files. For the A3/Ascend 950 input requirements, complete commands, and artifact descriptions of DeepSeek V4.1, see [DeepSeek V4.1 Deployment Instructions](../../examples/models/deepseekv4.1/README.md).
+`deploy_format=legacy` outputs the existing AMCT deployment format; the tensorwise output produces vLLM-Ascend ModelSlim-compatible W8A8 dynamic quantization weights and description files. For the A3/Ascend 950 input requirements, complete commands, and artifact descriptions of DeepSeek V4.1, see [DeepSeek V4.1 Deployment Instructions](../../examples/models/deepseekv4.1/README.md).
 
 ## Parameters
 
 ### Common Parameters
 
-| Parameter | Default Value | Description |
+| Parameter | Default Value | Meaning |
 | ------ | ------ | ------ |
 | `--model` | `deepseek-ai/DeepSeek-V4-Flash` | Model weight path or model identifier. During deployment export, this should be a local model directory. |
 | `--model_name` | **Required** | Name of the AMCT internal model adapter, which must match a registered model, such as `qwen3` or `deepseek_v4`. |
@@ -289,17 +293,17 @@ For parameter details, see [Parameters](#parameters).
 
 The following parameters are used only for the `deploy` subcommand:
 
-| Parameter | Default Value | Description |
+| Parameter | Default Value | Meaning |
 | ------ | ------ | ------ |
-| `--deploy_platform` | `None` | Target deployment hardware. Required for DeepSeek V4.1, supporting `A3` and `ascend950`; for other models, whether it is used is determined by the corresponding adapter. |
-| `--deploy_format` | `legacy` | Deployment artifact format. `legacy` uses the existing AMCT format; `ascend` generates W8A8 dynamic quantization artifacts compatible with vLLM-Ascend ModelSlim. |
+| `--deploy_platform` | `None` | Target deployment hardware. Required for DeepSeek V4.1, supporting `A3` and `ascend950` (on `ascend950`, `--quant_dtype` set to `mxfp` retains the source bit width, and set to `hifp` re-encodes the attention Linear to HiFloat8). For other models, whether it is used is determined by the corresponding adapter. |
 | `--quant_layers_config` | `None` | Path to the JSON configuration for Tensorwise direct quantization, which selects checkpoint modules through the `quant_layers` and `ignore_layers` glob patterns; an explicitly selected path overrides `quant_target`. |
 
 ### PPL Evaluation Parameters
 
-| Parameter | Default Value | Description |
+| Parameter | Default Value | Meaning |
 | ------ | ------ | ------ |
 | `--eval_mode` | `bf16` | Evaluation mode, which specifies the precision format used by the model when computing perplexity (PPL). The following two formats are supported:<br> `bf16`: Half-precision floating-point number (BF16), commonly used to accelerate inference while maintaining high precision.<br>`quant`: Quantization mode, which may refer to quantization formats such as INT8/INT4, used to reduce memory and computation overhead, but may sacrifice a small amount of precision. |
+| `--dump` | Disabled by default | Only used for PPL evaluation with `granularity=block`. It saves the output of the most recently completed block by model name and type and automatically resumes, and the user is responsible for ensuring configuration consistency. After PPL is successfully output, the corresponding checkpoint files are cleaned up. |
 | `--wikitext_final_out` | empty string | **[Reserved parameter, not effective temporarily]** WikiText final output path parameter, used to specify the file path of the final output after the WikiText dataset is processed. In the current version, the main pipeline (`eval` / `extract_ptq_data` / `ptq` / `deploy`) does not read this parameter yet, so the passed value does not take effect and only a warning is printed. The parameter itself is reserved and will be connected on demand in a later version. |
 
 Note:
@@ -309,23 +313,23 @@ Note:
 
 ### Data Extraction Parameters
 
-| Parameter | Default Value | Description |
+| Parameter | Default Value | Meaning |
 |------|------|------|
 | `--nsamples` | `128` | Number of calibration samples. `extract_ptq_data` loads this number of samples from Pileval. |
 
 ### Quantization Configuration Parameters
 
-| Parameter | Default Value | Description |
+| Parameter | Default Value | Meaning |
 | ------ | ------ | ------ |
-| `--quant_dtype` | Empty string (**required** for blockwise export in `deploy`; must be explicitly specified when `eval_mode=quant`) | Data type after quantization, with values `int` / `mxfp` / `hifp`. For `deploy` blockwise export, it must be explicitly specified to ensure that the quantization declaration in `config.json` is consistent with the PTQ artifacts. When `eval_mode=quant`, the quantization module is built by selecting the quantization data type implementation based on this parameter; if it is missing, an error is reported at runtime. When `granularity=tensor`, pure dequantization does not use this parameter, but tensorwise direct quantization (for some model families) still requires it (currently supporting `int` / `mxfp`). |
+| `--quant_dtype` | Empty string (**required** for blockwise export in `deploy`; must be explicitly specified when `eval_mode=quant`) | Data type after quantization, with values `int` / `mxfp` / `hifp`. For `deploy` blockwise export, it must be explicitly specified to ensure that the quantization declaration in `config.json` is consistent with the PTQ artifacts. When `eval_mode=quant`, the quantization module is built by selecting the quantization data type implementation based on this parameter; if it is missing, an error is reported at runtime. When `granularity=tensor`, pure dequantization does not use this parameter, but tensorwise direct quantization (for some model families) still requires it (currently supporting `int` / `mxfp` / `hifp`). |
 | `--bit_config` | `None` | Path to a YAML-format configuration file that defines the specific bit-width strategy. If this parameter is not provided, the default `W16A16` configuration is used. |
 | `--algos` | `[]` | List of enabled quantization algorithms. Each algorithm is automatically applied to the model's weights, activations, or structure based on its registered `target`. |
 | `--is_per_tensor` | `False` | For the LAC (Learned Activation Clipping) algorithm, whether to use per-tensor statistics to determine the clipping range. |
-| `--k_size` | `128` | **[Reserved parameter, not effective temporarily]** Size of the learnable Hadamard-type structural transformation matrix. In the current version, this size is determined by each model's `quant_module` (fixed at 128). This parameter is not yet connected, so the passed value does not take effect and only a warning is printed. The parameter itself is reserved and will be connected on demand in a later version. |
+| `--k_size` | `128` | Size of the transformation cube (square side length) for structure-based algorithms (such as `flatquant` and `learnable_had`). Default 128; the value must be a positive integer. The divisibility constraint varies by algorithm: `learnable_had` requires that it divide the hidden dimension of the quantized linear layer (an error is reported if not divisible); `flatquant` degrades to a single transformation when not divisible (a warning is printed). LHT has currently been verified for the `attn-linear` and `mlp` scenarios of Qwen3.5-9B; it is not yet supported for `attn-cache`. Related models that use `QuantizedMatmul` will report an error during construction. |
 
 Common `bit_config`:
 
-| File | Description |
+| File | Meaning |
 | ------ | ------ |
 | [bf16.yaml](../../amct_pytorch/configs/bf16.yaml) | All layers remain at 16 bit. |
 | [w8a8.yaml](../../amct_pytorch/configs/w8a8.yaml) | Global W8A8 (both weights and activations are 8 bit). |
@@ -339,7 +343,7 @@ Common `bit_config`:
 
 ### PTQ Parameters
 
-| Parameter | Default Value | Description |
+| Parameter | Default Value | Meaning |
 | ------ | ------ | ------ |
 | `--cali_bsz` | `4` | Batch size for PTQ calibration training.<br>During PTQ, a small portion of data (called the calibration dataset) is used to adjust quantization parameters (such as scaling factors and zero points). This parameter defines how many samples are processed at a time for calibration. |
 | `--base_lr` | `1e-5` | Base learning rate. This parameter determines the step size by which model parameters are updated in each iteration. |
@@ -376,7 +380,7 @@ layer_{layer_idx}_{unit_name}.pt
 - When `deploy` reads the PTQ parameter directory, ensure that the parameters of the corresponding `quant_target` have been trained.
 - The default value of `--granularity` is `block`. `ptq` / `extract_ptq_data` support only `block` (the `model` granularity is a reserved implementation), `deploy` additionally supports `tensor`, and `eval` additionally supports `model`.
 - `--model_name` is the internal adapter name and is not necessarily the same as the HuggingFace model path.
-- Configure local paths for `bit_config` and `model`. For the YAML file corresponding to `bit_config`, refer to the files in the `amct_pytorch/configs` directory in the repository.
+- Configure `bit_config` and `model` with local paths. For the yaml file corresponding to `bit_config`, refer to the files in `amct_pytorch/configs` in the repository.
 
 ## One-Stop Example
 

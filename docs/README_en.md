@@ -1,6 +1,6 @@
 # Compression Feature Introduction
 
-<!-- md-trans-meta sourceCommit=1636cfee96b0ba60c4df4b1c1c31a2234cdf1e09 translatedAt=2026-10-16T07:54:56.075Z pushedAt=2026-11-05T01:12:03.412Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:47:19.372Z pushedAt=2026-12-21T10:26:27.345Z nl=2 -->
 
 Model compression is a collection of techniques that reduce the number of parameters, computational cost, memory usage, and bandwidth requirements to achieve model miniaturization and inference acceleration while keeping model performance essentially unchanged.
 The core methods of model compression include quantization, pruning, knowledge distillation, and low-rank decomposition.
@@ -14,7 +14,7 @@ The AMCT tool also provides quantization capabilities for large language models 
 
 The quantization process is shown in the following figure:
 
-![](./en/figures/quant.png "Call flow")
+![Call process](./en/figures/quant.png "Call process")
 
 The blue part is implemented by the user, and the gray part is implemented by calling the APIs provided by AMCT. The brief process is as follows:
 
@@ -74,8 +74,8 @@ The basic principle of accuracy-based automatic quantization is the same as that
 
 ##### Quantization Flow
 
-The API call flow is shown in the following figure. The blue part is implemented by the user, and the gray part is implemented by calling the APIs provided by AMCT:
-![](./en/figures/autocalibration.png "API call flow")
+The API call process is shown in the following figure. The blue part is user implementation, and the gray part is user calls to the APIs provided by AMCT:
+![API call process](./en/figures/autocalibration.png "API call process")
 
 The main process is as follows:
 
@@ -97,7 +97,7 @@ The main process is as follows:
 
 The accuracy-based automatic quantization process inside the [accuracy\_based\_auto\_calibration](./en/api/accuracy_based_auto_calibration.md) API is shown in the following figure.
 
-![](./en/figures/auto_quant.png "Automatic quantization process")
+![Automatic quantization process](./en/figures/auto_quant.png "Automatic quantization process")
 
 ##### Call Example
 
@@ -185,7 +185,7 @@ amct.accuracy_based_auto_calibration(
 
 The following figure shows the API call flow of post-training quantization:
 
-![](./en/figures/ptq_interface.png "Post-training quantization API call flow")
+![Post-training quantization API call process](./en/figures/ptq_interface.png "Post-training quantization API call process")
 
 The blue parts are implemented by the user, and the gray parts are implemented by calling the APIs provided by AMCT. The tool is used in the following scenarios:
 
@@ -198,14 +198,14 @@ The blue parts are implemented by the user, and the gray parts are implemented b
      The **fake\_quant** model is mainly used to verify the accuracy of the quantized model and can run in the ONNX Runtime environment. During the forward inference computation, the input data and weights of the convolutional layers and other layers are quantized and dequantized in the **fake\_quant** model to simulate the quantized computation results, thereby quickly verifying the accuracy of the quantized model. As shown in the following figure, taking INT8 quantization as an example, the data among the Quant layer, the Conv2d convolutional layer, and the DeQuant layer are all of the float32 data type. The Quant layer quantizes the data to INT8 and then dequantizes it back to float32, and the weights are also quantized to INT8 and then dequantized back to float32. The actual computation of the convolutional layer is based on the float32 data type. This model is used to verify the accuracy of the quantized model in the ONNX Runtime environment and cannot be used by the ATC tool to convert to an om model.
 
      **Figure 2**  fake\_quant model<a name="fig830317361367"></a>
-     ![](./en/figures/fake_quant_module.png "fake_quant model")
+     ![fake_quant model](./en/figures/fake_quant_module.png "fake_quant model")
 
    - Deployment model file: an ONNX-format model file whose name contains **deploy**. After conversion by the ATC conversion tool, it can be deployed to the AI processor.
 
      Taking INT8 quantization as an example, the deploy model has already converted weights and other data to INT8 and INT32 types, so it cannot perform inference computation in the ONNX Runtime environment. As shown in the following figure, the AscendQuant layer of the deploy model quantizes the float32 input data to INT8 as the input of the convolution layer. The weights are also computed using the INT8 data type. In the deploy model, the computation of the convolution layer is based on INT8 and INT32 data types, and the output is INT32 data, which is converted to float32 by the AscendDeQuant layer and then passed to the next network layer.
 
      **Figure 3**  deploy model<a name="fig32095209306"></a>
-     ![](./en/figures/deploy_module.png "deploy model")
+     ![deploy model](./en/figures/deploy_module.png "deploy model")
 
 ##### Call Example
 
@@ -326,8 +326,8 @@ The specific steps are as follows:
 
 7. If the model accuracy meets the requirement after quantization is performed using the quantization configuration in [6](#li6823133201119), the tuning ends. Otherwise, it indicates that quantization has a significant impact on accuracy and quantization cannot be performed. Remove the quantization configuration.
 
-**Figure 4**  Parameter tuning process<a name="zh-cn_topic_0240188709_fig10376759162410"></a>
-![](./en/figures/adjustprocess.png "Parameter tuning process")
+**Figure 4**  Tuning process<a name="zh-cn_topic_0240188709_fig10376759162410"></a>
+![Tuning process](./en/figures/adjustprocess.png "Tuning process")
 
 ### Quantization-Aware Training
 
@@ -335,7 +335,7 @@ The specific steps are as follows:
 
 The API call flow of quantization-aware training is shown in the following figure. In this flow, the training environment uses the CPU or NPU environment of the PyTorch framework. Based on the inference script of this open-source framework, AMCT APIs are called to complete model compression. The compressed deployment model must be converted into an offline model adapted to the AI processor using the ATC tool before inference can be performed on the AI processor. For the quantization algorithm used in quantization-aware training, see [Algorithm Introduction](./en/algorithm_brief.md).
 
-![](./en/figures/qat_interface.png "API call flow-0")
+![API call process-0](./en/figures/qat_interface.png "API call process-0")
 
 The blue parts are implemented by the user, and the gray parts are implemented by calling the APIs provided by AMCT:
 
@@ -568,7 +568,7 @@ When performing basic quantization by referring to the [Quantization-Aware Train
 
 The quantization-aware training feature in single-operator mode provides custom QAT operators generated by converting PyTorch native operators. Based on these operators, quantization factors are retrained, and the quantization factors are stored in the QAT single operator as operator parameters. **There is no need to export an ONNX model**, which avoids the operator export exception problem in the quantization-aware training solution described above. After training is completed, the mapping between QAT operators and ONNX native operators is established through the **torch.onnx.export** mechanism, and the parameters obtained by the QAT operators in the PyTorch model are passed to the ONNX native quantization operators to complete model export. A simple schematic diagram is shown below.
 
-![](./en/figures/singleop_qat.png "Quantization-aware training in single-operator mode")
+![Quantization-aware training in single-operator mode](./en/figures/singleop_qat.png "Quantization-aware training in single-operator mode")
 
 The implementation principle is shown in the following figure (using the torch.nn.Conv2d operator as an example):
 
@@ -576,7 +576,7 @@ The ARQ weight quantization and ULQ data quantization operators are inserted int
 
 A QDQ ONNX model cannot be directly converted into an offline model adapted to the AI processor through the ATC tool. You need to use the [QAT model adaptation to CANN model](<https://hiascend.com/document/redirect/CannCommunityToolAmct_ConvertQAT_Model>) feature to adapt the model into a CANN model, and then use the ATC tool for the subsequent conversion.
 
-![](./en/figures/pytorch_singleop_v1.png)
+![pytorch_singleop_v1](./en/figures/pytorch_singleop_v1.png)
 
 This feature supports two usage methods: training from scratch and fine-tune.
 
@@ -736,7 +736,7 @@ The balancing factors are calculated through the data balancing preprocessing AP
 
 The call flow of the balancing preprocessing API is shown in the following figure.
 
-![](./en/figures/dmq_balancer.png "Balancing preprocessing API call flow")
+![Balancing preprocessing API call process](./en/figures/dmq_balancer.png "Balancing preprocessing API call process")
 
 The blue part is implemented by the user, and the gray part is implemented by calling the APIs provided by AMCT. The tool usage is divided into the following scenarios:
 
@@ -861,7 +861,7 @@ KV Cache (Key-Value Cache) is a caching technique that reuses computation result
 
 The KV Cache quantization API call flow is shown in the following figure.
 
-![](./en/figures/kv_cache_quant.png "KV Cache quantization call flow")
+![KV Cache quantization call process](./en/figures/kv_cache_quant.png "KV Cache quantization call process")
 
 The blue parts are implemented by the user, and the gray parts are implemented by calling the APIs provided by AMCT. The brief flow is as follows:
 
@@ -963,7 +963,7 @@ Currently, channel sparsity supports applying different sparsity rates to differ
 
 The automatic channel sparsity search process is shown in the following figure. For the supported layers and specifications, see [supported layers and specifications for channel sparsity](./en/api/create_prune_retrain_model.md#supported-layers-and-constraints-for-channel-sparsity).
 
-![](./en/figures/autochannelprune.png "Automatic channel sparsity search process")
+![Automatic channel sparsity search process](./en/figures/autochannelprune.png "Automatic channel sparsity search process")
 
 The processes are briefly described as follows:
 
@@ -990,7 +990,7 @@ The user prepares the PyTorch model and the automatic channel sparsity search co
 - The sensitivity module calculates the sparsity sensitivity of each channel.
 - The **search\_alg** module implements the process of searching for sparse channels based on channel sensitivity and channel sparsity benefit.
 
-![](./en/figures/autoprune.png "Call flow-1")
+![Call process-1](./en/figures/autoprune.png "Call process-1")
 
 ##### Call Example
 
@@ -1012,12 +1012,12 @@ This example demonstrates the process of using AMCT to perform automatic channel
    **TaylorLossSensitivity** method in **amct\_pytorch/auto\_channel\_prune\_search.py**. The brief process is as follows:
 
    ```python
-   from amct.common.auto_channel_prune.sensitivity_base import SensitivityBase
+   from amct_pytorch.common.auto_channel_prune.sensitivity_base import SensitivityBase
 
-   class Sensitivity(SensitivityBase)
-       def __init__(self)
+   class Sensitivity(SensitivityBase):
+       def __init__(self):
            pass
-       def setup_initialization(self, graph_tuple, input_data, test_iteration):
+       def setup_initialization(self, graph_tuple, input_data, test_iteration, output_nodes=None):
            # Perform necessary initialization.
            # graph_tuple (graph, graph_info)
            pass
@@ -1029,10 +1029,10 @@ This example demonstrates the process of using AMCT to perform automatic channel
 3. (Optional, to be supplemented by the user) Implement the search algorithm **search\_alg** module. The user needs to implement the **channel\_prune\_search** callback API to search for sparse channels based on channel sensitivity and channel sparsity benefits. You can refer to the system default **search\_alg** module: the **GreedySearch** method in the **__AMCT installation directory__/amct\_pytorch/common/auto\_channel\_prune/search\_channel\_base.py** file.
 
    ```python
-   from amct.common.auto_channel_prune.search_channel_base import SearchChannelBase
+   from amct_pytorch.common.auto_channel_prune.search_channel_base import SearchChannelBase
 
-   class Search(SearchChannelBase)
-       def __init__(self)
+   class Search(SearchChannelBase):
+       def __init__(self):
            # Initialize.
            pass
 
@@ -1083,7 +1083,7 @@ This example demonstrates the process of using AMCT to perform automatic channel
 
 The API call flow of the channel sparsity feature is shown in the following figure. In this flow, the training environment uses the CPU environment or NPU environment of the PyTorch framework. Based on the inference script of this open-source framework, AMCT APIs are called to complete model compression. The compressed deployment model must be converted into an offline model adapted to the AI processor using the ATC tool before inference can be performed on the AI processor:
 
-![](./en/figures/channel_sparse_interface.png "Channel sparsity API call flow")
+![Channel sparsity API call process](./en/figures/channel_sparse_interface.png "Channel sparsity API call process")
 
 The blue parts are implemented by the user, and the gray parts are implemented by calling the APIs provided by AMCT:
 
@@ -1259,13 +1259,13 @@ If the accuracy still does not meet the requirement after retraining the sparsif
 - Adjust the sparsity rate, which is controlled by the **prune\_ratio** parameter in the simple configuration file. You can try reducing the sparsity rate and sparsifying again for debugging.
 - Do not sparsify certain layers, which is controlled by the **regular\_prune\_skip\_layers** parameter in the simple configuration file. Use this parameter to configure the layers that do not need to be sparsified.
 
-### 4:2 Structured Sparsity
+### 4:2 Structured Sparsity<a name="42-structured-sparsity"></a>
 
 #### Sparsity Process
 
 The API call flow of the 4:2 structured sparsity feature is shown in the following figure. In this flow, the training environment uses the CPU or NPU environment of the PyTorch framework. Based on the inference script of this open-source framework, AMCT APIs are called to complete model compression. The compressed deployment model must be converted into an offline model adapted to the AI processor using the ATC tool before inference can be performed on the AI processor:
 
-![](./en/figures/m4n2_interface.png "4:2 structured sparsity API call flow")
+![4:2 structured sparsity API call process](./en/figures/m4n2_interface.png "4:2 structured sparsity API call process")
 
 The blue parts are implemented by the user, and the gray parts are implemented by calling the APIs provided by AMCT:
 
@@ -1433,7 +1433,7 @@ Currently, the compression configuration of the combined compression feature is 
 
 For the layers that support combined compression and the constraints, see [Manual Sparsity](#manual-sparsity), [4:2 Structured Sparsity](#42-structured-sparsity), and [Quantization-Aware Training](#quantization-aware-training), respectively.
 
-![](./en/figures/combined_compress.png "Brief flow of combined compression")
+![Combined compression brief process](./en/figures/combined_compress.png "Combined compression brief process")
 
 #### Combined Compression Scenarios
 
@@ -1505,7 +1505,7 @@ For detailed explanation of the above parameters, see [Simple Configuration File
 
 The API call flow of combined compression is shown in the following figure. In this flow, the training environment uses the CPU or NPU environment of the PyTorch framework. Based on the inference script of this open-source framework, AMCT APIs are called to complete model compression. The compressed deployment model must be converted into an offline model adapted to the AI processor using the ATC tool before inference can be performed on the AI processor:
 
-![](./en/figures/combined_compress_interface.png "Combined compression API call flow")
+![Combined compression API call process](./en/figures/combined_compress_interface.png "Combined compression API call process")
 
 The blue part is implemented by the user, and the gray part is implemented by calling the APIs provided by AMCT:
 
@@ -1677,7 +1677,7 @@ AMCT provides the structured pruning feature `amct_pytorch.pruning` in eager mod
 
 The structured pruning API call flow is shown in the following figure. The entire process is completed in the CPU or NPU environment of PyTorch, without any model conversion steps:
 
-![](./en/figures/pruning_interface.png "Structured pruning API call flow")
+![Structured pruning API call process](./en/figures/pruning_interface.png "Structured pruning API call process")
 
 The blue parts are implemented by the user, and the gray parts are implemented by the user calling the APIs provided by AMCT:
 
@@ -1763,7 +1763,7 @@ This section describes in detail the layers supported by layer-by-layer distilla
 
 The call flow is shown in the following figure.
 
-![](./en/figures/distill_interface.png "Distillation API call flow")
+![Distillation API call process](./en/figures/distill_interface.png "Distillation API call process")
 
 The blue part is implemented by the user, and the gray part is implemented by the user calling the APIs provided by AMCT. The layer-by-layer distillation feature consists of four parts: creating the distillation configuration, creating the distilled model, distilling the quantized model, and saving the quantized model. The details are as follows:
 
@@ -1825,9 +1825,9 @@ The blue part is implemented by the user, and the gray part is implemented by th
       ```python
       distill_model = amct.distill(
                       model=ori_model,
-                      compress_model,
+                      compress_model=compress_model,
                       config_file=config_file,
-                      train_loader,
+                      train_loader=train_loader,
                       epochs=1,
                       lr=1e-3,
                       sample_instance=None,
@@ -1916,7 +1916,7 @@ Tensor decomposition supports two usage modes: online tensor decomposition and o
 
 The API call flow is shown in the following figure.
 
-![](./en/figures/decomposition_interface.png "Tensor decomposition API call flow")
+![Tensor decomposition API call process](./en/figures/decomposition_interface.png "Tensor decomposition API call process")
 
 1. **Online decomposition process**
 
@@ -1933,7 +1933,7 @@ The API call flow is shown in the following figure.
 
 After tensor decomposition, one convolution is decomposed into two cascaded convolutions. The following figure shows one convolution layer in the model before and after decomposition.
 
-![](./en/figures/conv_decompose.png "Convolution before and after decomposition")
+![Convolution before and after decomposition](./en/figures/conv_decompose.png "Convolution before and after decomposition")
 
 ### Call Example
 

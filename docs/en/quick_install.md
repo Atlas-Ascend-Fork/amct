@@ -1,5 +1,6 @@
 # Environment Deployment
-<!-- md-trans-meta sourceCommit=65bf5a94c11d2bea49c717f3358af979012aba0b translatedAt=2026-10-16T07:58:59.624Z pushedAt=2026-11-05T01:12:03.401Z nl=2 -->
+
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T03:12:24.027Z pushedAt=2026-12-21T10:26:27.372Z nl=2 -->
 
 Before using the AMCT tool, refer to the following steps to complete the basic environment setup and source code download, and ensure that the NPU firmware, driver, and CANN software (**Ascend-cann-toolkit** and **Ascend-cann-ops**) are installed.
 
@@ -29,7 +30,7 @@ Developers without Ascend devices can directly use the WebIDE development platfo
    <img src="./figures/cloudIDE.png" alt="Cloud Platform"  width="750px" height="90px">
 
 2. Create an NPU environment and configure the specifications as prompted on the page. After the cloud development environment is started, choose "`Connect > WebIDE`" to enter the one-stop development platform.
-  
+
    The resources of the current open-source project are stored in the `/mnt/workspace/gitCode/${gitCode_id}` directory by default, where **\$\{gitCode\_id\}** indicates the developer's personal gitCode account.
 
    <img src="./figures/webIDE.png" alt="Cloud Platform"  width="1000px" height="150px">
@@ -70,9 +71,9 @@ docker run --name cann_container --device /dev/davinci0 --device /dev/davinci_ma
 | Parameter | Description | Precautions |
 | :--- | :--- | :--- |
 | `--name cann_container` | Specifies a name for the container for easier management. | Customizable. |
-| `--device /dev/davinci0` | Core: Maps the host's NPU device card into the container. Multiple NPU devices can be mapped. | Must be adjusted based on the actual configuration: `davinci0` corresponds to NPU 0 in the system. Run the `npu-smi info` command on the host first, and modify this number based on the device numbers shown in the output (such as `NPU 0` and `NPU 1`). |
-| `--device /dev/davinci_manager` | Maps the NPU device management interface. | - |
-| `--device /dev/devmm_svm` | Maps the device memory management interface. | - |
+| `--device /dev/davinci0` | Core: Maps the host's NPU device into the container. Multiple NPU devices can be mapped. | Must be adjusted based on the actual configuration: `davinci0` corresponds to NPU 0 in the system. Run the `npu-smi info` command on the host first, and modify this number based on the device numbers shown in the output (such as `NPU 0` and `NPU 1`). |
+| `--device /dev/davinci_manager` | Maps the NPU device management API. | - |
+| `--device /dev/devmm_svm` | Maps the device memory management API. | - |
 | `--device /dev/hisi_hdc` | Maps the communication API between the host and the device. | - |
 | `-v /usr/local/dcmi:/usr/local/dcmi` | Mounts the tools and libraries related to the Device Container Management Interface (DCMI). | - |
 | `-v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi` | Mounts the `npu-smi` tool. | Allows the container to run this command directly to query NPU status and performance information. |

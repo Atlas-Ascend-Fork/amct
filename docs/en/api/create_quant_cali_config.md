@@ -1,6 +1,6 @@
 # create\_quant\_cali\_config<a name="ZH-CN_TOPIC_0000002517188700"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:20:46.379Z pushedAt=2026-11-05T01:12:03.410Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:51:46.006Z pushedAt=2026-12-21T10:26:27.352Z nl=2 -->
 
 ## Supported Products<a name="section197451857688"></a>
 

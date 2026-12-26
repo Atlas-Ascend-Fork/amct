@@ -1,6 +1,6 @@
 # Compression Concepts
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T07:53:38.323Z pushedAt=2026-11-05T01:12:03.400Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T03:10:52.870Z pushedAt=2026-12-21T10:26:27.370Z nl=2 -->
 
 This section describes the concepts used in model compression and introduces the principles of different compression methods.
 
@@ -144,7 +144,7 @@ Post-Training Quantization (PTQ) refers to quantization performed after model tr
 
 Typically, the weights of a trained model are already determined, so the quantization parameters of the weights can be computed offline based on their values. However, data is usually input online, so the value range of the data cannot be accurately obtained. A small representative dataset is generally required to simulate the distribution of online data. Forward inference is performed using this dataset to obtain the corresponding intermediate floating-point results, from which the quantization parameters of the data are computed offline. The principle is illustrated in the following figure.
 
- ![](./figures/ptq_principles.png "Post-Training Quantization (PTQ) Principle")
+ ![Post-training quantization (PTQ) principle](./figures/ptq_principles.png "Post-training quantization (PTQ) principle")
 
 ### Quantization-Aware Training
 
@@ -153,7 +153,7 @@ Quantization-aware training (QAT) is a quantization method that introduces quant
 Generally, compared with PTQ, QAT incurs less accuracy loss, but its main drawback is that the overall quantization takes longer. In addition, the quantization process requires more data, typically the complete training dataset.
 Its operating principle is shown in the following figure.
 
-​    ![](./figures/qat_principles.png "Quantization-aware training principle")
+​    ![Quantization-aware training principle](./figures/qat_principles.png "Quantization-aware training principle")
 
 Other concepts in the quantization process are explained as follows:
 
@@ -197,7 +197,7 @@ It refers to applying different quantization computation levels to different inp
 
 Abbreviated as C quantization, the quantization object is the right matrix, and each channel uses an independent quantization parameter. Assuming the right matrix has a shape of (k, n), where k is the reduce axis, the shape of the generated quantization parameter is (n, ).
 
-![](figures/perchannel.png)
+![perchannel](figures/perchannel.png)
 
 #### Per-Group Quantization
 
@@ -205,7 +205,7 @@ Abbreviated as G quantization, the quantization object can be either the left ma
 
 Assume the right matrix has a shape of (k, n), where k is the reduce axis. Grouping is performed on the k axis with a group size of gs, and the generated quantization parameters have a shape of (k/gs, n).
 
-![](figures/pergroup.png)
+![pergroup](figures/pergroup.png)
 
 #### Per-Tensor Quantization
 
@@ -213,7 +213,7 @@ Abbreviated as T quantization, the quantization object can be either the left ma
 
 Assume the left matrix has a shape of (m, k), the right matrix has a shape of (k, n), and k is the reduce axis. The shape of the generated quantization parameter is (1, ).
 
-![](figures/pertensor.png)
+![pertensor](figures/pertensor.png)
 
 #### Per-Token Quantization
 
@@ -221,7 +221,7 @@ Abbreviated as K quantization, the quantization object is the left matrix, and e
 
 Assume the left matrix has a shape of (m, k), where k is the reduce axis, and the shape of the generated quantization parameter is (m, ).
 
-![](figures/pertoken.png)
+![pertoken](figures/pertoken.png)
 
 ## Sparsity
 
@@ -258,7 +258,7 @@ The pre-trained original model is used as the teacher network, and the output of
 - Compared with post-training quantization, knowledge distillation quantization can achieve better accuracy results.
 - Compared with quantization-aware training, knowledge distillation quantization does not require a labeled dataset, and can obtain satisfactory quantization results within a shorter quantization time.
 
-![](./figures/distill.png "Layer-wise distillation diagram")
+![Layer-wise distillation diagram](./figures/distill.png "Layer-wise distillation diagram")
 
 ## Tensor Decomposition
 
@@ -266,7 +266,7 @@ Deep learning operations, especially CV (computer vision) tasks, involve a large
 
 Taking the decomposition of a 64\*64\*3\*3 convolution into cascaded 32\*64\*3\*1 and 64\*32\*1\*3 convolutions as an example, the computation can be reduced by 1 - \(32\*64\*3\*1 + 64\*32\*1\*3\) / 64\*64\*3\*3 = 66.7%, delivering more cost-effective performance gains while producing approximately equivalent results. The operating principle of tensor decomposition is shown in the following figure (using the PyTorch framework as an example).
 
-![](./figures/decomposition.png "Operating principle of tensor decomposition")
+![Operating principle of tensor decomposition](./figures/decomposition.png "Operating principle of tensor decomposition")
 
 ## Model Deployment Optimization
 
@@ -274,4 +274,4 @@ It mainly refers to operator fusion, which mathematically equivalently fuses mul
 
 Its operating principle is shown in the following figure (using the PyTorch framework as an example).
 
-![](./figures/model_deploy_optimize.png "Model deployment optimization principle")
+![Model deployment optimization principle](./figures/model_deploy_optimize.png "Model deployment optimization principle")

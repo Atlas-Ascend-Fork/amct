@@ -1,6 +1,6 @@
 # create\_distill\_config<a name="ZH-CN_TOPIC_0000002517028788"></a>
 
-<!-- md-trans-meta sourceCommit=9d54d17e0942052193c827180dc43312c580acc7 translatedAt=2026-10-16T08:16:21.695Z pushedAt=2026-11-05T01:12:03.408Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:50:13.879Z pushedAt=2026-12-21T10:26:27.349Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 

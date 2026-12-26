@@ -1,6 +1,6 @@
 # Overall Constraints and API List
 
-<!-- md-trans-meta sourceCommit=dad9c08c8b35e878b53e29fd3b764f0f1fcecbc3 translatedAt=2026-10-16T08:36:36.166Z pushedAt=2026-11-05T01:12:03.426Z nl=2 -->
+<!-- md-trans-meta sourceCommit=62a8e23a9aeefb620b56a2f7a073b65b4a857769 translatedAt=2026-12-08T02:54:27.650Z pushedAt=2026-12-21T10:26:27.353Z nl=2 -->
 
 ## Constraints
 
@@ -13,6 +13,7 @@
 | --- | --- | --- |
 | Public APIs | [ModelEvaluator](./ModelEvaluator.md) | For a given model, based on the model's bin-type input data, provides a Python instance that can perform calibration and inference on the model as an evaluator. |
 | Post-Training Quantization APIs | [quantize](quantize.md) | Converts a high-precision model into a calibration model to obtain a quantized calibration model, and computes quantization parameters after inference. |
+| Post-Training Quantization APIs             | [sequential\_calibrate](sequential_calibrate.md)              | Layer-by-layer calibration API. It splits the quantized calibration model into blocks, runs calibration data block by block, and dispatches the data to the block calibrator registered by the algorithm. The quantization parameters obtained through search/optimization are then written back to the model. |
 | | [convert](convert.md) | Converts a quantized calibration model into a quantized deployment model. |
 | | [algorithm\_register](algorithm_register.md) | Registers a user-provided custom algorithm with the AMCT tool. |
 | | [create\_quant\_config](create_quant_config.md) | Post-training quantization API. Finds all quantizable layers based on the graph structure, automatically generates a quantization configuration file, and writes the quantization configuration information of the quantizable layers to the file. |

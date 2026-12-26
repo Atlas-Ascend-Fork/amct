@@ -1,6 +1,6 @@
 # accuracy\_based\_auto\_calibration<a name="ZH-CN_TOPIC_0000002517188734"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T07:58:33.452Z pushedAt=2026-11-05T01:12:03.400Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:46:46.835Z pushedAt=2026-12-21T10:26:27.343Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 
@@ -181,8 +181,8 @@ class AutoCalibrationEvaluator(AutoCalibrationEvaluatorBase):
 
 Output file description:
 
-- Accuracy simulation model file: an ONNX model file whose name contains **fake\_quant**. It can be used for accuracy simulation in the ONNX Runtime environment.
-- Deploy model file: an ONNX model file whose name contains **deploy**. It can be deployed to the AI processor after conversion by the ATC conversion tool.
+- Accuracy simulation model file: An ONNX-format model file whose name contains **fake\_quant**. It can be used for accuracy simulation in the ONNX Runtime environment.
+- Deployment model file: An ONNX-format model file whose name contains **deploy**. After conversion by the ATC tool, it can be deployed to the AI processor.
 - Quantization factor record file: The quantization factors are written to **record\_file** in the API.
 - Sensitivity information file: This file records the sensitivity information of the layers to be quantized, based on which the quantization rollback layers are selected.
 - Automatic quantization rollback history file: records the information of the rolled-back layers.

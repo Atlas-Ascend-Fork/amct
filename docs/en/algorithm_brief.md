@@ -1,6 +1,6 @@
 # Algorithm Introduction
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T07:51:37.440Z pushedAt=2026-11-05T01:12:03.399Z nl=2 -->
+<!-- md-trans-meta sourceCommit=7d69ce580c8764ff422223e4107e924c4c65ca9d translatedAt=2026-12-08T03:05:24.644Z pushedAt=2026-12-21T10:26:27.368Z nl=2 -->
 
 ## Algorithm Support Matrix
 
@@ -22,6 +22,7 @@
 |--------|:----------:|:----------:|:-----------:|:--------:|
 | Min-Max     | ✅ | — | — | — |
 | SmoothQuant | ✅ | — | — | ✅ |
+| AutoSmooth  | ✅ | — | — | ✅ |
 | Cast        | — | — | — | ✅ |
 | Quantile    | — | — | — | ✅ |
 | OFMR        | — | — | — | ✅ |
@@ -34,11 +35,11 @@
 
 ARQ (Adaptive Range Quantization) is an algorithm that directly quantizes weights. This algorithm provides two methods: **channel_wise** (whether to use a different quantization factor for each channel; for parameter explanation, see [Post-Training Quantization Configuration Parameters](./context/ptq_config_param.md)) quantization and non-**channel_wise** quantization. The quantization principle is shown in the following figures:
 
-**Figure 1** Non-channel\_wise quantization<a name="fig7600113961719"></a>  
-![](./figures/nonchannel_wise_quant.png "Non-channel_wise quantization")
+**Figure 1** Non-channel_wise quantization<a name="fig7600113961719"></a>  
+![Non-channel_wise quantization](./figures/nonchannel_wise_quant.png "Non-channel_wise quantization")
 
 **Figure 2** channel_wise quantization<a name="fig6351104815177"></a>  
-![](./figures/channel_wise_quant.png "channel_wise quantization")
+![Channel_wise quantization](./figures/channel_wise_quant.png "Channel_wise quantization")
 
 In the quantization configuration, the **channel\_wise** parameter provided by **ARQuantize** (using the PyTorch framework as an example; for parameter explanation, see [Table 1](./context/ptq_config.md#zh-cn_topic_0240188735_table1225503375617)) is used to select the quantization method:
 
@@ -55,8 +56,8 @@ When quantizing a neural network, the main approach is to assign each floating-p
 
 The ADA weight quantization algorithm is used in the PTQ process. Because the rounding mode of quantized weights affects model precision, ADA mainly fine-tunes the rounding mode, adaptively rounding up or down for each quantized data point. It requires unlabeled data for training and tuning to determine different rounding modes. The overall process is shown in the following figure. First, the KL divergence algorithm is used to compute the initial weight quantization factor scale and offset, and then unlabeled data is used for training to adjust the rounding mode of the weights.
 
-**Figure 1**  ADA weight quantization algorithm<a name="fig432315576612"></a>  
-![](./figures/adaquant.png "ADA weight quantization algorithm")
+**Figure 1** ADA weight quantization algorithm<a name="fig432315576612"></a>  
+![ADA weight quantization algorithm](./figures/adaquant.png "ADA weight quantization algorithm")
 
 The formula for the quantized weight is as follows:
 
@@ -135,7 +136,7 @@ This algorithm is used in post-training quantization scenarios.
 
 DMQ (Diagonal Matrix Quantization Balancer) balances the data before computing the quantization factor, transferring part of the quantization difficulty of the data to the weights. As shown in the following figure, X is the data and W is the weight.
 
-![](./figures/dmq.png)
+![dmq](./figures/dmq.png)
 
 The balancing principle is as follows:
 
@@ -157,11 +158,11 @@ The data of this quantization algorithm is stored in memory. Compared with the [
 
 The **create\_quant\_config** API uses the IFMR data quantization algorithm by default for quantization. To use the HFMG data quantization algorithm, you can only configure it through the **config\_defination** parameter of the **create\_quant\_config** API in a simple configuration file.
 
-**Figure 1**  Histogram merging process<a name="fig1126323519407"></a>  
-![](./figures/histogram_merg_process.png "Histogram merging process")
+**Figure 1** Histogram merging process<a name="fig1126323519407"></a>  
+![Histogram merging process](./figures/histogram_merg_process.png "Histogram merging process")
 
-**Figure 2**  Searching for the optimal left and right truncation positions<a name="fig1419882412"></a>  
-![](./figures/clip_min_max_search.png "Searching for the optimal left and right truncation positions")
+**Figure 2** Searching for the optimal left and right truncation positions<a name="fig1419882412"></a>  
+![Searching for the optimal left and right truncation positions](./figures/clip_min_max_search.png "Searching for the optimal left and right truncation positions")
 
 If the optimal quantization result is not obtained, you can change the number of bins in the histogram (the smallest unit histogram bar in a histogram) and select a group of parameters with a smaller quantization error as the final quantization result. In the HFMG algorithm, the **num\_of\_bins** configuration parameter is used to adjust the number of bins in the histogram. For details about the parameter, see the configuration parameters of the **simple configuration file for post-training quantization \> HFMGQuantize**. Generally, a larger **num\_of\_bins** value means a stronger ability of the histogram to fit the original data distribution, which may yield a better quantization result, but the post-training quantization process also takes more time.
 
@@ -169,8 +170,8 @@ If the optimal quantization result is not obtained, you can change the number of
 
 The IFMR (Input Feature Map Reconstruction) algorithm determines the optimal quantization method through searching under a given data distribution. This algorithm is used in post-training quantization scenarios. Its quantization principle is shown in the following figure:
 
-**Figure 1**  IFMR data quantization algorithm<a name="fig11850413154412"></a>  
-![](./figures/ifmrquant.png "IFMR data quantization algorithm")
+**Figure 1** IFMR data quantization algorithm<a name="fig11850413154412"></a>  
+![IFMR data quantization algorithm](./figures/ifmrquant.png "IFMR data quantization algorithm")
 
 In the figure above, number \[1,3\] represents \[clip\_min\_start, clip\_min\_end\], 2 represents clip\_min, \[4,6\] represents \[clip\_max\_start, clip\_max\_end\], and 5 represents clip\_max.
 
@@ -226,8 +227,8 @@ The OFMR (Output FeatureMap Reconstruct) algorithm determines the optimal quanti
 2. Traverse all candidate quantization factors, infer the model, and obtain the quantized output.
 3. Compare the error between the quantized output and the original output, and select the quantization factor with the smallest error.
 
-**Figure 1**  OFMR algorithm principle<a name="fig1393075517419"></a>  
-![](./figures/ofmrquant.png "OFMR algorithm principle")
+**Figure 1** OFMR algorithm principle<a name="fig1393075517419"></a>  
+![OFMR algorithm principle](./figures/ofmrquant.png "OFMR algorithm principle")
 
 ### OmniQuant
 
@@ -241,11 +242,23 @@ SmoothQuant is a post-training quantization (PTQ) method that ensures both accur
 
 For detailed algorithm information, see [SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models](https://arxiv.org/abs/2211.10438).
 
+### AutoSmooth
+
+AutoSmooth is an automatic search-enhanced version of SmoothQuant: the smooth strength (`smooth_strength`) is no longer fixed by the user. Instead, through the layer-by-layer calibration API `sequential_calibrate`, a grid search (`grid_num` grid points) is performed for each block within the preset smooth strength range `smooth_range` to select the smooth strength and quantization parameters that minimize the mean squared error (MSE) between the quantized output and original output of the block, and these parameters are written back to the quantized calibration model.
+
+For detailed algorithm information, see [SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models](https://arxiv.org/abs/2211.10438).
+
 ### FlatQuant
 
 FlatQuant is a post-training quantization (PTQ) method for large models. Its core idea is to apply mathematically equivalent transformations to activations and weights through learnable affine transformations, making the activation distribution flatter and thereby reducing the difficulty of low-bit quantization. Specifically, FlatQuant introduces structured parameters such as learnable affine transformations, diagonal scaling, and Kronecker decomposition matrices. While preserving the computational equivalence of linear layers, it redistributes activations and weights along the hidden dimension so that outliers are flattened across more dimensions. In general, the sharper the activation distribution and the more concentrated the outliers, the more FlatQuant's structural transformation helps improve the quantized precision.
 
 For detailed algorithm information, see [FlatQuant: Flatness Matters for LLM Quantization](https://arxiv.org/abs/2410.09426).
+
+### LHT
+
+LHT (Learnable Hadamard Transform) is a Post-Training Quantization (PTQ) method for large models. Its core idea is to apply the same learnable orthogonal structural transformation (a Cayley-parameterized orthogonal matrix) to the activations and weights of linear layers, so that while maintaining mathematically equivalent linear layer computation, the concentrated outliers in the activation distribution are spread over more dimensions, thereby reducing the difficulty of low-bit quantization. Compared with a fixed random Hadamard transform, the learnable orthogonal matrix can be optimized based on the model and task data, which is expected to improve quantization precision.
+
+For detailed algorithm information, see [QuaRot](https://arxiv.org/abs/2404.00456) and [SpinQuant](https://arxiv.org/abs/2405.16406). Usage: enable it with `--algos learnable_had` (a structural algorithm; only one can be enabled for the same layer). The default transform matrix size is 128 (the side length of the square matrix, configurable via `--k_size`). The initial value of the transform matrix is a random orthogonal matrix, and it always stays on the orthogonal group during training. Currently, the `attn-linear` and `mlp` scenarios of Qwen3.5-9B have been verified, while `attn-cache` is not supported yet (an error is reported when constructing a model that uses `QuantizedMatmul`). For details, see [LLM Quantization Tool](./AMCT_Pytorch_LLM.md).
 
 ### ULQ Data Quantization Algorithm
 
@@ -297,7 +310,7 @@ Based on the target sparsity ratio specified by the user, the value density (spa
 The channel sparsity algorithm used by AMCT is BalancedL2Norm. This algorithm computes the L2 norm (the square root of the sum of squares of all elements) of each filter (output-dimension channel) of the weights, ranks the output channels by importance, and prunes the channels with lower importance. That is, channels with lower importance are sparsified first. The principle is shown in the following figure:
 
 **Figure 1** Channel sparsity algorithm principle<a name="fig856211635614"></a>  
-![](./figures/channel_sparsity_algorithm.png "Channel sparsity algorithm principle")
+![Channel sparsity algorithm principle](./figures/channel_sparsity_algorithm.png "Channel sparsity algorithm principle")
 
 In the sparsity configuration file, the BalancedL2Norm algorithm is controlled by the **BalancedL2NormFilterPruner** field (using the PyTorch framework as an example; for parameter explanation, see the [simple configuration file for quantization-aware training](./context/qat_config.md)).
 
@@ -331,4 +344,4 @@ Steps of quantization distillation:
 4. Complete the distillation of all modules to obtain a quantized model with better precision.
 
    **Figure 1**  Distillation diagram<a name="fig275521214542"></a>  
-   ![](./figures/distill_algorithm.png "Distillation diagram")
+   ![Distillation diagram](./figures/distill_algorithm.png "Distillation diagram")

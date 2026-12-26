@@ -1,6 +1,6 @@
 # auto\_channel\_prune\_search<a name="ZH-CN_TOPIC_0000002517188676"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:05:53.489Z pushedAt=2026-11-05T01:12:03.403Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:46:43.756Z pushedAt=2026-12-21T10:26:27.342Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 

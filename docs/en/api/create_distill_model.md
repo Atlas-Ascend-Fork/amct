@@ -1,6 +1,6 @@
 # create\_distill\_model<a name="ZH-CN_TOPIC_0000002517028774"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:18:03.681Z pushedAt=2026-11-05T01:12:03.409Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:50:51.610Z pushedAt=2026-12-21T10:26:27.350Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 

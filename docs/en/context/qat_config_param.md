@@ -1,6 +1,6 @@
 # Quantization-Aware Training Configuration Parameter Description<a name="ZH-CN_TOPIC_0000002517028796"></a>
 
-<!-- md-trans-meta sourceCommit=57c5f99db95a0bc1b70fa91a52c1a2c25d59ea20 translatedAt=2026-10-16T08:47:33.953Z pushedAt=2026-11-05T01:12:03.434Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:59:54.085Z pushedAt=2026-12-21T10:26:27.363Z nl=2 -->
 
 If the inference accuracy of the **config.json** quantization-aware training configuration file generated through the [create\_quant\_retrain\_config](../api/create_quant_retrain_config.md) API does not meet the requirements, see this section to continuously adjust the content in the **config.json** file until the accuracy meets the requirements. For a sample of part of the file content, see the calling example in the API (when modifying the JSON file, ensure that layer names are unique).
 

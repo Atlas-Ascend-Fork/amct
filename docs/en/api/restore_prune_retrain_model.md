@@ -1,6 +1,6 @@
 # restore\_prune\_retrain\_model<a name="ZH-CN_TOPIC_0000002548668541"></a>
 
-<!-- md-trans-meta sourceCommit=9d54d17e0942052193c827180dc43312c580acc7 translatedAt=2026-10-16T08:35:40.001Z pushedAt=2026-11-05T01:12:03.424Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:56:30.247Z pushedAt=2026-12-21T10:26:27.356Z nl=2 -->
 
 ## Supported Products<a name="section18210163319189"></a>
 

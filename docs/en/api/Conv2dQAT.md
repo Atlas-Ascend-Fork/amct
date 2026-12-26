@@ -1,6 +1,6 @@
 # Conv2dQAT<a name="ZH-CN_TOPIC_0000002548788615"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:10:08.319Z pushedAt=2026-11-05T01:12:03.404Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:47:37.598Z pushedAt=2026-12-21T10:26:27.344Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 
@@ -164,7 +164,7 @@ Constructs the QAT operator of Conv2d.
 ## Return Value<a name="zh-cn_topic_0240188739_zh-cn_topic_0122830089_section293415513458"></a>
 
 - Direct construction: Returns the constructed QAT single-operator instance.
-- Native-based operator construction: Returns the QAT single operator converted from **torch.nn.Module**.
+- Native-based operator construction: QAT single operator converted from **torch.nn.Module**.
 
 ## Example<a name="zh-cn_topic_0240188739_section64231658994"></a>
 

@@ -1,6 +1,6 @@
 # create\_compressed\_retrain\_model<a name="ZH-CN_TOPIC_0000002517188752"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:15:31.350Z pushedAt=2026-11-05T01:12:03.407Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:50:02.684Z pushedAt=2026-12-21T10:26:27.351Z nl=2 -->
 
 ## Supported Products<a name="section197451857688"></a>
 

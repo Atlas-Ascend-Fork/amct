@@ -1,6 +1,6 @@
 # auto\_decomposition<a name="ZH-CN_TOPIC_0000002548788637"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:09:22.714Z pushedAt=2026-11-05T01:12:03.403Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:46:52.133Z pushedAt=2026-12-21T10:49:20.770Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 
@@ -46,14 +46,14 @@ model, changes = auto_decomposition(model, decompose_info_path=None)
 
 ## Return Value<a name="zh-cn_topic_0240188739_zh-cn_topic_0122830089_section293415513458"></a>
 
-- The model object after tensor decomposition, of the type **torch.nn.Module**.
-- A dictionary composed of the corresponding layer names before and after tensor decomposition, of the type **dict**, in the form of \{'conv1': \['conv1.0', 'conv1.1'\], 'conv2': \['conv2.0', 'conv2.1'\], ...\}.
+- The model object after tensor decomposition, of type **torch.nn.Module**.
+- Dictionary composed of the corresponding layer names before and after tensor decomposition, of type **dict**, in the form of \{'conv1': \['conv1.0', 'conv1.1'\], 'conv2': \['conv2.0', 'conv2.1'\], ...\}.
 
 ## Constraints<a name="zh-cn_topic_0240188739_section1443392021419"></a>
 
-- The model input by the user must be an object of the **torch.nn.Module** type.
+- The user input model must be an object of the **torch.nn.Module** type.
 - This function only decomposes convolutions built through **torch.nn.Conv2d\(\)**.
-- When the user calls this API, the function automatically decomposes convolutional layers that meet the decomposition conditions. For constraints, see [Decomposition Constraints](../../README.md).
+- When the user calls this API, the function automatically decomposes convolutional layers that meet the decomposition conditions. For constraints, see [Decomposition Constraints](../../README_en.md).
 
 ## Example<a name="section179052217494"></a>
 
@@ -69,5 +69,5 @@ net, changes = auto_decomposition(                             # Perform tensor 
 
 > [!NOTE] Note
 >
->1. When model training is involved, this API must be called before the model parameters are passed to the optimizer. If **torch.nn.parallel.DistributedDataParallel** \(DDP\) is used, this API must also be called before the model is passed to DDP.
->2. This API modifies the passed-in model object in place. That is, after decomposition, the model object passed in by the user is changed (exception: if the passed-in model is a **torch.nn.Conv2d** object, this API does not modify it; if decomposition occurs, the returned model is a newly constructed **torch.nn.Module** object).
+>1. When model training is involved, this API must be called before the model parameters are passed to the optimizer; if **torch.nn.parallel.DistributedDataParallel** \(DDP\) is used, this API must also be called before the model is passed to DDP.
+>2. This API modifies the input model object in place, that is, after decomposition the model object passed by the user is changed (exception: if the input model is a **torch.nn.Conv2d** object, this API does not modify it in this case; if decomposition occurs, the returned model is a newly constructed **torch.nn.Module** object).

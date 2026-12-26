@@ -1,6 +1,6 @@
 # save\_quant\_retrain\_model<a name="ZH-CN_TOPIC_0000002548788575"></a>
 
-<!-- md-trans-meta sourceCommit=9d54d17e0942052193c827180dc43312c580acc7 translatedAt=2026-10-16T08:40:17.490Z pushedAt=2026-11-05T01:12:03.430Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:58:12.810Z pushedAt=2026-12-21T10:26:27.360Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 

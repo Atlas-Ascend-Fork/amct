@@ -1,6 +1,6 @@
 # Simple Configuration File for KV Cache Quantization<a name="ZH-CN_TOPIC_0000002517028718"></a>
 
-<!-- md-trans-meta sourceCommit=57c5f99db95a0bc1b70fa91a52c1a2c25d59ea20 translatedAt=2026-10-16T08:43:29.118Z pushedAt=2026-11-05T01:12:03.432Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:59:25.548Z pushedAt=2026-12-21T10:26:27.362Z nl=2 -->
 
 The following table describes parameters in the **quant\_calibration\_config\_pytorch.proto** file. The file is located in the ***AMCT installation directory*/amct_pytorch/proto/**.
 
@@ -173,7 +173,7 @@ The following table describes parameters in the **quant\_calibration\_config\_py
 </tbody>
 </table>
 
-The following is an example of the **kv-cache quantization simple configuration file** *quant*.cfg constructed based on this file:
+The following is a **simple configuration file (_quant_.cfg) for kv-cache quantization**, which is constructed based on this file:
 
 ```
 kv_cache_quant_config {

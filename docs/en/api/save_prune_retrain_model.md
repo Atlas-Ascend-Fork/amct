@@ -1,6 +1,6 @@
 # save\_prune\_retrain\_model<a name="ZH-CN_TOPIC_0000002548788567"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:39:14.246Z pushedAt=2026-11-05T01:12:03.428Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:58:00.397Z pushedAt=2026-12-21T10:26:27.359Z nl=2 -->
 
 ## Supported Products<a name="section18210163319189"></a>
 
@@ -114,8 +114,8 @@ amct.save_prune_retrain_model(
 
 Description of files written to disk:
 
-- Accuracy simulation model file: an ONNX-format model file whose name contains **fake\_quant**. It can be used for accuracy simulation in the ONNX Runtime environment.
-- Deployment model file: an ONNX-format model file whose name contains deploy. After conversion by the ATC tool, it can be deployed to an AI processor.
+- Accuracy simulation model file: An ONNX-format model file whose name contains **fake\_quant**. It can be used for accuracy simulation in the ONNX Runtime environment.
+- Deployment model file: An ONNX-format model file whose name contains **deploy**. After conversion by the ATC tool, it can be deployed to the AI processor.
 - (Optional) external data file. The sparsity feature does not distinguish between \*deploy.external and \*fakequant.external files:
 
     This type of file is generated only when the size of the saved accuracy simulation model and deployment model files \>= 2 GB. It is generated in the same directory as the compressed \*.onnx file and is used to store the data in tensors. Each tensor's data is saved in a separate file, and the file name is the same as the tensor name, for example, **conv\_1.weight**.

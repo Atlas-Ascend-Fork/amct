@@ -1,6 +1,6 @@
 # ConvTranspose2dQAT<a name="ZH-CN_TOPIC_0000002548788613"></a>
 
-<!-- md-trans-meta sourceCommit=4a47814eed18048e444f9a2acc42d9864ddc477f translatedAt=2026-10-16T08:13:59.815Z pushedAt=2026-11-05T01:12:03.407Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:49:27.498Z pushedAt=2026-12-21T10:26:27.348Z nl=2 -->
 
 ## Supported Products<a name="section185612964420"></a>
 
@@ -24,7 +24,7 @@ Constructs the QAT operator for ConvTranspose2d.
     qat = amct_pytorch.nn.module.quantization.conv_transpose_2d.ConvTranspose2dQAT(in_channels, out_channels, kernel_size, stride, padding, dilation, groups, bias, padding_mode, device, dtype, config)
     ```
 
-- Native-based operator construction API:
+- Native operator-based construction API:
 
     ```python
     qat = amct_pytorch.nn.module.quantization.conv_transpose_2d.ConvTranspose2dQAT.from_float(mod, config)
@@ -164,7 +164,7 @@ Constructs the QAT operator for ConvTranspose2d.
 ## Return Value<a name="zh-cn_topic_0240188739_zh-cn_topic_0122830089_section293415513458"></a>
 
 - Direct construction: Returns the constructed QAT single-operator instance.
-- Native-based operator construction: QAT single operator converted from **torch.nn.Module**.
+- Construction based on native operators: QAT single operator converted from **torch.nn.Module**.
 
 ## Example<a name="zh-cn_topic_0240188739_section64231658994"></a>
 
@@ -178,7 +178,7 @@ Constructs the QAT operator for ConvTranspose2d.
                        padding_mode='zeros', device=None, dtype=None, config=None)
     ```
 
-- Native-based operator construction:
+- Construction based on native operators:
 
     ```python
     import torch

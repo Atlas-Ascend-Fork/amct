@@ -1,8 +1,8 @@
 # Simple Configuration File for Distillation<a name="ZH-CN_TOPIC_0000002517188630"></a>
 
-<!-- md-trans-meta sourceCommit=57c5f99db95a0bc1b70fa91a52c1a2c25d59ea20 translatedAt=2026-10-16T08:42:33.295Z pushedAt=2026-11-05T01:12:03.431Z nl=2 -->
+<!-- md-trans-meta sourceCommit=3c3a5e8502671f783f49469aeb20515514259d3e translatedAt=2026-12-08T02:59:11.472Z pushedAt=2026-12-21T10:26:27.361Z nl=2 -->
 
-[Table 1](#zh-cn_topic_0240188735_table1225503375617) describes the parameters in **distill\_config\_pytorch.proto**. The directory where this file is located is: ****AMCT installation directory**/amct\_pytorch/proto/distill\_config\_pytorch.proto**.
+[Table 1](#zh-cn_topic_0240188735_table1225503375617) describes the parameters in **distill\_config\_pytorch.proto**. The directory where this file is located is: **_AMCT installation directory_/amct\_pytorch/proto/distill\_config\_pytorch.proto**.
 
 **Table 1**  Parameters in distill\_config\_pytorch.proto
 
