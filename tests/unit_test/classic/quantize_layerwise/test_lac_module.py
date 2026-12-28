@@ -23,10 +23,25 @@ import torch.nn.functional as F
 
 from amct_pytorch.algorithms import AlgorithmRegistry
 from amct_pytorch.classic.quant_result import is_quant_result_supported
-from amct_pytorch.classic.quantize_op.generic_linear_module import GenericLinearQuant
+from amct_pytorch.classic.quantize_op.generic_linear_module import (
+    GenericLinearQuant,
+)
 from amct_pytorch.common.utils.activation_clip import apply_activation_clip
 from amct_pytorch.common.utils.quant_util import quant_dequant_weight
 from amct_pytorch.quantization.dtypes.int_impl import dynamic_per_token_quant
+
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _layerwise_algo_registry():
+    from amct_pytorch.classic.quantize_layerwise.algorithms.bridge import (
+        layerwise_algorithm_registry,
+    )
+
+    with layerwise_algorithm_registry():
+        yield
 
 
 def _config(strategy='tensor', dynamic=None, symmetric=True, is_per_tensor=False):
@@ -307,6 +322,9 @@ def test_deploy_linear_without_lac_state_leaves_the_activation_untouched(monkeyp
 def test_reloaded_lac_matches_training_forward_with_channel_token_recipe():
     from types import SimpleNamespace
 
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
     from amct_pytorch.classic.quantize_layerwise.compose import (
         TrainedAlgorithms,
         compose_gradient_export,
@@ -337,9 +355,12 @@ def test_reloaded_lac_matches_training_forward_with_channel_token_recipe():
         name='q_proj',
         activation=activation,
     )
-    quant_linear.algo_context.quant_config = config
+    context = WeightAlgoContext(
+        ori_module=linear, layer_name='q_proj', quant_config=config
+    )
+    quant_linear.algo_context = context
     lac = activation.algorithms['lac']
-    lac.context = quant_linear.algo_context
+    lac.context = context
 
     inputs = torch.randn(2, 32, dtype=torch.float32)
     trained_output = quant_linear(inputs)

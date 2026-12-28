@@ -38,16 +38,34 @@ def build_capture_block(adapter, layer_idx):
     return adapter._dispatch_block(adapter._build_block_for_forward(layer_idx)).eval()
 
 
+def _accepts_use_quant_block(builder):
+    """Whether ``builder`` declares the ``use_quant_block`` keyword."""
+    try:
+        parameters = inspect.signature(builder).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == 'use_quant_block'
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
 def build_solve_block(adapter, layer_idx):
     """Build the quant block layer ``layer_idx`` is solved on."""
+    from amct_pytorch.classic.quantize_layerwise.algorithms.bridge import (
+        layerwise_algorithm_registry,
+    )
+
     builder = getattr(adapter, '_build_block_for_forward', None)
-    if callable(builder):
-        try:
-            block = builder(layer_idx, use_quant_block=True)
-        except TypeError:
-            block = builder(layer_idx)
-    else:
-        block = adapter.build_quant_block(layer_idx)
+    with layerwise_algorithm_registry():
+        if callable(builder):
+            if _accepts_use_quant_block(builder):
+                block = builder(layer_idx, use_quant_block=True)
+            else:
+                block = builder(layer_idx)
+        else:
+            block = adapter.build_quant_block(layer_idx)
     return adapter._dispatch_block(block).eval()
 
 

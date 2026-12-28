@@ -21,7 +21,12 @@ from types import SimpleNamespace
 import torch
 
 from amct_pytorch.algorithms import AlgorithmRegistry
-from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+from amct_pytorch.common.utils.model_util import (
+    resolve_model_dtype as _resolve_model_dtype,
+)
+from amct_pytorch.classic.quantize_layerwise.algorithms import (
+    LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+)
 from amct_pytorch.common.config.fields import QuantConfig
 from amct_pytorch.common.utils.vars import ALGORITHM_SUPPORTED_QUANT_TYPE_COMB
 from amct_pytorch.quantization.bit_policy import BitPolicy
@@ -52,6 +57,8 @@ _QUANT_DTYPE_MAP = {
 # canonical names (the same ones ``LayerwiseConfig`` exposes); the classic
 # spellings ``num_calibration_samples`` and ``max_seq_length`` are kept as
 # explicit compatibility aliases and mapped once at the parse boundary.
+_PIPELINES = ('full', 'layerwise')
+
 _ALLOWED_KEYS = frozenset(
     {
         'pipeline',
@@ -132,39 +139,10 @@ _FIXED_ADAPTER_ARGS = {
 
 def resolve_model_dtype(model_config, *, allow_float32=False):
     """Source dtype the checkpoint declares; reject unsupported declarations."""
-    if model_config is None:
-        return torch.bfloat16
-    if not isinstance(model_config, dict):
-        raise LayerwiseConfigError(
-            'model_config must be a dict or None, got {}.'.format(
-                type(model_config).__name__
-            )
-        )
-    raw = model_config.get('torch_dtype') or model_config.get('dtype')
-    if raw is None:
-        raise LayerwiseConfigError(
-            "the checkpoint config.json declares neither 'torch_dtype' nor "
-            "'dtype'; layerwise quantization cannot infer the source dtype."
-        )
-    if isinstance(raw, torch.dtype):
-        if raw in (torch.bfloat16, torch.float16) or (
-            allow_float32 and raw == torch.float32
-        ):
-            return raw
-    if isinstance(raw, str):
-        name = raw.strip().lower()
-        if name in ('bfloat16', 'bf16'):
-            return torch.bfloat16
-        if name in ('float16', 'fp16'):
-            return torch.float16
-        if allow_float32 and name in ('float32', 'fp32'):
-            return torch.float32
-    raise LayerwiseConfigError(
-        "the checkpoint config.json declares torch_dtype {!r}; layerwise "
-        'quantization supports only bfloat16 and float16 source checkpoints.'.format(
-            raw
-        )
-    )
+    try:
+        return _resolve_model_dtype(model_config, allow_float32=allow_float32)
+    except ValueError as error:
+        raise LayerwiseConfigError(str(error)) from None
 
 
 def _resolve_training(config):
@@ -527,14 +505,12 @@ class LayerwiseConfig:
         return self.algorithm_names[0] if self.algorithm_names else None
 
     @property
-    def source_algorithms(self):
-        """All algorithm names in recipe order (one or many)."""
-        return list(self.algorithm_names)
-
-    @property
     def solver_kind(self):
         """The ``SOLVER_REGISTRY`` entry that drives this recipe."""
-        from amct_pytorch.algorithms.quant import register_algorithms, requires_training
+        from amct_pytorch.classic.quantize_layerwise.algorithms import (
+            register_algorithms,
+            requires_training,
+        )
 
         if not self.algorithm_names:
             return 'calibrate'
@@ -595,12 +571,7 @@ class LayerwiseConfig:
             raise TypeError(
                 'layerwise config must be a dict, got {}.'.format(type(config).__name__)
             )
-        from amct_pytorch.common.config.parser import (
-            find_unknown_config_keys,
-            resolve_pipeline,
-        )
-
-        unknown = find_unknown_config_keys(config, _ALLOWED_KEYS)
+        unknown = sorted(set(config) - set(_ALLOWED_KEYS))
         if unknown:
             raise LayerwiseConfigError(
                 'layerwise config does not support {} field(s): {}; supported '
@@ -613,11 +584,14 @@ class LayerwiseConfig:
         requested_pipeline = config.get('pipeline')
         if requested_pipeline is None:
             pipeline = 'layerwise'
+        elif requested_pipeline not in _PIPELINES:
+            raise LayerwiseConfigError(
+                "config.pipeline must be one of {}, got {!r}.".format(
+                    ', '.join(repr(name) for name in _PIPELINES), requested_pipeline
+                )
+            )
         else:
-            try:
-                pipeline = resolve_pipeline(None, config)
-            except ValueError as error:
-                raise LayerwiseConfigError(str(error)) from None
+            pipeline = requested_pipeline
         if pipeline != 'layerwise':
             raise LayerwiseConfigError(
                 "config.pipeline must be 'layerwise' for layerwise quantization, "
@@ -652,6 +626,7 @@ class LayerwiseConfig:
                 'quant_cfg.inputs must enable activation quantization.'
             )
         algorithm_names = cls._resolve_algorithm_names(parsed)
+        cls._default_gradient_skip_layers(config, parsed, algorithm_names)
         cls._validate_parser_rules(parsed, algorithm_names)
         cls._validate_against_source_dtype(parsed, model_config)
         cls._validate_gradient_recipe(parsed, algorithm_names)
@@ -831,6 +806,27 @@ class LayerwiseConfig:
                 )
 
     @staticmethod
+    def _default_gradient_skip_layers(config, parsed, algorithm_names):
+        """Default gradient recipes to leaving ``lm_head`` in float."""
+        from amct_pytorch.common.config.fields import SkipLayersField
+
+        from amct_pytorch.classic.quantize_layerwise.algorithms import (
+            register_algorithms,
+            requires_training,
+        )
+
+        if 'skip_layers' in config:
+            return
+        register_algorithms()
+        if not any(requires_training(name) for name in algorithm_names):
+            return
+        layers = set(parsed.skip_layers.skip_layers)
+        if 'lm_head' in layers:
+            return
+        layers.add('lm_head')
+        parsed.skip_layers = SkipLayersField(layers)
+
+    @staticmethod
     def _validate_gradient_recipe(parsed, algorithm_names):
         """Reject gradient recipes the training quantizers cannot honour.
 
@@ -840,7 +836,7 @@ class LayerwiseConfig:
         group or asymmetric weight grid or static activation grid would train
         and deploy on different grids.
         """
-        from amct_pytorch.algorithms.quant import (
+        from amct_pytorch.classic.quantize_layerwise.algorithms import (
             register_algorithms,
             requires_training,
         )
@@ -980,7 +976,7 @@ class LayerwiseConfig:
     @staticmethod
     def _resolve_algorithm_names(parsed):
         """Return the classic algorithm names, validating the recipe supports them."""
-        from amct_pytorch.algorithms.quant import (
+        from amct_pytorch.classic.quantize_layerwise.algorithms import (
             classic_algorithm_name,
             register_algorithms,
         )
@@ -1037,12 +1033,14 @@ class LayerwiseConfig:
     @staticmethod
     def _resolve_multiple_algorithm_names(parsed, names):
         """Validate a recipe naming more than one algorithm."""
-        from amct_pytorch.algorithms.quant import (
+        from amct_pytorch.classic.quantize_layerwise.algorithms import (
             classic_algorithm_name,
             register_algorithms,
             requires_training,
         )
-        from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+        from amct_pytorch.classic.quantize_layerwise.algorithms import (
+            LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+        )
 
         register_algorithms()
         gradient = []

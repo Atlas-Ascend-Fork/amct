@@ -21,6 +21,9 @@ import pytest
 import torch
 import torch.nn as nn
 
+from amct_pytorch.classic.quantize_layerwise.calibration_solver import (
+    CalibrationSolver,
+)
 from amct_pytorch.common.optimization import SOLVER_REGISTRY, register_solvers
 
 register_solvers()
@@ -49,11 +52,11 @@ class _Recorder(nn.Module):
 
 def _solver(module):
     args = SimpleNamespace(device='cpu', quant_target=[], batch_num=3)
-    return SOLVER_REGISTRY.get('calibrate')(args, 0, module, max_iters=3)
+    return CalibrationSolver(args, 0, module, max_iters=3)
 
 
-def test_calibration_solver_is_registered():
-    assert 'calibrate' in SOLVER_REGISTRY.list_all()
+def test_calibration_solver_is_private_and_not_registered_globally():
+    assert 'calibrate' not in SOLVER_REGISTRY.list_all()
 
 
 def test_solver_feeds_every_batch_in_order():

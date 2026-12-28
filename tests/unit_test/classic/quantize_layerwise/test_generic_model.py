@@ -23,13 +23,13 @@ import pytest
 import torch
 from torch import nn
 
-from amct_pytorch.common.models.llm.generic.block_spec import (
+from amct_pytorch.classic.quantize_layerwise.llm.generic.block_spec import (
     DEFAULT_LAYER_PREFIX,
     BlockSpec,
     BlockSpecError,
     parse_block_spec,
 )
-from amct_pytorch.common.models.llm.generic.generic_model import (
+from amct_pytorch.classic.quantize_layerwise.llm.generic.generic_model import (
     GenericModel,
     load_decoder_class,
 )
@@ -359,7 +359,7 @@ def test_the_module_prefix_follows_the_built_model_not_the_checkpoint(tiny_llama
 
 
 def test_a_declaration_missing_the_built_decoder_class_is_refused(tiny_llama):
-    from amct_pytorch.common.models.llm.generic.generic_model import (
+    from amct_pytorch.classic.quantize_layerwise.llm.generic.generic_model import (
         load_decoder_class,
     )
 

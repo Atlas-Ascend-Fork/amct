@@ -21,9 +21,11 @@ import pytest
 import torch
 from torch import nn
 
-from amct_pytorch.algorithms.quant import register_algorithms
-from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
+from amct_pytorch.classic.quantize_layerwise.algorithms.base import WeightAlgoContext
+from amct_pytorch.classic.quantize_layerwise.algorithms import (
+    LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+)
 from amct_pytorch.classic.quantize_op.gptq_module import GPTQuant
 from amct_pytorch.classic.quantize_op.linear_awq_module import LinearAWQuant
 from amct_pytorch.classic.quantize_op.minmax_module import MinMaxQuant

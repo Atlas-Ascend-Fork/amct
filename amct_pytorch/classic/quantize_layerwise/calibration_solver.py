@@ -17,14 +17,9 @@
 
 import torch
 
-from amct_pytorch.common.optimization import SOLVER_REGISTRY
 from amct_pytorch.common.optimization.base_solver import BaseSolver
 
 
-@SOLVER_REGISTRY.register(
-    name="calibrate",
-    description="Forward-only calibration solver for statistics-based algorithms",
-)
 class CalibrationSolver(BaseSolver):
     """Feed calibration data through a module; collect what it exports."""
 

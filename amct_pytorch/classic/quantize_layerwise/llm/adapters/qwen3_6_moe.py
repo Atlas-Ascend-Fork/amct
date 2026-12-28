@@ -15,21 +15,10 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-
-from amct_pytorch.common.models.llm.generic.block_spec import (
-    BlockSpec,
-    BlockSpecError,
-    parse_block_spec,
-)
-from amct_pytorch.common.models.llm.generic.generic_model import (
-    GenericModel,
-    load_decoder_class,
+from amct_pytorch.classic.quantize_layerwise.llm.adapters.qwen3_5_moe import (
+    LayerwiseQwen35Moe,
 )
 
-__all__ = [
-    'BlockSpec',
-    'BlockSpecError',
-    'GenericModel',
-    'load_decoder_class',
-    'parse_block_spec',
-]
+
+class LayerwiseQwen36Moe(LayerwiseQwen35Moe):
+    pass

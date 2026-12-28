@@ -16,7 +16,7 @@
 # ----------------------------------------------------------------------------
 import torch
 
-from amct_pytorch.algorithms.quant.base import QuantAlgorithmBase
+from amct_pytorch.classic.quantize_layerwise.algorithms.base import QuantAlgorithmBase
 from amct_pytorch.quantization.dtypes import DTYPE_REGISTRY
 
 

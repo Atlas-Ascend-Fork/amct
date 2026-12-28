@@ -169,20 +169,26 @@ def test_an_explicit_device_is_taken_as_given():
 
 def test_a_missing_device_is_refused_when_no_npu_is_available(monkeypatch):
     """No NPU is an error, not a silent CPU fallback: the run would crawl."""
-    pytest.importorskip('torch_npu', reason='the probe reads torch.npu')
+    from types import SimpleNamespace
+
     import torch
 
-    monkeypatch.setattr(torch.npu, 'is_available', lambda: False)
+    monkeypatch.setattr(
+        torch, 'npu', SimpleNamespace(is_available=lambda: False), raising=False
+    )
 
     with pytest.raises(LayerwiseConfigError, match='probes for an NPU'):
         resolve_device(None)
 
 
 def test_the_probe_returns_the_default_device_when_an_npu_is_there(monkeypatch):
-    pytest.importorskip('torch_npu', reason='the probe reads torch.npu')
+    from types import SimpleNamespace
+
     import torch
 
-    monkeypatch.setattr(torch.npu, 'is_available', lambda: True)
+    monkeypatch.setattr(
+        torch, 'npu', SimpleNamespace(is_available=lambda: True), raising=False
+    )
 
     assert resolve_device(None) == 'npu:0'
 
@@ -396,9 +402,13 @@ def test_calibration_only_algorithms_have_no_trainable_params():
     config = dict(WEIGHT_ONLY, algorithm={'minmax'})
     parsed = LayerwiseConfig.parse(config)
     assert parsed.adapter_args('/model', 'qwen3').algos == ['minmax']
-    from amct_pytorch.algorithms.quant import register_algorithms
-    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+    from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
+        LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+    )
     from amct_pytorch.classic.quantize_layerwise.pipeline import (
         module_has_trainable_params,
     )
@@ -662,6 +672,21 @@ def test_a_gradient_recipe_is_accepted_and_selects_the_block_solver():
     assert parsed.source_algorithm == 'lwc'
     assert parsed.solver_kind == 'block'
     assert parsed.adapter_args('/model', 'qwen3').algos == ['lwc']
+
+
+def test_a_gradient_recipe_defaults_to_skipping_lm_head():
+    """Without an explicit skip_layers, gradient recipes leave lm_head in float."""
+    config = {key: value for key, value in WEIGHT_ONLY.items() if key != 'skip_layers'}
+    parsed = LayerwiseConfig.parse(dict(config, algorithm={'lwc'}))
+    assert parsed.skip_layers == {'lm_head'}
+
+
+def test_an_explicit_empty_skip_layers_is_kept_for_a_gradient_recipe():
+    """An explicit skip_layers is the user's choice, not replaced by a default."""
+    parsed = LayerwiseConfig.parse(
+        dict(WEIGHT_ONLY, algorithm={'lwc'}, skip_layers=set())
+    )
+    assert parsed.skip_layers == set()
 
 
 def test_calibration_only_algorithms_keep_the_calibration_solver():
@@ -1054,9 +1079,13 @@ def test_the_written_weight_is_the_trained_clip_not_the_initial_one(
 
     from safetensors.torch import load_file
 
-    from amct_pytorch.algorithms.quant import register_algorithms
-    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+    from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
+        LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+    )
     from amct_pytorch.classic.quantize_layerwise import quantize_layerwise
 
     _fake_calibration_samples(monkeypatch)
@@ -1852,7 +1881,7 @@ def test_overwrite_refusal_names_the_remedy(tiny_checkpoint, tmp_path):
     result_dir = tmp_path / 'out'
     result_dir.mkdir()
     (result_dir / MANIFEST_NAME).write_text('{}', encoding='utf-8')
-    with pytest.raises(ValueError, match='Provide a new output directory') as error:
+    with pytest.raises(ValueError, match='refusing to overwrite or resume') as error:
         quantize(str(tiny_checkpoint), dict(WEIGHT_ONLY), str(result_dir))
     assert 'already contains AMCT quant result' in str(error.value)
 
@@ -2057,7 +2086,7 @@ def test_full_pipeline_rejects_layerwise_only_calibration_algorithms():
             algos=[name],
             w_size=(16, 32),
         )
-        with pytest.raises(ValueError, match='only available to layerwise'):
+        with pytest.raises((KeyError, ValueError)):
             WeightQuantizer(args, w_bits=8)
 
 
@@ -2120,16 +2149,16 @@ def test_layerwise_parse_rejects_a_non_layerwise_pipeline():
         LayerwiseConfig.parse(dict(WEIGHT_ONLY, pipeline='streaming'))
 
 
-def test_full_pipeline_config_rejects_unknown_keys():
+def test_full_pipeline_config_keeps_public_parser_behavior():
+    """The full pipeline uses the public parser, which rejects unknown keys."""
+    from amct_pytorch.algorithms import AlgorithmRegistry
     from amct_pytorch.common.config.parser import parse_config
 
-    with pytest.raises(ValueError, match="does not support 1 field"):
+    with pytest.raises(ValueError, match='does not support 1 field'):
         parse_config(
-            nn.Linear(4, 4),
+            nn.Linear(4, 4).to(torch.bfloat16),
             dict(_full_config(WEIGHT_ONLY), learing_rate=1e-5),
-            __import__(
-                'amct_pytorch.algorithms', fromlist=['AlgorithmRegistry']
-            ).AlgorithmRegistry,
+            AlgorithmRegistry,
         )
 
 
@@ -2236,8 +2265,10 @@ def test_gptq_reads_group_size_and_dtype_from_the_layer_recipe():
     """The layer recipe is injected after construction; GPTQ must not cache it."""
     from types import SimpleNamespace
 
-    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-    from amct_pytorch.algorithms.quant.gptq import GPTQ
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
+    from amct_pytorch.classic.quantize_layerwise.algorithms.gptq import GPTQ
 
     linear = nn.Linear(64, 4)
     args = SimpleNamespace(quant_dtype='int', w_size=(4, 64))

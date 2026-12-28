@@ -207,8 +207,8 @@ def test_quantize_treats_a_model_path_as_layerwise(tmp_path, monkeypatch):
     """A str is a checkpoint path, and that pipeline's output is its artifact."""
     monkeypatch.setattr(
         QUANTIZE_MODULE,
-        '_quantize_layerwise_entry',
-        lambda model, config, directory: ('layerwise', directory),
+        '_dispatch_pipeline_handler',
+        lambda name, model, config, directory: (name, directory),
     )
 
     pipeline, directory = quantize(
@@ -219,6 +219,43 @@ def test_quantize_treats_a_model_path_as_layerwise(tmp_path, monkeypatch):
 
     assert pipeline == 'layerwise'
     assert directory == str(tmp_path / 'result')
+
+
+def test_a_missing_pipeline_handler_does_not_fall_back_to_full(monkeypatch):
+    """A str path defaults to layerwise; a missing handler must fail loudly."""
+    from amct_pytorch.classic.quantize import _PIPELINE_HANDLERS
+
+    monkeypatch.delitem(_PIPELINE_HANDLERS, 'layerwise')
+    with pytest.raises(
+        RuntimeError, match="no handler is registered for pipeline 'layerwise'"
+    ):
+        quantize('/model', {})
+
+
+def test_a_registered_pipeline_is_accepted_and_dispatched(monkeypatch):
+    """A registered handler is a valid pipeline name, not a full fallback."""
+    from amct_pytorch.classic.quantize import (
+        _PIPELINE_HANDLERS,
+        _register_quantize_pipeline,
+        _resolve_pipeline,
+    )
+
+    calls = []
+
+    def handler(model, config, directory):
+        calls.append((model, config, directory))
+        return 'handled'
+
+    monkeypatch.setitem(_PIPELINE_HANDLERS, 'streaming', handler)
+    assert _resolve_pipeline('/model', {'pipeline': 'streaming'}) == 'streaming'
+    assert quantize('/model', {'pipeline': 'streaming'}) == 'handled'
+    assert calls == [('/model', {'pipeline': 'streaming'}, None)]
+
+    _register_quantize_pipeline('custom', lambda model, config, directory: None)
+    try:
+        assert _resolve_pipeline('/model', {'pipeline': 'custom'}) == 'custom'
+    finally:
+        _PIPELINE_HANDLERS.pop('custom', None)
 
 
 def test_quantize_rejects_non_dict_config():

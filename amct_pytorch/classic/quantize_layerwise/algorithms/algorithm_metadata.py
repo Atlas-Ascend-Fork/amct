@@ -15,7 +15,9 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+from amct_pytorch.classic.quantize_layerwise.algorithms.registry import (
+    LAYERWISE_ALGO_REGISTRY,
+)
 
 __all__ = [
     'classic_algorithm_name',
@@ -26,7 +28,7 @@ __all__ = [
 
 def classic_algorithm_name(name):
     """Return the classic-registry name ``name`` reloads as."""
-    item = ALGO_REGISTRY.get_item(name)
+    item = LAYERWISE_ALGO_REGISTRY.get_item(name)
     classic = item.metadata.get('classic_algorithm', name)
     if not isinstance(classic, str) or not classic:
         raise ValueError(
@@ -46,7 +48,7 @@ def requires_activations(name):
     what a weight-only algorithm needs, whereas skipping it would silently
     under-calibrate an algorithm that does.
     """
-    item = ALGO_REGISTRY.get_item(name)
+    item = LAYERWISE_ALGO_REGISTRY.get_item(name)
     return bool(item.metadata.get('requires_activations', True))
 
 
@@ -60,14 +62,14 @@ def requires_training(name):
     defaults to ``False``: a calibration algorithm is forward-only unless it
     says otherwise.
     """
-    item = ALGO_REGISTRY.get_item(name)
+    item = LAYERWISE_ALGO_REGISTRY.get_item(name)
     return bool(item.metadata.get('requires_training', False))
 
 
 def resolvable_artifact_algorithms():
     """Return the classic algorithm names this pipeline can store, sorted."""
     names = set()
-    for name, item in ALGO_REGISTRY.items().items():
+    for name, item in LAYERWISE_ALGO_REGISTRY.items().items():
         if item.metadata.get('classic_algorithm'):
             names.add(classic_algorithm_name(name))
     return sorted(names)

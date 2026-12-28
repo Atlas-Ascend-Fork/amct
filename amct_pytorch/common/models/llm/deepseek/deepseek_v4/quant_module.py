@@ -338,14 +338,7 @@ class QuantV4Attention(nn.Module):
             self.wo_a = module.wo_a
             self.quant_args.w_size = module.wo_a.weight.data.shape
             self.wo_a_name = "wo_a"
-            if getattr(quant_args, "layerwise", False):
-                # wo_a is filtered out of the layerwise plan and never exported;
-                # avoid accumulating an unused Hessian for it.
-                self.wo_a_weight_quantizer = None
-            else:
-                self.wo_a_weight_quantizer = WeightQuantizer(
-                    self.quant_args, w_bits=wo_a.w
-                )
+            self.wo_a_weight_quantizer = WeightQuantizer(self.quant_args, w_bits=wo_a.w)
         else:
             self.inp_afq = nn.Identity()
             self.wq_b_afq = nn.Identity()

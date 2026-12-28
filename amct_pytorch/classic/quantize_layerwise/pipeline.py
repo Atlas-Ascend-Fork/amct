@@ -393,10 +393,17 @@ def solve_unit(
     source_type='Linear',
 ):
     """Solve one artifact unit through its ``ALGO_REGISTRY`` algorithm."""
-    from amct_pytorch.algorithms.quant import register_algorithms
-    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
-    from amct_pytorch.common.optimization import SOLVER_REGISTRY, register_solvers
+    from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
+        LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+    )
+    from amct_pytorch.classic.quantize_layerwise.calibration_solver import (
+        CalibrationSolver,
+    )
+    from amct_pytorch.common.optimization import register_solvers
 
     register_algorithms()
     if args is None:
@@ -428,23 +435,14 @@ def solve_unit(
         # Same rule as mainline block_calibrator: trainable parameters mean the
         # gradient solver owns the unit; none means forward-only calibration.
         solver_name = 'block' if module_has_trainable_params(algorithm) else 'calibrate'
-        register_solvers()
-        if not SOLVER_REGISTRY.has(solver_name):
-            raise ValueError(
-                "layerwise quantization solves layer '{}' with the '{}' solver, "
-                'which this pipeline does not drive; supported solvers are '
-                '{}.'.format(
-                    layer_name, solver_name, ', '.join(SOLVER_REGISTRY.list_all())
-                )
-            )
         if solver_name != 'calibrate':
             raise ValueError(
                 "algorithm '{}' of layer '{}' exposes trainable parameters; "
                 'gradient recipes are trained on the block, not solved per Linear '
                 'by the calibration pipeline.'.format(algorithm_name, layer_name)
             )
-
-        solver = SOLVER_REGISTRY.get(solver_name)(
+        register_solvers()
+        solver = CalibrationSolver(
             _solver_args(quant_config, module), 0, algorithm, max_iters=len(blocks)
         )
         solver.solve(blocks or ())
@@ -483,18 +481,20 @@ def _reload_solved_unit(
 
 def _attach_recipe_context(algorithm, linear, layer_name, quant_config):
     """Attach the full layer name and per-layer recipe to a trained algorithm."""
-    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
 
     context = getattr(algorithm, 'context', None)
     if context is None:
         context = WeightAlgoContext()
-        try:
-            algorithm.context = context
-        except AttributeError:
+        set_context = getattr(algorithm, 'set_context', None)
+        if not callable(set_context):
             raise RuntimeError(
                 "layer '{}' was trained through a block, so its algorithm must "
                 'carry the context it was built with.'.format(layer_name)
-            ) from None
+            )
+        set_context(context)
     context.ori_module = linear
     context.layer_name = layer_name
     context.quant_config = quant_config
@@ -560,7 +560,7 @@ def requires_calibration_input(layerwise_config):
         return True
     if layerwise_config.activation_enabled:
         return True
-    from amct_pytorch.algorithms.quant import (
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
         register_algorithms,
         requires_activations,
     )
@@ -571,7 +571,7 @@ def requires_calibration_input(layerwise_config):
 
 def _register_pipeline_components():
     """Register the dtype and algorithm modules the quant blocks expect."""
-    from amct_pytorch.algorithms.quant import register_algorithms
+    from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
     from amct_pytorch.quantization.dtypes import register_dtype
 
     register_dtype()
@@ -766,6 +766,30 @@ def _load_outside_modules(adapter, outside):
     return {name: adapter.model.get_submodule(name) for name in outside}
 
 
+def _bind_unit_contexts(block, planned, layerwise_config):
+    """Attach the per-Linear recipe context to every layerwise algorithm."""
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        LayerwiseAlgorithmMixin,
+        WeightAlgoContext,
+    )
+
+    for item in planned:
+        if item.skip:
+            continue
+        context = WeightAlgoContext(
+            ori_module=item.source_module,
+            layer_name=item.layer_name,
+            quant_config=_artifact_quant_config(item.layer_name, layerwise_config),
+        )
+        try:
+            item.module.algo_context = context
+        except AttributeError:
+            pass
+        for child in item.module.modules():
+            if isinstance(child, LayerwiseAlgorithmMixin):
+                child.set_context(context)
+
+
 def _solve_layer(
     adapter,
     layer_idx,
@@ -792,6 +816,7 @@ def _solve_layer(
             layerwise_config.algorithm_names,
             layerwise_config.skip_layers,
         )
+        _bind_unit_contexts(block, planned, layerwise_config)
         if getattr(layerwise_config, 'trains', False):
             trained = _train_layer(
                 adapter, block, layer_idx, planned, layer_input, layerwise_config
@@ -1361,8 +1386,10 @@ def _trained_algorithms_for_item(
 
 def _item_structure_name(item, name, links):
     """Whether ``name`` is a structure algorithm paired with this Linear."""
-    from amct_pytorch.algorithms.quant import register_algorithms
-    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+    from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
+        LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+    )
 
     register_algorithms()
     targets = tuple(ALGO_REGISTRY.get_item(name).metadata.get('targets', ()))
@@ -1399,6 +1426,14 @@ def _train_unit(
 
     register_solvers()
     solver_cls = SOLVER_REGISTRY.get(layerwise_config.solver_kind)
+    from amct_pytorch.common.optimization.blockwise_solver import BlockwiseSolver
+
+    if solver_cls is BlockwiseSolver:
+        from amct_pytorch.classic.quantize_layerwise.optimization import (
+            LayerwiseBlockwiseSolver,
+        )
+
+        solver_cls = LayerwiseBlockwiseSolver
     solver = solver_cls(
         adapter.args,
         layer_idx,

@@ -15,4 +15,27 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 __all__ = ['quantize', 'convert', 'sequential_calibrate', 'algorithm_register']
-from .quantize import quantize, convert, sequential_calibrate, algorithm_register
+import os
+
+from .quantize import (
+    algorithm_register,
+    convert,
+    quantize,
+    _register_quantize_pipeline,
+    sequential_calibrate,
+)
+
+
+def _quantize_layerwise(model, config, quant_result_dir):
+    """Run the layerwise pipeline with a lazily resolved result directory."""
+    from amct_pytorch.classic.quantize_layerwise import (
+        quantize_layerwise,
+        resolve_quant_result_dir,
+    )
+
+    directory = resolve_quant_result_dir(quant_result_dir)
+    os.makedirs(directory, exist_ok=True)
+    return quantize_layerwise(model, config, directory)
+
+
+_register_quantize_pipeline('layerwise', _quantize_layerwise)

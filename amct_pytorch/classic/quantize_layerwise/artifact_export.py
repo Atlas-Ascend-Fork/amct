@@ -51,7 +51,7 @@ def unsupported_algorithm_reason(name):
 
 def resolve_artifact_algorithm_name(source_algorithm):
     """Return the classic algorithm name an artifact records for a recipe."""
-    from amct_pytorch.algorithms.quant import (
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
         classic_algorithm_name,
         register_algorithms,
     )
@@ -221,14 +221,15 @@ def normalize_layer_quant_config(
     return quant_config
 
 
+# Settings the reloaded module reads back from its algorithm entry.
+_REQUIRED_ALGORITHM_PARAMS = {
+    'awq': ('grids_num',),
+    'smoothquant': ('smooth_strength',),
+}
+
+
 def _artifact_algorithm_params(artifact_algorithm, algorithm_params):
-    """Return the settings the artifact must carry for ``artifact_algorithm``.
-
-    Required keys come from the classic config field that validates the
-    algorithm, so the two definitions cannot drift apart.
-    """
-    from amct_pytorch.common.config.fields import required_algorithm_params
-
+    """Return the settings the artifact must carry for ``artifact_algorithm``."""
     if algorithm_params is None:
         algorithm_params = {}
     if not isinstance(algorithm_params, dict):
@@ -237,7 +238,7 @@ def _artifact_algorithm_params(artifact_algorithm, algorithm_params):
                 type(algorithm_params).__name__
             )
         )
-    required = required_algorithm_params(artifact_algorithm)
+    required = _REQUIRED_ALGORITHM_PARAMS.get(artifact_algorithm, ())
     missing = sorted(key for key in required if key not in algorithm_params)
     if missing:
         raise ValueError(
@@ -250,7 +251,7 @@ def _artifact_algorithm_params(artifact_algorithm, algorithm_params):
 
 def artifact_algorithms():
     """Every classic algorithm name this pipeline can store, sorted."""
-    from amct_pytorch.algorithms.quant import (
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
         register_algorithms,
         resolvable_artifact_algorithms,
     )

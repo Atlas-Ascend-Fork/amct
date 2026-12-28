@@ -22,10 +22,14 @@ import pytest
 import torch
 from torch import nn
 
-from amct_pytorch.algorithms.quant import register_algorithms
-from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
-from amct_pytorch.classic.quantize_op.generic_linear_module import GenericLinearQuant
+from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
+from amct_pytorch.classic.quantize_layerwise.algorithms.base import WeightAlgoContext
+from amct_pytorch.classic.quantize_layerwise.algorithms import (
+    LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+)
+from amct_pytorch.classic.quantize_op.generic_linear_module import (
+    GenericLinearQuant,
+)
 from amct_pytorch.common.utils.quant_util import quant_dequant_weight
 from amct_pytorch.quantization.dtypes import register_dtype
 

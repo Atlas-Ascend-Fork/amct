@@ -15,6 +15,7 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
+import torch
 import torch.nn as nn
 
 from accelerate import init_empty_weights
@@ -45,7 +46,7 @@ class LongcatNext(LongcatLite):
         )
         with init_empty_weights():
             model = model_cls(self.config)
-            model = model.to(self.model_dtype)
+            model = model.bfloat16()
             lm_head_vocab_size = getattr(
                 self.config,
                 "text_vocab_plus_multimodal_special_token_size",
@@ -55,7 +56,7 @@ class LongcatNext(LongcatLite):
                 self.config.hidden_size,
                 lm_head_vocab_size,
                 bias=False,
-                dtype=self.model_dtype,
+                dtype=torch.bfloat16,
             )
         return model
 
@@ -74,7 +75,7 @@ class LongcatNext(LongcatLite):
     def block(self, layer_idx):
         return super().block(layer_idx)
 
-    def do_embedding_forward(self, samples, dtype=None, hook_name=None):
+    def do_embedding_forward(self, samples, dtype=torch.bfloat16, hook_name=None):
         return super().do_embedding_forward(samples, dtype=dtype, hook_name=hook_name)
 
     def do_block_forward(

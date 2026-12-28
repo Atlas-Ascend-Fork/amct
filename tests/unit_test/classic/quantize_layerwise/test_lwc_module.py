@@ -22,7 +22,9 @@ import torch.nn as nn
 
 from amct_pytorch.algorithms import AlgorithmRegistry
 from amct_pytorch.classic.quant_result import is_quant_result_supported
-from amct_pytorch.classic.quantize_op.generic_linear_module import GenericLinearQuant
+from amct_pytorch.classic.quantize_op.generic_linear_module import (
+    GenericLinearQuant,
+)
 from amct_pytorch.common.utils.quant_util import quant_dequant_weight
 
 

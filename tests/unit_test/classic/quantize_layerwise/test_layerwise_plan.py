@@ -21,7 +21,7 @@ import pytest
 import torch
 from torch import nn
 
-from amct_pytorch.algorithms.quant import register_algorithms
+from amct_pytorch.classic.quantize_layerwise.algorithms import register_algorithms
 from amct_pytorch.classic.quantize_layerwise.artifact_export import (
     normalize_layer_quant_config,
 )
@@ -46,6 +46,17 @@ from amct_pytorch.quantization.dtypes import register_dtype
 
 register_dtype()
 register_algorithms()
+
+
+@pytest.fixture(autouse=True)
+def _layerwise_algo_registry():
+    from amct_pytorch.classic.quantize_layerwise.algorithms.bridge import (
+        layerwise_algorithm_registry,
+    )
+
+    with layerwise_algorithm_registry():
+        yield
+
 
 HIDDEN = 8
 INTERMEDIATE = 16
@@ -547,8 +558,12 @@ def test_solve_linear_routes_through_the_registered_calibration_solver():
 
 def test_a_module_without_trainable_params_is_calibration():
     """Mainline rule: no trainable params means forward-only calibration."""
-    from amct_pytorch.algorithms.quant.base import WeightAlgoContext
-    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        WeightAlgoContext,
+    )
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
+        LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+    )
 
     linear = nn.Linear(HIDDEN, 4)
     config = _minmax_config(batch_num=1)
@@ -561,7 +576,9 @@ def test_a_module_without_trainable_params_is_calibration():
 
 def test_a_module_with_trainable_params_routes_to_the_gradient_solver():
     """Mainline rule: trainable params mean the gradient solver owns the unit."""
-    from amct_pytorch.algorithms.quant.base import QuantAlgorithmBase
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        QuantAlgorithmBase,
+    )
 
     class _Trainable(QuantAlgorithmBase):
         def __init__(self):
@@ -576,8 +593,12 @@ def test_a_module_with_trainable_params_routes_to_the_gradient_solver():
 
 def test_a_trainable_algorithm_is_refused_by_the_per_linear_calibration_solver():
     """Gradient recipes are trained on the block; a per-Linear solve must refuse."""
-    from amct_pytorch.algorithms.quant.base import QuantAlgorithmBase
-    from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+    from amct_pytorch.classic.quantize_layerwise.algorithms.base import (
+        QuantAlgorithmBase,
+    )
+    from amct_pytorch.classic.quantize_layerwise.algorithms import (
+        LAYERWISE_ALGO_REGISTRY as ALGO_REGISTRY,
+    )
 
     class _TrainableAlgo(QuantAlgorithmBase):
         def __init__(self, args, w_bits=None, context=None):
@@ -936,3 +957,65 @@ def test_train_layer_excludes_unplanned_lac_activation_params(monkeypatch):
 
     assert planned_afq.trainable_params()
     assert unplanned_afq.trainable_params()
+
+
+def test_layerwise_scheduler_honours_an_explicit_min_lr():
+    from types import SimpleNamespace
+
+    import torch
+    from amct_pytorch.classic.quantize_layerwise.optimization import (
+        build_layerwise_lr_scheduler,
+    )
+
+    parameter = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([parameter])
+    args = SimpleNamespace(
+        lr_scheduler='cosine',
+        base_lr=1e-3,
+        nsamples=64,
+        cali_bsz=8,
+        epochs=4,
+        min_lr=5e-5,
+    )
+    scheduler = build_layerwise_lr_scheduler(args, optimizer)
+    assert scheduler.eta_min == pytest.approx(5e-5)
+    args.min_lr = 0.0
+    scheduler = build_layerwise_lr_scheduler(args, optimizer)
+    assert scheduler.eta_min == pytest.approx(1e-6)
+
+
+def test_layerwise_blockwise_solver_uses_the_explicit_min_lr():
+    from types import SimpleNamespace
+
+    import torch
+    from amct_pytorch.classic.quantize_layerwise.optimization import (
+        LayerwiseBlockwiseSolver,
+    )
+
+    class Unit(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.ones(1))
+
+        def trainable_params(self):
+            return [self.p]
+
+        def forward(self, x):
+            return x * self.p
+
+    args = SimpleNamespace(
+        device='cpu',
+        optimizer='adamw',
+        base_lr=1e-3,
+        weight_decay=0.0,
+        lr_scheduler='cosine',
+        nsamples=2,
+        cali_bsz=1,
+        epochs=1,
+        min_lr=5e-5,
+        quant_target=[],
+    )
+    solver = LayerwiseBlockwiseSolver(args, 0, Unit(), max_iters=1)
+    batches = [(torch.ones(1, 1), torch.zeros(1, 1))]
+    solver.solve(batches)
+    assert solver.lr_scheduler.eta_min == pytest.approx(5e-5)

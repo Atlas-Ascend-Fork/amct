@@ -16,8 +16,12 @@
 # ----------------------------------------------------------------------------
 import torch
 
-from amct_pytorch.algorithms.quant.calibration import CalibrationAlgorithm
-from amct_pytorch.algorithms.registry_factory import ALGO_REGISTRY
+from amct_pytorch.classic.quantize_layerwise.algorithms.calibration import (
+    CalibrationAlgorithm,
+)
+from amct_pytorch.classic.quantize_layerwise.algorithms.registry import (
+    LAYERWISE_ALGO_REGISTRY,
+)
 from amct_pytorch.classic.quantize_op.utils import (
     calculate_progressive_weights_scale_factor,
     calculate_scale_offset,
@@ -26,7 +30,7 @@ from amct_pytorch.classic.quantize_op.utils import (
 from amct_pytorch.common.utils.vars import FLOAT4_E2M1, FLOAT8_E4M3FN
 
 
-@ALGO_REGISTRY.register(
+@LAYERWISE_ALGO_REGISTRY.register(
     name="minmax",
     description="Min/max calibration over weights and, when enabled, activations.",
     targets=("weight",),

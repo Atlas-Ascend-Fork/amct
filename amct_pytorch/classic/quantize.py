@@ -39,22 +39,69 @@ from amct_pytorch.classic.quant_result import (
     validate_quant_result_dir,
 )
 from amct_pytorch.common.config import parse_config, set_default_config
-from amct_pytorch.common.config.parser import resolve_pipeline
 from amct_pytorch.common.config.utils import get_alg_name_from_config
 from amct_pytorch.common.utils.check_params import check_params
 from amct_pytorch.common.utils.log import LOGGER
+from amct_pytorch.common.utils.model_util import resolve_model_dtype
 from amct_pytorch.quantize_op.base_quant_module import BaseQuantizeModule
+
+
+_PIPELINE_HANDLERS = {}
+
+
+def _register_quantize_pipeline(name, handler):
+    """Register the handler ``quantize(pipeline=name)`` dispatches to.
+
+    Internal extension point for calibration pipelines that live outside the
+    full pipeline; the handler receives ``(model, config, quant_result_dir)``
+    and returns whatever the pipeline produces. Registered names are valid
+    ``config['pipeline']`` values and are dispatched before the full pipeline.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError(
+            'pipeline name must be a non-empty str, got {!r}.'.format(name)
+        )
+    if name == 'full':
+        raise ValueError("'full' is the built-in pipeline and cannot be registered")
+    if not callable(handler):
+        raise TypeError(
+            'pipeline handler must be callable, got {!r}.'.format(
+                type(handler).__name__
+            )
+        )
+    _PIPELINE_HANDLERS[name] = handler
+    return handler
+
+
+def _pipeline_names():
+    """Return every pipeline name ``config['pipeline']`` may select."""
+    return ('full',) + tuple(_PIPELINE_HANDLERS)
 
 
 def _resolve_pipeline(model, config):
     """Return the calibration pipeline the call asks for."""
-    return resolve_pipeline(model, config)
+    pipeline = config.get('pipeline')
+    if pipeline is None:
+        return 'layerwise' if isinstance(model, str) else 'full'
+    names = _pipeline_names()
+    if pipeline not in names:
+        raise ValueError(
+            "config.pipeline must be one of {}, got {!r}.".format(
+                ', '.join(repr(name) for name in names), pipeline
+            )
+        )
+    if pipeline == 'layerwise' and model is not None and not isinstance(model, str):
+        raise TypeError(
+            'layerwise calibration loads the model one layer at a time from '
+            'disk, so pass the model directory path (str), not a {}.'.format(
+                type(model).__name__
+            )
+        )
+    return pipeline
 
 
 def _resolve_checkpoint_dtype(model):
     """Return the source dtype the checkpoint's config.json declares."""
-    from amct_pytorch.classic.quantize_layerwise.config import resolve_model_dtype
-
     config_path = os.path.join(model, 'config.json')
     if not os.path.isfile(config_path):
         return torch.bfloat16
@@ -87,16 +134,15 @@ def _materialize_model(model, config):
     )
 
 
-def _quantize_layerwise_entry(model, config, quant_result_dir):
-    """Dispatch to the layerwise pipeline, resolving the output directory."""
-    from amct_pytorch.classic.quantize_layerwise import (
-        quantize_layerwise,
-        resolve_quant_result_dir,
-    )
-
-    directory = resolve_quant_result_dir(quant_result_dir)
-    os.makedirs(directory, exist_ok=True)
-    return quantize_layerwise(model, config, directory)
+def _dispatch_pipeline_handler(name, model, config, quant_result_dir):
+    """Dispatch to a registered pipeline handler."""
+    handler = _PIPELINE_HANDLERS.get(name)
+    if handler is None:
+        raise RuntimeError(
+            "no handler is registered for pipeline '{}'; import "
+            'amct_pytorch before calling quantize().'.format(name)
+        )
+    return handler(model, config, quant_result_dir)
 
 
 @check_params(
@@ -129,8 +175,8 @@ def quantize(model, config=None, quant_result_dir=None):
     if config is None:
         config = set_default_config()
     pipeline = _resolve_pipeline(model, config)
-    if pipeline == 'layerwise':
-        return _quantize_layerwise_entry(model, config, quant_result_dir)
+    if pipeline != 'full':
+        return _dispatch_pipeline_handler(pipeline, model, config, quant_result_dir)
 
     model = _materialize_model(model, config)
     layer_config = parse_config(model, config, AlgorithmRegistry)

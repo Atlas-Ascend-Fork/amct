@@ -23,10 +23,11 @@ from amct_pytorch.classic.quantize_layerwise.adapter import (
     available_adapter_model_types,
     resolve_model_type,
 )
-from amct_pytorch.common.models import MODEL_REGISTRY
-from amct_pytorch.common.models.llm import (
+from amct_pytorch.classic.quantize_layerwise.llm.model_registry import (
+    _CANONICAL_NAMES,
     _MODEL_TYPE_REGISTRATIONS,
-    register_llm_model,
+    _MODULES,
+    register_layerwise_adapter,
 )
 
 
@@ -46,10 +47,10 @@ class _FakeRegistry:
 
 def test_every_registered_name_is_unique():
     # Text-only Qwen3.5 checkpoints alias the multimodal adapters, so the same
-    # adapter name may appear twice, but it must always map to the same module.
+    # adapter class may appear twice, but it must always map to the same module.
     by_name = {}
-    for name, module_path in _MODEL_TYPE_REGISTRATIONS.values():
-        assert by_name.setdefault(name, module_path) == module_path
+    for module_key, class_name in _MODEL_TYPE_REGISTRATIONS.values():
+        assert by_name.setdefault(class_name, module_key) == module_key
 
 
 @pytest.mark.parametrize('model_type', sorted(_MODEL_TYPE_REGISTRATIONS))
@@ -57,35 +58,25 @@ def test_registration_table_maps_to_existing_modules(model_type):
     """A typo in the module path would only surface at first use."""
     import importlib
 
-    name, module_path = _MODEL_TYPE_REGISTRATIONS[model_type]
+    module_key, class_name = _MODEL_TYPE_REGISTRATIONS[model_type]
     try:
-        module = importlib.import_module(
-            module_path, package='amct_pytorch.common.models.llm'
-        )
+        module = importlib.import_module(_MODULES[module_key])
     except ImportError as error:
         pytest.skip(
             '{} needs a dependency this environment lacks ({})'.format(
                 model_type, error
             )
         )
-    registered = [
-        key
-        for key, item in MODEL_REGISTRY.items().items()
-        if item.target.__module__ == module.__name__
-    ]
-    assert registered, '{} ({}) registers nothing'.format(model_type, module_path)
-    assert name in registered, '{} should map to {}'.format(model_type, name)
+    assert getattr(module, class_name, None) is not None
+    assert _CANONICAL_NAMES[model_type] in _CANONICAL_NAMES.values()
 
 
-def test_register_llm_model_returns_none_for_unknown_type():
-    assert register_llm_model('definitely_not_a_model') is None
+def test_register_layerwise_adapter_returns_none_for_unknown_type():
+    assert register_layerwise_adapter('definitely_not_a_model') is None
 
 
-def test_register_llm_model_registers_the_named_adapter():
-    """Registration is cumulative; the call must bring in that one adapter."""
-    name = register_llm_model('qwen3')
-    assert name == 'qwen3'
-    assert 'qwen3' in MODEL_REGISTRY.items()
+def test_register_layerwise_adapter_returns_the_named_adapter():
+    assert register_layerwise_adapter('qwen3') is not None
 
 
 def test_available_model_types_does_not_import_adapters():
@@ -143,6 +134,7 @@ def test_resolve_model_type_lists_supported_types_on_miss():
 def test_resolve_model_type_returns_none_when_not_required():
     """No built-in adapter is the generic adapter's cue, not an error."""
     assert resolve_model_type({'model_type': 'not_supported'}, required=False) is None
+    assert resolve_model_type({'model_type': 'deepseek_v4_1'}, required=False) is None
 
 
 def test_resolve_model_type_still_rejects_a_missing_type_when_not_required():

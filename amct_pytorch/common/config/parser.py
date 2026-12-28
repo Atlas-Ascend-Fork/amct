@@ -56,28 +56,6 @@ FULL_CONFIG_KEYS = frozenset(
         'trust_remote_code',
     }
 )
-_PIPELINES = ('full', 'layerwise')
-
-
-def resolve_pipeline(model, config):
-    """Return the calibration pipeline ``config`` asks for, validating the value."""
-    pipeline = config.get('pipeline')
-    if pipeline is None:
-        return 'layerwise' if isinstance(model, str) else 'full'
-    if pipeline not in _PIPELINES:
-        raise ValueError(
-            "config.pipeline must be one of {}, got {!r}.".format(
-                ', '.join(repr(name) for name in _PIPELINES), pipeline
-            )
-        )
-    if pipeline == 'layerwise' and model is not None and not isinstance(model, str):
-        raise TypeError(
-            'layerwise calibration loads the model one layer at a time from '
-            'disk, so pass the model directory path (str), not a {}.'.format(
-                type(model).__name__
-            )
-        )
-    return pipeline
 
 
 def find_unknown_config_keys(config, allowed_keys):

@@ -17,7 +17,7 @@
 
 import pytest
 
-from amct_pytorch.algorithms.quant import (
+from amct_pytorch.classic.quantize_layerwise.algorithms import (
     classic_algorithm_name,
     requires_activations,
     requires_training,

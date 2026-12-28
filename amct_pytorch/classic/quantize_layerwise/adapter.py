@@ -15,11 +15,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
-from amct_pytorch.common.models import MODEL_REGISTRY
-from amct_pytorch.common.models.llm import (
-    _MODEL_TYPE_REGISTRATIONS,
-    register_llm_model,
+from amct_pytorch.classic.quantize_layerwise.llm.model_registry import (
+    _CANONICAL_NAMES,
+    available_llm_model_types,
+    get_layerwise_adapter,
+    is_deployment_only,
 )
+
+# Kept for callers/tests that inject a custom registry; production uses the
+# private layerwise adapter table below.
+MODEL_REGISTRY = None
 
 __all__ = [
     'available_adapter_model_types',
@@ -27,11 +32,6 @@ __all__ = [
     'read_model_config',
     'resolve_model_type',
 ]
-
-#: Registry names that only support tensorwise deployment, not PTQ blocks.
-_DEPLOY_ONLY_ADAPTERS = frozenset(
-    {'deepseek_v4_1', 'glm5_3', 'glm5_next', 'hy_v4', 'inkling2_mini', 'kimi_k3'}
-)
 
 
 def read_model_config(model_path):
@@ -53,8 +53,25 @@ def read_model_config(model_path):
         return json.load(config_file)
 
 
-def resolve_model_type(model_config, registry=MODEL_REGISTRY, *, required=True):
-    """Return the adapter registry name for a checkpoint's ``model_config``."""
+def _missing_adapter_message(model_type, available):
+    supported = ', '.join(sorted(available)) if available else '<none>'
+    if is_deployment_only(model_type):
+        return (
+            "model_type '{}' only has a tensorwise deployment adapter and cannot "
+            'build PTQ blocks; layerwise quantization supports model types: '
+            '{}.'.format(model_type, supported)
+        )
+    return (
+        "model_type '{}' has no built-in adapter. Declare the checkpoint's "
+        "structure in config['block_spec'] to quantize it with the generic "
+        'adapter, or pass a supported model. Supported model types: {}.'.format(
+            model_type, supported
+        )
+    )
+
+
+def resolve_model_type(model_config, registry=None, *, required=True):
+    """Return the adapter name for a checkpoint's ``model_config``."""
     if not isinstance(model_config, dict):
         raise TypeError(
             "model_config must be the parsed config.json dict, got {}.".format(
@@ -67,52 +84,49 @@ def resolve_model_type(model_config, registry=MODEL_REGISTRY, *, required=True):
             "model config has no usable 'model_type'; expected a non-empty string."
         )
 
-    if register_llm_model(model_type) is not None:
-        name = _MODEL_TYPE_REGISTRATIONS[model_type][0]
-        if name in registry.items():
-            return name
-
-    # Fall back to hand-registered adapters.
-    matches = [
-        name
-        for name, item in registry.items().items()
-        if item.metadata.get('model_type') == model_type
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
+    if registry is not None:
+        matches = [
+            name
+            for name, item in registry.items().items()
+            if item.metadata.get('model_type') == model_type
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                "model_type '{}' matches multiple registered adapters: {}; refusing "
+                "to guess.".format(model_type, ', '.join(sorted(matches)))
+            )
+        if not required:
+            return None
         raise ValueError(
-            "model_type '{}' matches multiple registered adapters: {}; refusing "
-            "to guess.".format(model_type, ', '.join(sorted(matches)))
-        )
-    if not required:
-        return None
-
-    available = available_adapter_model_types(registry)
-    if model_type in _DEPLOY_ONLY_ADAPTERS:
-        raise ValueError(
-            "model_type '{}' only has a tensorwise deployment adapter and cannot "
-            'build PTQ blocks; layerwise quantization supports model types: '
-            '{}.'.format(
-                model_type, ', '.join(sorted(available)) if available else '<none>'
+            _missing_adapter_message(
+                model_type, available_adapter_model_types(registry)
             )
         )
+
+    if model_type in _CANONICAL_NAMES:
+        return _CANONICAL_NAMES[model_type]
+    if not required:
+        return None
     raise ValueError(
-        "model_type '{}' has no built-in adapter. Declare the checkpoint's "
-        "structure in config['block_spec'] to quantize it with the generic "
-        'adapter, or pass a supported model. Supported model types: {}.'.format(
-            model_type, ', '.join(sorted(available)) if available else '<none>'
-        )
+        _missing_adapter_message(model_type, available_adapter_model_types())
     )
 
 
 def build_model_adapter(model_path, args, model_name=None, block_spec=None):
     """Return the adapter a layerwise run can operate this checkpoint with."""
-    from amct_pytorch.common.models.llm.generic.block_spec import parse_block_spec
-    from amct_pytorch.common.models.llm.generic.generic_model import GenericModel
+    from amct_pytorch.classic.quantize_layerwise.llm.generic.block_spec import (
+        parse_block_spec,
+    )
+    from amct_pytorch.classic.quantize_layerwise.llm.generic.generic_model import (
+        GenericModel,
+    )
 
     if model_name is not None:
-        return MODEL_REGISTRY.get(model_name)(args)
+        if MODEL_REGISTRY is not None:
+            return MODEL_REGISTRY.get(model_name)(args)
+        return get_layerwise_adapter(model_name)(args)
 
     if block_spec is None:
         available = available_adapter_model_types()
@@ -131,14 +145,14 @@ def build_model_adapter(model_path, args, model_name=None, block_spec=None):
     return GenericModel(args, parse_block_spec(block_spec))
 
 
-def available_adapter_model_types(registry=MODEL_REGISTRY):
-    """Return ``{model_type: registry_name}`` for adapters usable by this pipeline."""
-    available = dict(
-        (model_type, name)
-        for model_type, (name, _) in _MODEL_TYPE_REGISTRATIONS.items()
-    )
-    for name, item in registry.items().items():
-        model_type = item.metadata.get('model_type')
-        if model_type:
-            available[model_type] = name
+def available_adapter_model_types(registry=None):
+    """Return ``{model_type: adapter_name}`` for adapters usable by this pipeline."""
+    available = dict(available_llm_model_types())
+    if registry is None:
+        registry = MODEL_REGISTRY
+    if registry is not None:
+        for name, item in registry.items().items():
+            model_type = item.metadata.get('model_type')
+            if model_type:
+                available[model_type] = name
     return available

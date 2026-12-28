@@ -39,3 +39,44 @@ class ModuleHelper:
         for s in sub_tokens:
             cur_mod = getattr(cur_mod, s)
         setattr(cur_mod, tokens[-1], mod)
+
+
+def resolve_model_dtype(model_config, *, allow_float32=False):
+    """Return the source dtype a checkpoint's config declares.
+
+    Reject declarations outside bfloat16/float16 (plus float32 when explicitly
+    allowed, as the full pipeline loads checkpoints as float32-capable models).
+    """
+    import torch
+
+    if model_config is None:
+        return torch.bfloat16
+    if not isinstance(model_config, dict):
+        raise ValueError(
+            'model_config must be a dict or None, got {}.'.format(
+                type(model_config).__name__
+            )
+        )
+    raw = model_config.get('torch_dtype') or model_config.get('dtype')
+    if raw is None:
+        raise ValueError(
+            "the checkpoint config.json declares neither 'torch_dtype' nor "
+            "'dtype'; quantization cannot infer the source dtype."
+        )
+    if isinstance(raw, torch.dtype):
+        if raw in (torch.bfloat16, torch.float16) or (
+            allow_float32 and raw == torch.float32
+        ):
+            return raw
+    if isinstance(raw, str):
+        name = raw.strip().lower()
+        if name in ('bfloat16', 'bf16'):
+            return torch.bfloat16
+        if name in ('float16', 'fp16'):
+            return torch.float16
+        if allow_float32 and name in ('float32', 'fp32'):
+            return torch.float32
+    raise ValueError(
+        "the checkpoint config.json declares torch_dtype {!r}; quantization "
+        'supports only bfloat16 and float16 source checkpoints.'.format(raw)
+    )

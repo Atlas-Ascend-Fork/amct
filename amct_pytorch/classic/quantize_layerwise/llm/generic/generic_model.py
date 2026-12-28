@@ -26,7 +26,10 @@ from tqdm import tqdm
 from amct_pytorch.algorithms.quant import AlgoBuildContext
 from amct_pytorch.common.datasets.ptq_io import save_ptq_kwargs
 from amct_pytorch.common.models.llm.common.base import BaseModel
-from amct_pytorch.common.models.llm.common.capture import Catcher
+from amct_pytorch.classic.quantize_layerwise.llm.adapters.base import (
+    LayerwiseAdapterMixin,
+)
+from amct_pytorch.classic.quantize_layerwise.llm.helpers import Catcher
 from amct_pytorch.common.models.llm.common.ptq_units import (
     iter_indexed_units,
     make_ptq_unit,
@@ -108,7 +111,7 @@ def load_decoder_class(path):
     return decoder_cls
 
 
-class GenericModel(BaseModel):
+class GenericModel(LayerwiseAdapterMixin, BaseModel):
     """``BaseModel`` implementation driven entirely by a :class:`BlockSpec`."""
 
     def __init__(self, args, block_spec):
