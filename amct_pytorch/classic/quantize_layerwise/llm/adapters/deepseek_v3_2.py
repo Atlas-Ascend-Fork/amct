@@ -42,6 +42,13 @@ class LayerwiseDeepseekV32Mixin(LayerwiseAdapterMixin):
         }
     )
 
+    def module_prefix(self, layer_idx):
+        """Model-side prefix for matching ``named_modules()`` names."""
+        model = getattr(self.model, "model", None)
+        if model is not None and hasattr(model, "layers"):
+            return f"model.layers.{layer_idx}."
+        return f"layers.{layer_idx}."
+
     def block(self, layer_idx):
         decoder_layer = self.cls(layer_idx, self.config)
         state_dict = self.load_layer_weight(self.get_layer_weight_prefix(layer_idx))

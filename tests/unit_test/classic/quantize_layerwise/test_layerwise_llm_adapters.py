@@ -119,6 +119,18 @@ def test_deepseek_v4_filters_wo_a_and_maps_expert_projection_names():
     )
 
 
+def test_deepseek_v32_module_prefix_matches_model_and_keeps_checkpoint_prefix():
+    LayerwiseDeepseekV32 = _load_adapter("deepseek_v3_2", "LayerwiseDeepseekV32")
+    adapter = LayerwiseDeepseekV32.__new__(LayerwiseDeepseekV32)
+    adapter.model = SimpleNamespace(layers=[])
+    assert adapter.module_prefix(3) == "layers.3."
+    assert adapter.get_layer_weight_prefix(3) == "model.layers.3."
+
+    adapter.model = SimpleNamespace(model=SimpleNamespace(layers=[]))
+    assert adapter.module_prefix(3) == "model.layers.3."
+    assert adapter.get_layer_weight_prefix(3) == "model.layers.3."
+
+
 def test_glm52_filters_plain_projections_and_rejects_let():
     LayerwiseGLM52 = _load_adapter("glm5_2", "LayerwiseGLM52")
     adapter = LayerwiseGLM52.__new__(LayerwiseGLM52)
