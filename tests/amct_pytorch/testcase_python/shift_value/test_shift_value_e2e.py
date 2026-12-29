@@ -45,7 +45,17 @@ Scenarios:
 - S13/S14/S15/S16: shift-layer-first calibration order, Conv1d
   weight-only rejection, the enable_shift_value entry gate and the
   three-way (weight-only + skipped fp16_fp16 + fully quantized) record
-  flush regression.
+  flush regression;
+- S17/S18: auto + skip_layers / skip_layer_types skipping EVERY
+  quantizable layer (all of them are shift value targets): the full
+  flow completes with nothing quantized, the config is legal;
+- S19: auto + every layer skipped but no shift value target among
+  them: the config generation rejects it;
+- S20/S21: auto + hand-written config without any layer entry: the
+  parse path accepts it when the model has a shift value target and
+  rejects it when the model has none;
+- S22: off + every layer skipped is still rejected (no shift value
+  search runs in off mode).
 """
 
 import os
@@ -137,6 +147,17 @@ class TinyTwoConvModel(torch.nn.Module):
         return self.fc(torch.flatten(self.conv2(self.conv1(x)), 1))
 
 
+class TinyLinearModel(torch.nn.Module):
+    """A single Linear: the only quantizable layer is a shift value target."""
+
+    def __init__(self):
+        super().__init__()
+        self.fc = torch.nn.Linear(64, 32)
+
+    def forward(self, x):
+        return self.fc(x)
+
+
 def _deploy_attrs(onnx_file):
     attrs = {}
     model = onnx.load(onnx_file)
@@ -193,13 +214,14 @@ class TestShiftValueEndToEnd(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.temp_folder, ignore_errors=True)
 
-    def _run_flow(self, tag, simple_cfg_text, model=None):
+    def _run_flow(self, tag, simple_cfg_text, model=None, input_data=None):
         work_dir = os.path.join(self.temp_folder, tag)
         if not os.path.isdir(work_dir):
             os.makedirs(work_dir)
 
         model = TinyModel().eval() if model is None else model.eval()
-        input_data = torch.randn(2, 3, 8, 8)
+        if input_data is None:
+            input_data = torch.randn(2, 3, 8, 8)
         simple_cfg = os.path.join(work_dir, 'simple.cfg')
         with open(simple_cfg, 'w') as fid:
             fid.write(simple_cfg_text)
@@ -223,7 +245,7 @@ class TestShiftValueEndToEnd(unittest.TestCase):
         calib_model.eval()
         with torch.no_grad():
             for _ in range(2):
-                calib_model(torch.randn(2, 3, 8, 8))
+                calib_model(torch.randn(input_data.shape))
 
         with open(record_file) as fid:
             record_text = fid.read()
@@ -575,6 +597,127 @@ class TestShiftValueEndToEnd(unittest.TestCase):
             'AscendDequant',
             'the fully quantized fc output must stay dequantized',
         )
+
+    def _assert_skipped_fc_searched(self, result):
+        """The single fc is skipped onto the fp16_fp16 path: nothing is
+        quantized, fc gets a really searched fixed_shift_value and only
+        the deploy model carries the attribute."""
+        calib_model = result['calib_model']
+        record_text = result['record_text']
+
+        self.assertIsInstance(calib_model.fc, ShiftCalibrationModule)
+        self.assertEqual(calib_model.fc.quant_regime, 'fp16_fp16')
+        # a pure fixed_shift_value entry: no weight / activation factors
+        self.assertNotIn('scale_w', record_text)
+        self.assertNotIn('scale_d', record_text)
+
+        match = re.search(r'key: "fc".*?fixed_shift_value: (\d+)', record_text, re.S)
+        self.assertIsNotNone(match)
+        fc_shift_value = int(match.group(1))
+        self.assertIn(fc_shift_value, range(34, 44))
+        self.assertEqual(result['deploy_attrs'], {'fc': fc_shift_value})
+        self.assertEqual(result['fakequant_attrs'], {})
+
+    def test_s17_auto_skip_all_layers_by_name(self):
+        """auto + skip_layers skipping EVERY quantizable layer: the only
+        layer is a shift value target, it runs the fp16_fp16 search and
+        nothing is quantized. Such a config is legal, create_quant_config /
+        quantize_model / save_model must all complete.
+        """
+        result = self._run_flow(
+            's17_auto_skip_all',
+            'batch_num: 1\nenable_shift_value: "auto"\n'
+            'skip_layers: "fc"\ncommon_config {\n}\n',
+            model=TinyLinearModel(),
+            input_data=torch.randn(2, 64),
+        )
+        self._assert_skipped_fc_searched(result)
+
+    def test_s18_auto_skip_all_layers_by_type(self):
+        """Same as s17, but every layer is skipped through skip_layer_types."""
+        result = self._run_flow(
+            's18_auto_skip_all_types',
+            'batch_num: 1\nenable_shift_value: "auto"\n'
+            'skip_layer_types: "Linear"\ncommon_config {\n}\n',
+            model=TinyLinearModel(),
+            input_data=torch.randn(2, 64),
+        )
+        self._assert_skipped_fc_searched(result)
+
+    def test_s19_auto_skip_all_without_shift_target_rejected(self):
+        """auto + every layer skipped, but none of the skipped layers is a
+        shift value target (Conv1d is outside FIXED_SHIFT_VALUE_TYPES):
+        nothing is quantized and nothing is searched, the config
+        generation must reject it instead of passing silently.
+        """
+        with self.assertRaises(ValueError) as ctx:
+            self._create_config_only(
+                's19_auto_skip_conv1d',
+                'batch_num: 1\nenable_shift_value: "auto"\n'
+                'skip_layers: "conv1d"\ncommon_config {\n}\n',
+                TinyConv1dModel().eval(),
+                torch.randn(2, 3, 16),
+            )
+        self.assertIn('no layer need to quantize', str(ctx.exception))
+
+    def _quantize_with_handwritten_config(self, tag, config_text, model, input_data):
+        """quantize_model with a hand-written quant config file."""
+        work_dir = os.path.join(self.temp_folder, tag)
+        if not os.path.isdir(work_dir):
+            os.makedirs(work_dir)
+        config_file = os.path.join(work_dir, 'config.json')
+        with open(config_file, 'w') as fid:
+            fid.write(config_text)
+        return amct_pytorch.quantize_model(
+            config_file=config_file,
+            modfied_onnx_file=os.path.join(work_dir, 'modified.onnx'),
+            record_file=os.path.join(work_dir, 'record.txt'),
+            model=model,
+            input_data=input_data,
+        )
+
+    def test_s20_auto_handwritten_config_without_layers(self):
+        """auto + hand-written config carrying no layer entry at all: the
+        shift value target of the model is absent from the config, i.e.
+        skipped onto the FP16 path. The parse path (quantize_model) has
+        no skip information in the config and must accept it by the graph.
+        """
+        calib_model = self._quantize_with_handwritten_config(
+            's20_handwritten',
+            '{"enable_shift_value": "auto"}',
+            TinyLinearModel().eval(),
+            torch.randn(2, 64),
+        )
+        self.assertIsInstance(calib_model.fc, ShiftCalibrationModule)
+        self.assertEqual(calib_model.fc.quant_regime, 'fp16_fp16')
+
+    def test_s21_auto_handwritten_config_without_shift_target_rejected(self):
+        """The same hand-written config on a model without any shift value
+        target (only a Conv1d): no layer is quant enabled and no shift
+        value layer is skipped, the parse path must not accept it.
+        """
+        with self.assertRaises(RuntimeError) as ctx:
+            self._quantize_with_handwritten_config(
+                's21_handwritten_conv1d',
+                '{"enable_shift_value": "auto"}',
+                TinyConv1dModel().eval(),
+                torch.randn(2, 3, 16),
+            )
+        self.assertIn('No quant enable layer', str(ctx.exception))
+
+    def test_s22_off_skip_all_layers_rejected(self):
+        """Regression: without enable_shift_value ('off') a skipped layer
+        runs neither the quantization nor the shift value search, skipping
+        every layer is still rejected as before.
+        """
+        with self.assertRaises(ValueError) as ctx:
+            self._create_config_only(
+                's22_off_skip_all',
+                'batch_num: 1\nskip_layers: "fc"\ncommon_config {\n}\n',
+                TinyLinearModel().eval(),
+                torch.randn(2, 64),
+            )
+        self.assertIn('no layer need to quantize', str(ctx.exception))
 
     def test_s4_kernel_selection(self):
         def fake_compute(

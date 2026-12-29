@@ -154,6 +154,21 @@ class TestConfigBaseModuleFuncs(unittest.TestCase):
             {'enable_shift_value': 'auto', 'l1': {'quant_enable': False}},
         )
 
+    def test_check_config_quant_enable_auto_mode_skipped_shift_layer_allows_empty(self):
+        # enable_shift_value='auto' + the caller confirmed a skipped shift
+        # value target against the graph: no quant-enable layer is valid
+        check_config_quant_enable({'enable_shift_value': 'auto'}, ['fc'])
+
+    def test_check_config_quant_enable_auto_mode_without_shift_layer_still_raises(self):
+        # no shift value target was confirmed: nothing is quantized, nothing
+        # is searched
+        self.assertRaises(
+            RuntimeError,
+            check_config_quant_enable,
+            {'enable_shift_value': 'auto'},
+            [],
+        )
+
     def test_check_config_dmq_balancer_ok(self):
         check_config_dmq_balancer({'l1': {'dmq_balancer_param': {'a': 1}}})
 

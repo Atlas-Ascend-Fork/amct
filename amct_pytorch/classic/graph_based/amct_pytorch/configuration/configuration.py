@@ -122,7 +122,10 @@ class Configuration:
     def parse_quant_config(file_path, graph):
         """parse quantize configuration from config json file"""
         quant_config_torch = CONFIGURER.parse_config_file(file_path, graph)
-        check_config_quant_enable(quant_config_torch)
+        check_config_quant_enable(
+            quant_config_torch,
+            CONFIGURER.get_skipped_shift_value_layers(graph, quant_config_torch),
+        )
         Configuration.add_global_to_layer(quant_config_torch)
         return quant_config_torch
 

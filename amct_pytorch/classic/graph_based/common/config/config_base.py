@@ -902,26 +902,62 @@ class ConfigBase:
             quant_layers.append(item)
         # step4: check quant_layers empty and tensor quant invalid
         if not quant_layers and not tensor_quant_valid:
-            if global_config.get(ENABLE_SHIFT_VALUE) == 'all':
-                shift_layers = [
+            enable_shift_value = global_config.get(ENABLE_SHIFT_VALUE)
+            if enable_shift_value == 'all':
+                shift_layers = self._shift_value_layers(supported_layers, layer_type)
+            elif enable_shift_value == 'auto':
+                # the skipped shift value targets are not quantized, they run
+                # the FP16 shift value calibration path instead
+                skipped_layers = [
                     item
                     for item in supported_layers
-                    if layer_type.get(item) in self.fixed_shift_value_types
+                    if item in skip_layers or layer_type.get(item) in skip_types
                 ]
-                if shift_layers:
-                    LOGGER.logi(
-                        "enable_shift_value is 'all', all quantizable layers "
-                        "run the FP16 shift value calibration path.",
-                        module_name=_MODULE_NAME,
-                    )
-                    self.set_param_pool(quant_layers, graph)
-                    return supported_layers, layer_type
-            raise ValueError(
-                'Except skip_layers or skip_types, no layer need to quantize.'
+                shift_layers = self._shift_value_layers(skipped_layers, layer_type)
+            else:
+                shift_layers = []
+            if not shift_layers:
+                raise ValueError(
+                    'Except skip_layers or skip_types, no layer need to quantize.'
+                )
+            LOGGER.logi(
+                "enable_shift_value is '{}', {} shift value target layers run "
+                "the FP16 shift value calibration path.".format(
+                    enable_shift_value, len(shift_layers)
+                ),
+                module_name=_MODULE_NAME,
             )
+            self.set_param_pool(quant_layers, graph)
+            return supported_layers, layer_type
 
         self.set_param_pool(quant_layers, graph)
         return supported_layers, layer_type
+
+    def _shift_value_layers(self, layers, layer_type):
+        '''get the layers among ``layers`` whose type is a shift value target'''
+        return [
+            item
+            for item in layers
+            if layer_type.get(item) in self.fixed_shift_value_types
+        ]
+
+    def get_skipped_shift_value_layers(self, graph, quant_config):
+        '''get the shift value target layers skipped by a parsed quant config:
+        the quantizable FIXED_SHIFT_VALUE_TYPES layers that are not quantized
+        (absent from the config or quant_enable=False). They run the FP16
+        shift value search in enable_shift_value='auto' mode, so this is the
+        parse path counterpart of the _find_quant_layers check (the config
+        file carries no skip_layers / skip_layer_types, the graph decides).
+        Returns [] unless the mode is 'auto'.'''
+        if quant_config.get(ENABLE_SHIFT_VALUE) != 'auto':
+            return []
+        layer_type = self.graph_querier.get_name_type_dict(graph)
+        skipped_layers = [
+            item
+            for item in self.graph_querier.get_support_quant_layers(graph)
+            if not (quant_config.get(item) or {}).get('quant_enable')
+        ]
+        return self._shift_value_layers(skipped_layers, layer_type)
 
     def _find_approx_layers(self, global_config, graph):
         '''find and check approximatable ops in the graph'''
@@ -988,7 +1024,7 @@ class ConfigBase:
                 )
 
 
-def check_config_quant_enable(quant_config):
+def check_config_quant_enable(quant_config, skipped_shift_value_layers=None):
     """check whether no quant enable layer"""
     quant_enable_layers = []
     for key, _ in quant_config.items():
@@ -999,6 +1035,20 @@ def check_config_quant_enable(quant_config):
     if quant_config.get('tensor_quantize'):
         quant_enable_layers.append('tensor_quantize')
     if quant_enable_layers == [] and quant_config.get(ENABLE_SHIFT_VALUE) != 'all':
+        # 'auto': no layer is quantized, but the shift value targets skipped
+        # by the user still run the sv search -- the caller confirms them
+        # against the graph (ConfigBase.get_skipped_shift_value_layers)
+        if (
+            quant_config.get(ENABLE_SHIFT_VALUE) == 'auto'
+            and skipped_shift_value_layers
+        ):
+            LOGGER.logw(
+                "No layer is quantized and enable_shift_value is 'auto': only "
+                "the fixed_shift_value of the skipped shift value target layers "
+                "{} is calibrated.".format(skipped_shift_value_layers),
+                module_name=_MODULE_NAME,
+            )
+            return
         LOGGER.loge(
             "No quant enable layer in quant config file, "
             "please check the quant config file.",

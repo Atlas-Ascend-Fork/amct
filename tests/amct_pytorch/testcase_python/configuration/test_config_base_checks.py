@@ -210,6 +210,61 @@ class TestConfigBaseChecks(unittest.TestCase):
             skip_layers=['l1'],
         )
 
+    def test_find_quant_layers_auto_skip_all_shift_layers(self):
+        obj, q = _cfg()
+        q.get_name_type_dict.return_value = {'fc': 'Linear'}
+        q.get_support_quant_layers.return_value = ['fc']
+        global_config = {
+            'skip_layers': ['fc'],
+            'skip_layer_types': [],
+            'enable_shift_value': 'auto',
+        }
+        supported_layers, layer_type = obj._find_quant_layers(global_config, GRAPH)
+        self.assertEqual(supported_layers, ['fc'])
+        self.assertEqual(layer_type, {'fc': 'Linear'})
+
+    def test_find_quant_layers_auto_skip_all_without_shift_layers(self):
+        obj, q = _cfg()
+        q.get_name_type_dict.return_value = {'conv1d': 'Conv1d'}
+        q.get_support_quant_layers.return_value = ['conv1d']
+        global_config = {
+            'skip_layers': ['conv1d'],
+            'skip_layer_types': [],
+            'enable_shift_value': 'auto',
+        }
+        self.assertRaises(ValueError, obj._find_quant_layers, global_config, GRAPH)
+
+    def test_find_quant_layers_auto_skip_all_shift_layers_by_type(self):
+        obj, q = _cfg()
+        q.get_name_type_dict.return_value = {'fc': 'Linear'}
+        q.get_support_quant_layers.return_value = ['fc']
+        global_config = {
+            'skip_layers': [],
+            'skip_layer_types': ['Linear'],
+            'enable_shift_value': 'auto',
+        }
+        supported_layers, layer_type = obj._find_quant_layers(global_config, GRAPH)
+        self.assertEqual(supported_layers, ['fc'])
+
+    def test_get_skipped_shift_value_layers(self):
+        obj, q = _cfg()
+        # 'unused' is defined on the model but is not a quantizable layer:
+        # only the quantizable shift value targets can be skipped
+        q.get_name_type_dict.return_value = {
+            'fc': 'Linear',
+            'conv1d': 'Conv1d',
+            'unused': 'Linear',
+        }
+        q.get_support_quant_layers.return_value = ['fc', 'conv1d']
+        quant_config = {'enable_shift_value': 'auto', 'conv1d': {'quant_enable': False}}
+        # only the shift value target that is not quant enabled is skipped
+        self.assertEqual(
+            obj.get_skipped_shift_value_layers(GRAPH, quant_config), ['fc']
+        )
+        self.assertEqual(
+            obj.get_skipped_shift_value_layers(GRAPH, {'enable_shift_value': 'off'}), []
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
