@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "weights": [
+    {"pattern": "*.weight", "role": "linear", "format": "bf16"}
+  ]
+}

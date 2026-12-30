@@ -24,10 +24,13 @@ from transformers import set_seed
 __all__ = ['seed_everything']
 
 
-def seed_everything(seed: int = 0):
+def seed_everything(seed: int = 0, *, cpu_only: bool = False):
     '''Set random seeds for reproducibility.'''
     random.seed(seed)
     np.random.seed(seed)
+    if cpu_only:
+        torch.random.default_generator.manual_seed(seed)
+        return
     torch.manual_seed(seed)
     # Skip the NPU RNG when torch_npu is not loaded.
     npu = getattr(torch, 'npu', None)

@@ -17,7 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors import safe_open
 from safetensors.torch import save_file
 
 from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
@@ -25,8 +24,8 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     QuantLayerRule,
     QuantSpec,
 )
+from amct_pytorch.common.models.llm.common.deployment.schemes import get_quant_scheme
 from amct_pytorch.common.models.llm.kimi.kimi_k3.kimi_k3 import KimiK3
-
 
 Q_A = "language_model.model.layers.0.self_attn.q_a_proj"
 Q_B = "language_model.model.layers.0.self_attn.q_b_proj"
@@ -65,21 +64,6 @@ def _write_model(tmp_path, *, config=None, tensors=None):
     return model_dir, output_dir
 
 
-def _bare_model(tmp_path, tensors):
-    model_dir, output_dir = _write_model(tmp_path, tensors=tensors)
-    output_dir.mkdir()
-    model = KimiK3.__new__(KimiK3)
-    model.args = _args(model_dir, output_dir)
-    model.model_path = model_dir
-    model.output_dir = output_dir
-    model.config = {"model_type": "kimi_k3", "text_config": {"num_experts": 1}}
-    model.safetensors_files = frozenset({(model_dir / "model.safetensors").resolve()})
-    model.processed_modules = set()
-    model._planned_specs = {}
-    model.output_tensor_bytes = 0
-    return model
-
-
 def test_init_and_deploy_args(tmp_path):
     model_dir, output_dir = _write_model(
         tmp_path, tensors={"other.weight": torch.ones(1, 1, dtype=torch.bfloat16)}
@@ -90,6 +74,7 @@ def test_init_and_deploy_args(tmp_path):
     assert model.config["model_type"] == "kimi_k3"
     assert args.quant_dtype == "mxfp"
     assert model.safetensors_files
+    assert KimiK3.get_deploy_capabilities() == {"ascend950": frozenset({"mxfp"})}
 
 
 @pytest.mark.parametrize(
@@ -98,7 +83,6 @@ def test_init_and_deploy_args(tmp_path):
         ({"granularity": "block"}, NotImplementedError),
         ({"deploy_platform": "A3"}, ValueError),
         ({"quant_dtype": "int"}, ValueError),
-        ({"algos": ["lwc"]}, ValueError),
     ],
 )
 def test_validate_deploy_args_rejects_unsupported_options(tmp_path, overrides, error):
@@ -107,30 +91,7 @@ def test_validate_deploy_args_rejects_unsupported_options(tmp_path, overrides, e
         KimiK3.validate_deploy_args(args)
 
 
-def test_validate_deploy_source_and_capabilities(tmp_path):
-    model_dir, output_dir = _write_model(tmp_path)
-    args = _args(model_dir, output_dir)
-    assert KimiK3.validate_deploy_source(args)
-    assert KimiK3.get_deploy_capabilities() == {"ascend950": frozenset({"mxfp"})}
-
-    (model_dir / "quant_model_description.json").write_text("{}", encoding="utf-8")
-    assert not KimiK3.validate_deploy_source(args)
-
-    missing = tmp_path / "missing"
-    assert not KimiK3.validate_deploy_source(_args(missing, output_dir))
-
-
 def test_module_helpers_and_candidates():
-    assert KimiK3._canonical_module(Q_A + ".weight") == Q_A
-    assert KimiK3._canonical_module(EXPERT + ".weight_packed") == EXPERT
-    assert KimiK3._canonical_module(EXPERT + ".weight_scale") == EXPERT
-    assert KimiK3._canonical_module("bias") is None
-    assert KimiK3._canonical_weight_modules(
-        {Q_A + ".weight", EXPERT + ".weight_packed"}
-    ) == {
-        Q_A,
-        EXPERT,
-    }
     assert KimiK3._is_expert(EXPERT)
     assert not KimiK3._is_expert(Q_A)
     assert KimiK3._is_supported_module(EXPERT)
@@ -170,207 +131,30 @@ def test_validate_selection_accepts_complete_native_experts(tmp_path):
     model.validate_deploy_selection(selected)
 
 
-def test_prepare_plan_tracks_ignored_and_unselected_modules(tmp_path):
-    tensors = {
-        Q_A + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-        Q_B + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-    }
-    model_dir, output_dir = _write_model(tmp_path, tensors=tensors)
-    selection = DeploySelection(
-        (QuantLayerRule(Q_A, QuantSpec("mxfp", 8, 8)),),
-        (Q_B,),
-    )
-    model = KimiK3(_args(model_dir, output_dir, deploy_selection=selection))
-    model.args.deploy_selection = selection
-
-    plan = model.prepare_tensor_deploy_plan(
-        {name: "model.safetensors" for name in tensors}
-    )
-
-    assert plan.selected_modules == {Q_A}
-    assert plan.ignored_modules == {Q_B}
-    assert plan.unselected_weight_modules == {Q_B}
-    assert plan.selected_weight_keys == {Q_A + ".weight"}
-
-
-def test_prepare_plan_rejects_selected_module_missing_from_inventory(
-    tmp_path, monkeypatch
-):
+def test_validate_quant_specs_enforces_w4a8_experts_and_w8a8_linear(tmp_path):
     model_dir, output_dir = _write_model(tmp_path)
-    selection = DeploySelection((QuantLayerRule(Q_A, QuantSpec("mxfp", 8, 8)),))
-    model = KimiK3(_args(model_dir, output_dir, deploy_selection=selection))
-    model.args.deploy_selection = selection
-    monkeypatch.setattr(
-        "amct_pytorch.common.models.llm.kimi.kimi_k3.kimi_k3.match_deploy_modules",
-        lambda names, current: ({Q_A}, {Q_A: 1}),
-    )
+    model = KimiK3(_args(model_dir, output_dir))
+    w4a8 = get_quant_scheme(QuantSpec("mxfp", 4, 8))
+    w8a8 = get_quant_scheme(QuantSpec("mxfp", 8, 8))
 
-    with pytest.raises(ValueError, match="absent from checkpoint"):
-        model.prepare_tensor_deploy_plan({"placeholder.weight": "model.safetensors"})
+    model.validate_deploy_quant_specs({EXPERT: w4a8, Q_A: w8a8})
+    with pytest.raises(ValueError, match="All native Kimi-K3 routed expert"):
+        model.validate_deploy_quant_specs({Q_A: w8a8})
+    with pytest.raises(ValueError, match="must use mxfp W4A8"):
+        model.validate_deploy_quant_specs({EXPERT: w8a8})
+    with pytest.raises(ValueError, match="must use mxfp W8A8"):
+        model.validate_deploy_quant_specs({EXPERT: w4a8, Q_A: w4a8})
 
 
-def test_prepare_plan_tracks_mtp_and_unmatched_ignore(tmp_path):
-    mtp = "mtp.layers.0.self_attn.q_a_proj"
-    tensors = {
-        Q_A + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-        mtp + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-    }
-    model_dir, output_dir = _write_model(tmp_path, tensors=tensors)
+def test_kimi_rejects_ignored_non_mxfp_declaration(tmp_path):
     selection = DeploySelection(
-        (QuantLayerRule(Q_A, QuantSpec("mxfp", 8, 8)),),
-        (mtp, "missing.*"),
+        (
+            QuantLayerRule(Q_A, QuantSpec("mxfp", 8, 8)),
+            QuantLayerRule(Q_B, QuantSpec("int", 8, 8)),
+        ),
+        ignore_layers=(Q_B,),
     )
-    model = KimiK3(_args(model_dir, output_dir, deploy_selection=selection))
-    model.args.deploy_selection = selection
-
-    plan = model.prepare_tensor_deploy_plan(
-        {name: "model.safetensors" for name in tensors}
-    )
-
-    assert plan.mtp.modules == frozenset({mtp})
-    assert plan.mtp.ignored == frozenset({mtp})
-    assert plan.unmatched_ignore_patterns == {"missing.*"}
-
-
-def test_prepare_plan_rejects_unselected_native_expert(tmp_path):
-    tensors = {
-        Q_A + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-        EXPERT + ".weight_packed": torch.ones(2, 16, dtype=torch.uint8),
-        EXPERT + ".weight_scale": torch.ones(2, 1, dtype=torch.uint8),
-    }
-    model_dir, output_dir = _write_model(tmp_path, tensors=tensors)
-    selection = DeploySelection((QuantLayerRule(Q_A, QuantSpec("mxfp", 8, 8)),))
-    model = KimiK3(_args(model_dir, output_dir, deploy_selection=selection))
-    model.args.deploy_selection = selection
-
-    with pytest.raises(ValueError, match="native Kimi-K3 routed expert"):
-        model.prepare_tensor_deploy_plan(
-            {name: "model.safetensors" for name in tensors}
+    with pytest.raises(ValueError, match="Kimi-K3.*mxfp.*int"):
+        KimiK3.validate_deploy_args(
+            _args(tmp_path, tmp_path, deploy_selection=selection)
         )
-
-
-def test_convert_tensorwise_shard_quantizes_bf16_and_renames_expert(tmp_path):
-    tensors = {
-        Q_A + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-        EXPERT + ".weight_packed": torch.ones(2, 16, dtype=torch.uint8),
-        EXPERT + ".weight_scale": torch.ones(2, 1, dtype=torch.uint8),
-        "other.weight": torch.ones(1, 1, dtype=torch.bfloat16),
-    }
-    model = _bare_model(tmp_path, tensors)
-    specs = {
-        Q_A: QuantSpec("mxfp", 8, 8),
-        EXPERT: QuantSpec("mxfp", 4, 8),
-    }
-    model._planned_specs = specs
-    routing = model.convert_tensorwise_shard(
-        "model.safetensors",
-        model.model_path,
-        {name: "model.safetensors" for name in tensors},
-        {Q_A: 8, EXPERT: 4},
-        {},
-    )
-
-    assert set(routing) == {
-        Q_A + ".weight",
-        Q_A + ".weight_scale",
-        EXPERT + ".weight",
-        EXPERT + ".weight_scale",
-        "other.weight",
-    }
-    assert model.processed_modules == {Q_A, EXPERT}
-    with safe_open(
-        str(model.output_dir / "model.safetensors"), framework="pt"
-    ) as shard:
-        assert shard.get_slice(Q_A + ".weight").get_dtype() == "F8_E4M3"
-        assert shard.get_slice(EXPERT + ".weight").get_dtype() == "U8"
-        assert EXPERT + ".weight_packed" not in shard.keys()
-
-
-def test_convert_tensorwise_shard_uses_planned_specs_for_bit_map(tmp_path):
-    tensors = {
-        Q_A + ".weight": torch.ones(2, 32, dtype=torch.bfloat16),
-    }
-    model = _bare_model(tmp_path, tensors)
-    model._planned_specs = {Q_A: QuantSpec("mxfp", 8, 8)}
-    routing = model.convert_tensorwise_shard(
-        "model.safetensors",
-        model.model_path,
-        {name: "model.safetensors" for name in tensors},
-        {Q_A: 8},
-        {},
-    )
-
-    assert set(routing) == {Q_A + ".weight", Q_A + ".weight_scale"}
-
-
-@pytest.mark.parametrize(
-    "suffix, specs, error",
-    [
-        (".weight_packed", {}, "missing from deployment plan"),
-        (".weight_packed", {EXPERT: QuantSpec("mxfp", 8, 8)}, "must use mxfp W4A8"),
-        (".weight_scale", {}, "scale is missing from deployment plan"),
-        (".weight", {Q_A: QuantSpec("mxfp", 4, 8)}, "must use mxfp W8A8"),
-    ],
-)
-def test_convert_tensorwise_shard_rejects_invalid_plan(tmp_path, suffix, specs, error):
-    module = EXPERT if suffix != ".weight" else Q_A
-    dtype = torch.uint8 if suffix != ".weight" else torch.bfloat16
-    shape = (2, 16) if suffix == ".weight_packed" else (2, 32)
-    tensors = {module + suffix: torch.ones(shape, dtype=dtype)}
-    if suffix == ".weight_scale":
-        tensors[module + ".weight_scale"] = torch.ones(2, 1, dtype=torch.uint8)
-    model = _bare_model(tmp_path, tensors)
-
-    with pytest.raises(ValueError, match=error):
-        model.convert_tensorwise_shard(
-            "model.safetensors",
-            model.model_path,
-            {name: "model.safetensors" for name in tensors},
-            specs,
-            {},
-        )
-
-
-def test_validate_result_refresh_config_and_description(tmp_path):
-    model_dir, output_dir = _write_model(tmp_path)
-    output_dir.mkdir()
-    model = KimiK3.__new__(KimiK3)
-    model.args = _args(model_dir, output_dir)
-    model.config = {
-        "model_type": "kimi_k3",
-        "quantization_config": {"quant_method": "old"},
-        "text_config": {"quantization_config": {"quant_method": "old"}},
-    }
-    model.output_dir = output_dir
-    model._planned_specs = {
-        Q_A: QuantSpec("mxfp", 8, 8),
-        EXPERT: QuantSpec("mxfp", 4, 8),
-    }
-    model.processed_modules = {Q_A, EXPERT}
-    plan = SimpleNamespace(selected_modules=frozenset({Q_A, EXPERT}))
-    assert model.validate_tensorwise_result(plan) == {Q_A, EXPERT}
-
-    model.refresh_config([], tensor_plan=plan)
-    config = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
-    assert "quantization_config" not in config
-    assert "quantization_config" not in config["text_config"]
-
-    output_names = {
-        Q_A + ".weight",
-        Q_A + ".weight_scale",
-        EXPERT + ".weight",
-        EXPERT + ".weight_scale",
-        "other.weight",
-    }
-    description = model.make_description(output_names, {Q_A, EXPERT})
-    assert description["group_size"] == 32
-    assert description[Q_A + ".weight"] == "W8A8_MXFP8"
-    assert description[EXPERT + ".weight"] == "W4A8_MXFP"
-    assert description["other.weight"] == "FLOAT"
-
-    with pytest.raises(ValueError, match="missing"):
-        model.make_description({Q_A + ".weight"}, {Q_A})
-
-    model.processed_modules = set()
-    with pytest.raises(ValueError, match="Actual Kimi-K3"):
-        model.validate_tensorwise_result(plan)

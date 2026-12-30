@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "exclude": [
+    "embed.weight",
+    "mtp.2.markov_head.embed.weight"
+  ],
+  "weights": [
+    {
+      "pattern": "layers.*.ffn.experts.*.w[123].weight",
+      "role": "routed_experts",
+      "format": "mxfp4",
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": "layers.*.ffn.shared_experts.w[123].weight",
+      "role": "shared_experts",
+      "format": {"type": "block_fp8", "block_shape": [32, 32], "scale_encoding": "UE8M0"},
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": "layers.*.ffn.gate.weight",
+      "role": "router",
+      "format": "bf16"
+    },
+    {
+      "pattern": [
+        "layers.*.attn.wq_[ab].weight",
+        "layers.*.attn.wo_[ab].weight",
+        "layers.*.attn.wkv.weight"
+      ],
+      "role": "attention",
+      "format": {"type": "block_fp8", "block_shape": [32, 32], "scale_encoding": "UE8M0"},
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": "layers.*.engram.embed.weight",
+      "role": "engram.embedding",
+      "format": "mxfp8",
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": "layers.*.engram.wkv.weight",
+      "role": "engram",
+      "format": {"type": "block_fp8", "block_shape": [32, 32], "scale_encoding": "UE8M0"},
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": "layers.*.attn.indexer.wq_b.weight",
+      "role": "indexer",
+      "format": {"type": "block_fp8", "block_shape": [32, 32], "scale_encoding": "UE8M0"},
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": [
+        "layers.*.attn.indexer.weights_proj.weight",
+        "layers.*.attn.indexer.wk.weight",
+        "layers.*.attn.compressor.wgate.weight",
+        "layers.*.attn.compressor.wkv.weight"
+      ],
+      "role": "attention.aux",
+      "format": "bf16"
+    },
+    {
+      "pattern": "mtp.*.ffn.experts.*.w[123].weight",
+      "role": "dspark.routed_experts",
+      "format": "mxfp4",
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": [
+        "mtp.*.ffn.shared_experts.w[123].weight",
+        "mtp.*.attn.wq_[ab].weight",
+        "mtp.*.attn.wo_[ab].weight",
+        "mtp.*.attn.wkv.weight",
+        "mtp.*.main_proj.weight"
+      ],
+      "role": "dspark.fp8",
+      "format": {"type": "block_fp8", "block_shape": [32, 32], "scale_encoding": "UE8M0"},
+      "aux": {"block_scale": "{module}.scale"}
+    },
+    {
+      "pattern": [
+        "mtp.*.ffn.gate.weight",
+        "mtp.*.confidence_head.proj.weight",
+        "mtp.*.markov_head.head.weight"
+      ],
+      "role": "dspark.bf16",
+      "format": "bf16"
+    },
+    {
+      "pattern": "vision.*.weight",
+      "role": "vision",
+      "format": "bf16"
+    },
+    {
+      "pattern": [
+        "head.weight",
+        "aligner.w[12].weight"
+      ],
+      "role": "other",
+      "format": "bf16"
+    }
+  ]
+}

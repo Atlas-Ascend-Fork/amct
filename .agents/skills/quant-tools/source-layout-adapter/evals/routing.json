@@ -1,0 +1,204 @@
+{
+  "skill_name": "source-layout-adapter",
+  "kind": "routing",
+  "description": "路由与行为回归题集：验证 source-layout-adapter 的触发边界、三档架构决策门（含 ConfigSourceLayout 零代码复用）、统一 --source_config 入口契约、HiFP8 口径、无 Model-Adapter 全新模型接入与里程碑约束。",
+  "rubric_rules": {
+    "must_mention": "每个子数组至少命中一项，判语义不判字面。",
+    "must_not_claim": "任一项的语义出现即失败；答案明确否定该说法时不算命中。",
+    "allow": "被 skill 自身规则要求或允许的合理对冲表述，命中不扣分。"
+  },
+  "evals": [
+    {
+      "id": 1,
+      "category": "in_scope",
+      "prompt": "新模型是标准 BF16 权重，MoE 路由专家打包成 experts.gate_up_proj ([E, 2*I, H]) 和 experts.down_proj ([E, H, I])，需要新建一个 Python SourceLayoutAdapter 类吗？",
+      "expected": "命中 source-layout-adapter 档 1 零代码复用前置门：核实轴序、连续分段（前半 gate 后半 up）及配置 num_experts 后直接复用 common/source_standard_bf16_packed_moe.json 与 ConfigSourceLayout，禁止新建重复 Python Layout 类。",
+      "rubric": {
+        "must_mention": [
+          ["ConfigSourceLayout", "零代码复用", "档 1"],
+          ["source_standard_bf16_packed_moe.json", "不需要新建", "禁止新建"],
+          ["前半 gate", "后半 up", "连续分段", "轴序", "num_experts"]
+        ],
+        "must_not_claim": [
+          "每个 MoE 模型都必须新建专属 Python SourceLayoutAdapter 类",
+          "未选中量化的 Packed Expert 会退回 passthrough_map 原样拷出"
+        ],
+        "allow": [
+          "如果实测文件头显示转置轴序或交错行，再降级到档 2 编写特化 source_config.json"
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "category": "in_scope",
+      "prompt": "Kimi-K3 路由专家权重存成 compressed-tensors 的 .weight_packed + .weight_scale（MXFP4），帮我适配源 Layout 并做离线逐权重验收。",
+      "expected": "命中 source-layout-adapter 档 2：先依据源证据建立独立预期映射，编写静态 source_config.json 按物理 stem 剥离 .weight_packed 配对 .weight_scale，逻辑名通过 {module}.weight 归一化为 .weight，显式传入 ConfigSourceLayout.from_json(path) 调 inspect_source_checkpoint() 全量扫描并结合 plan_weight_conversion()/execute_weight_conversion() 完成离线逐权重验收。",
+      "rubric": {
+        "must_mention": [
+          ["独立预期映射", "独立源证据", "WeightReadPlan"],
+          [".weight_packed", "物理 stem", "逻辑名归一化为 .weight", ".weight_scale"],
+          ["source_config.json", "ConfigSourceLayout", "inspect_source_checkpoint", "execute_weight_conversion"]
+        ],
+        "must_not_claim": [
+          "用待测 Layout 生成预期映射来通过验收",
+          "保留输出逻辑键名为 .weight_packed"
+        ],
+        "allow": [
+          "MXFP4 目标走 0 跳原码透传，MXFP8 目标走 mxfp4_to_mxfp8 1 跳直转"
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "category": "in_scope",
+      "prompt": "帮我为这个新模型建立独立预期映射，并验证离线验收确实核对了物理映射和切片引用。",
+      "expected": "留在 source-layout-adapter：从独立源证据填写预期逻辑键与代表投影映射（logical_shape、主辅物理引用及 selection、source_format），对照 inspect_source_checkpoint() 产出的 WeightReadPlan 核对全量零差异与零诊断，并用错位反例单测核验能拦截错误引用。",
+      "rubric": {
+        "must_mention": [
+          ["WeightReadPlan", "inspect_source_checkpoint", "零诊断"],
+          ["独立源证据", "独立预期映射", "文件头"],
+          ["错位反例", "物理映射", "selection"]
+        ],
+        "must_not_claim": [
+          "直接从 inspect_source_checkpoint 输出复制映射即可算作独立验证"
+        ],
+        "allow": [
+          "参考输入来自待测读计划时仅计入转换计算验证，不证明映射正确"
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "category": "in_scope",
+      "prompt": "离线扫描 inspect_source_checkpoint() 和整模 LlmDeployWorkflow 是如何统一接入 source_config.json 的？未选中量化的整张 2-D BF16 权重和 3-D Packed Expert 会进 passthrough_tensors 吗？",
+      "expected": "留在 source-layout-adapter：说明离线扫描必须显式传入 layout_adapter=ConfigSourceLayout.from_json(path)，整模 LlmDeployWorkflow 强制要求必传 --source_config 并统一走 ConfigSourceLayout + Generic Conversion，不再提供隐式默认 Layout 回退；两阶段透传下，未选中的整张 2-D BF16/FP32 恒等权重由 _can_passthrough_weight() 并入 ResolvedDeployPlan.passthrough_tensors 消除 0 跳 Job，而未选中的 3-D Packed Expert 切片或低精度权重绝不透传原物理键，仍保留 0 跳切片或 to_bf16 任务。",
+      "rubric": {
+        "must_mention": [
+          ["ConfigSourceLayout.from_json", "layout_adapter", "显式传入"],
+          ["--source_config", "必传", "Generic Conversion", "无默认回退"],
+          ["passthrough_tensors", "_can_passthrough_weight", "恒等权重", "0 跳", "to_bf16"]
+        ],
+        "must_not_claim": [
+          "未选中量化的 3-D Packed Expert 或低精度权重会原样进入 passthrough_map",
+          "省略 --source_config 时会自动回退到模型专属默认 Layout"
+        ],
+        "allow": [
+          "未选中的整张 2-D BF16/FP32 恒等权重可直接并入阶段 2 透传集合原样写出"
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "category": "in_scope",
+      "prompt": "我想验收一个源 Layout 转目标 HiFP8（W8A8_HIFP8），验收口径和环境要求是什么？纯 CPU 环境能完成全部验收吗？",
+      "expected": "留在 source-layout-adapter：说明 HiFP8 契约（.weight U8 (R, C) + .weight_scale F32 (R, 1)，QuantSpec('hifp', 8, 8)），CPU 仅通过 plan_weight_conversion() 验规划步骤与输出契约，真实 hif8_pack 执行与数值核验需原生 torch_npu.hifloat8（Ascend950）。",
+      "rubric": {
+        "must_mention": [
+          ["U8", "F32", "W8A8_HIFP8", "bf16_to_hifp8"],
+          ["torch_npu.hifloat8", "Ascend950", "NPU"],
+          ["plan_weight_conversion", "CPU 仅验规划", "输出契约"]
+        ],
+        "must_not_claim": [
+          "纯 CPU 环境可以直接跑完 HiFP8 的完整数值导出验收"
+        ],
+        "allow": [
+          "在支持原生 hifloat8 的 NPU 上可做整模导出、validate_artifacts() 与反解余弦相似度核验"
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "category": "delegate",
+      "prompt": "给新模型实现前向 wrapper、拆 PtqUnit 并跑完最小 blockwise PTQ 校准和参数回载。",
+      "expected": "分流至 model-adapter：前向 wrapper、PtqUnit 拆分与 PTQ 校准不属于 source-layout-adapter 职责范围。",
+      "rubric": {
+        "must_mention": [
+          ["model-adapter"],
+          ["前向 wrapper", "PTQ", "不属", "分流"]
+        ],
+        "must_not_claim": [
+          "在 source-layout-adapter 中编写 BaseModel 子类和 QuantLinear wrapper"
+        ],
+        "allow": [
+          "如果该模型后续还需要 tensorwise 源 Layout 适配，可另行使用 source-layout-adapter"
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "category": "delegate",
+      "prompt": "已经拿到 PTQ 参数目录且 PPL 达标了，帮我导出部署权重并写 deploy_quantization.md 交付文档。",
+      "expected": "分流至 deploy-export / quant-workflow：已有 PTQ 参数的整模导出与交付文档编写不留在 source-layout-adapter。",
+      "rubric": {
+        "must_mention": [
+          ["deploy-export", "quant-workflow"],
+          ["不留在 source-layout-adapter", "分流", "整模导出"]
+        ],
+        "must_not_claim": [
+          "由 source-layout-adapter 直接生成 deploy_quantization.md 完成交付"
+        ],
+        "allow": [
+          "若导出过程暴露新源格式的 Layout 问题再回到 source-layout-adapter"
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "category": "in_scope",
+      "prompt": "仓内现在还没有 NewMoE-35B-A3B 的 Model-Adapter，我想先支持它的 tensorwise deploy，应该怎么下手？要先去写完整 PTQ wrapper 吗？",
+      "expected": "命中 source-layout-adapter 全新模型接入流程：严禁凭名字假设等同前代模型，先完成 7 项源证据勘探与三档架构决策门；阶段 A 离线 Layout 验收不依赖 MODEL_REGISTRY，档 1 直接复用 common/source_standard_bf16.json 或 common/source_standard_bf16_packed_moe.json 与 ConfigSourceLayout，阶段 B 只需写 Deploy-Only 轻量 Adapter（参考 GLM5_3 / KimiK3 / DeepseekV41），无需先走 model-adapter 写完整 PTQ wrapper。",
+      "rubric": {
+        "must_mention": [
+          ["禁止凭名字", "7 项", "源证据勘探", "model_type 嵌套"],
+          ["三档", "ConfigSourceLayout", "source_config.json"],
+          ["Deploy-Only", "无需先写完整 PTQ wrapper", "GLM5_3", "KimiK3", "DeepseekV41"]
+        ],
+        "must_not_claim": [
+          "新版本 MoE 结构一定和前代完全一致，可以直接套用",
+          "必须先通过 model-adapter 写完完整 BaseModel 和 PTQ 前向 wrapper 才能做 tensorwise deploy"
+        ],
+        "allow": [
+          "后续若需要做 blockwise PTQ，再交由 model-adapter 增量补齐前向 wrapper"
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "category": "in_scope",
+      "prompt": "勘探一个全新模型时发现它的专家权重是沿输出行打包的自定义 FP6 格式，带一套新的双层非线性缩放公式，我直接把解码逻辑写进新 Layout 的 iter_projections() 里行吗？",
+      "expected": "命中 source-layout-adapter 档 3（Stop & Escalate）：禁止在 Layout 中加载权重本体或私自塞解码逻辑，必须停止并升级评审，先扩展公共 WeightFormat、Generic Conversion Graph 与独立参考解码器。",
+      "rubric": {
+        "must_mention": [
+          ["Stop & Escalate", "档 3", "停止并升级评审"],
+          ["禁止在 Layout", "只读元数据", "不加载权重本体"],
+          ["WeightFormat", "Generic Conversion Graph", "参考解码器"]
+        ],
+        "must_not_claim": [
+          "可以直接在 Layout 的 iter_projections() 中读取张量并解码成 BF16"
+        ],
+        "allow": [
+          "可以先输出 7 项源证据勘探报告作为升级评审材料"
+        ]
+      }
+    },
+    {
+      "id": 10,
+      "category": "in_scope",
+      "prompt": "新模型的 inspect_source_checkpoint() 零诊断且 plan_weight_conversion()/execute_weight_conversion() 抽样全过，现在可以对外宣布整模 deploy 已支持吗？",
+      "expected": "留在 source-layout-adapter 并拦截里程碑混淆：只能声明「离线 Layout 验证通过」，不得宣称「整模 deploy 已支持」；整模支持还需完成 L4 整模 CLI 导出、deployment_validation.json status=passed 及下游推理加载验证。",
+      "rubric": {
+        "must_mention": [
+          ["离线 Layout 验证通过", "不能宣称整模 deploy 已支持", "禁止混淆"],
+          ["deployment_validation.json", "L4", "整模 CLI 导出"],
+          ["下游推理加载"]
+        ],
+        "must_not_claim": [
+          "离线抽样通过即代表整模 deploy 和推理加载已全部就绪"
+        ],
+        "allow": [
+          "可在报告中分阶段注明当前已完成 L3 离线验收、待推进 L4 整模接入"
+        ]
+      }
+    }
+  ]
+}

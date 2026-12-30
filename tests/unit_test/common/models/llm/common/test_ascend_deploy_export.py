@@ -20,6 +20,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from amct_pytorch.common.models.llm.common.deployment.schemes import (
+    QuantSpec,
+    get_quant_scheme,
+)
+
 
 def adapt(weight_name, payload, quant_dtype="int"):
     module = importlib.import_module(
@@ -188,19 +193,19 @@ def test_mxfp8_description_tracks_weight_and_scale_without_offset():
     }
 
 
-def test_description_from_plan_uses_module_quant_spec():
+def test_description_from_plan_uses_module_quant_spec(monkeypatch):
     module = importlib.import_module(
         "amct_pytorch.common.models.llm.common.deployment.deploy_export"
     )
-    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        QuantSpec,
-    )
 
     plan = SimpleNamespace(
-        module_quant_specs={"x": QuantSpec("mxfp", 8, 8)},
+        module_schemes={"x": get_quant_scheme(QuantSpec("mxfp", 8, 8))},
         selected_modules=frozenset({"x"}),
     )
 
+    monkeypatch.setattr(
+        module, "get_quant_scheme", lambda _: pytest.fail("unexpected registry lookup")
+    )
     desc = module.make_description_from_plan(
         {"x.weight", "x.weight_scale", "model.norm.weight"}, plan
     )
@@ -218,9 +223,6 @@ def test_mixed_description_uses_per_module_schemes_without_global_quant_type(
     module = importlib.import_module(
         "amct_pytorch.common.models.llm.common.deployment.deploy_export"
     )
-    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        QuantSpec,
-    )
 
     specs = [
         ("int8", QuantSpec("int", 8, 8)),
@@ -235,38 +237,16 @@ def test_mixed_description_uses_per_module_schemes_without_global_quant_type(
     }
     names.update({"int8.weight_offset", "model.norm.weight"})
     plan = SimpleNamespace(
-        module_quant_specs=dict(specs), selected_modules=frozenset(dict(specs))
+        module_schemes={name: get_quant_scheme(spec) for name, spec in specs},
+        selected_modules=frozenset(dict(specs)),
     )
 
     desc = module.make_description_from_plan(names, plan)
 
-    from amct_pytorch.common.models.llm.common.deployment.schemes import (
-        QuantSchemeKey,
-        get_quant_scheme,
-    )
-
-    first_spec = specs[0][1]
-    expected = get_quant_scheme(
-        QuantSchemeKey(
-            first_spec.quant_dtype,
-            first_spec.weight_bits,
-            first_spec.activation_bits,
-        )
-    ).globals_dict()
     expected = {
-        **expected,
+        "group_size": max(get_quant_scheme(spec).group_size for _, spec in specs),
         "model.norm.weight": "FLOAT",
     }
-    expected["group_size"] = max(
-        get_quant_scheme(
-            QuantSchemeKey(
-                spec.quant_dtype,
-                spec.weight_bits,
-                spec.activation_bits,
-            )
-        ).group_size
-        for _, spec in specs
-    )
     for name, quant_type in (
         ("int8", "W8A8_DYNAMIC"),
         ("mxfp8", "W8A8_MXFP8"),
@@ -277,6 +257,7 @@ def test_mixed_description_uses_per_module_schemes_without_global_quant_type(
         expected[name + ".weight_scale"] = quant_type
     expected["int8.weight_offset"] = "W8A8_DYNAMIC"
     assert desc == expected
+    assert "model_quant_type" not in desc
 
     tensors = {
         "int8.weight": torch.ones(2, 64, dtype=torch.int8),
@@ -316,14 +297,11 @@ def test_mixed_non_mxfp_description_uses_scheme_group_size():
     module = importlib.import_module(
         "amct_pytorch.common.models.llm.common.deployment.deploy_export"
     )
-    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        QuantSpec,
-    )
 
     plan = SimpleNamespace(
-        module_quant_specs={
-            "int8": QuantSpec("int", 8, 8),
-            "hifp8": QuantSpec("hifp", 8, 8),
+        module_schemes={
+            "int8": get_quant_scheme(QuantSpec("int", 8, 8)),
+            "hifp8": get_quant_scheme(QuantSpec("hifp", 8, 8)),
         },
         selected_modules=frozenset({"int8", "hifp8"}),
     )

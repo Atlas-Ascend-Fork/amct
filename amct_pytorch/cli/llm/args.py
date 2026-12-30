@@ -101,6 +101,13 @@ def parser_gen(command=None):
             "with per-rule dtype and bit widths; replaces quant_target, "
             "bit_config, and quant_dtype for structured rules.",
         )
+        parser.add_argument(
+            "--source_config",
+            type=str,
+            default=None,
+            help="Required for tensor deployment: JSON describing source checkpoint "
+            "weight keys, formats, auxiliary scales, and stacked expert slices.",
+        )
 
     parser.add_argument(
         '--model',

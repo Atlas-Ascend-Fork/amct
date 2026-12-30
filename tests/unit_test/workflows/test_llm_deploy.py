@@ -52,6 +52,10 @@ QUANTIZATION_CONFIG = 'quantization_config'
 KEY_SHARD1_SAFETENSORS = 'shard1.safetensors'
 KEY_SUBDIR = 'subdir'
 KEY_UNKNOWN_WEIGHT = 'unknown.weight'
+STANDARD_BF16_SOURCE_CONFIG = (
+    Path(__file__).resolve().parents[3]
+    / "amct_pytorch/configs/deploy/common/source_standard_bf16.json"
+)
 
 
 def _make_pipeline_mock(num_layers=2, **overrides):
@@ -103,6 +107,7 @@ def _tensor_json_args(
 
     workflow.granularity = workflow.args.granularity = "tensor"
     workflow.args.model_name = "glm5_2"
+    workflow.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
     workflow.args.deploy_selection = DeploySelection(
         tuple(QuantLayerRule(name, QuantSpec("int", 8, 8)) for name in quant),
         ignore,
@@ -157,6 +162,7 @@ def test_tensor_workflow_init_allows_quant_dtype_none():
 
     workflow = LlmDeployWorkflow(args)
 
+    assert workflow.deploy_plan is None
     assert workflow.quant_dtype == ""
     assert not workflow.is_mx
     assert not workflow.is_int
@@ -412,6 +418,10 @@ def test_write_remaining_weights_rejects_shard_outside_model_directory(tmp_path)
 
 
 def test_convert_tensorwise_shard_rejects_source_outside_model_directory(tmp_path):
+    from amct_pytorch.common.models.llm.common.deployment.shard_writer import (
+        convert_and_write_shard,
+    )
+
     model_dir = tmp_path / "model"
     output_dir = tmp_path / "output" / "deploy"
     model_dir.mkdir()
@@ -419,21 +429,13 @@ def test_convert_tensorwise_shard_rejects_source_outside_model_directory(tmp_pat
     save_file({"allowed": torch.ones(1)}, str(model_dir / "allowed.safetensors"))
     save_file({"a.weight": torch.ones(1)}, str(tmp_path / "outside.safetensors"))
 
-    wf = _make_workflow(
-        model_path=str(model_dir), output_dir=str(output_dir), quant_dtype="bf16"
-    )
-    wf.pipeline = SimpleNamespace(
-        get_scale_name=lambda name: ("_scale", "unused_scale"),
-        block_size=lambda weight: 32,
-    )
-
-    with pytest.raises(ValueError, match="not in the model directory allowlist"):
-        wf._convert_tensorwise_shard(
-            "../outside.safetensors",
+    with pytest.raises(ValueError, match="local shard filename"):
+        convert_and_write_shard(
             model_dir,
-            {"a.weight": "../outside.safetensors"},
-            {},
-            {},
+            output_dir,
+            "../outside.safetensors",
+            (),
+            ("a.weight",),
         )
 
     assert not (output_dir.parent / "outside.safetensors").exists()
@@ -461,74 +463,6 @@ def test_llm_deploy_run_blockwise(monkeypatch):
     assert result["index_path"] == "/out"
 
 
-def test_llm_deploy_setup(monkeypatch):
-    wf = _make_workflow()
-    called = {}
-    monkeypatch.setattr(
-        wf, "_register_components", lambda: called.update({"reg": True})
-    )
-    monkeypatch.setattr(wf, "_build_pipeline", lambda: called.update({"pipe": True}))
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.setup_run_logging",
-        lambda log_dir, name: ("sink", None),
-    )
-    monkeypatch.setattr("os.makedirs", lambda p, exist_ok: None)
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.ensure_log_dir", lambda d: None
-    )
-    wf.setup()
-    assert called.get("reg") is True
-    assert called.get("pipe") is True
-
-
-# ---- Task 15: Additional deploy coverage ---------------------------------
-
-
-def _make_deploy_workflow(**overrides):
-    defaults = {
-        "model": "/tmp/fake",
-        "model_name": MODEL_NAME_QWEN3,
-        "quant_dtype": "int4",
-        "granularity": GRANULARITY_BLOCK,
-        "output_dir": "/tmp/fake",
-    }
-    defaults.update(overrides)
-    args = SimpleNamespace(**defaults)
-    wf = LlmDeployWorkflow.__new__(LlmDeployWorkflow)
-    wf.args = args
-    wf.granularity = args.granularity
-    wf.model_name = args.model_name
-    wf.model_path = args.model
-    wf.quant_dtype = args.quant_dtype
-    wf.output_dir = args.output_dir
-    wf.pipeline = None
-    wf.is_mx = wf.quant_dtype.startswith("mx")
-    wf.is_int = wf.quant_dtype.startswith("int")
-    wf.is_hif = wf.quant_dtype.startswith("hif")
-    return wf
-
-
-def test_deploy_is_weight_file_safetensors():
-    assert LlmDeployWorkflow._is_weight_file(Path(MODEL_SAFETENSORS)) is True
-    assert LlmDeployWorkflow._is_weight_file(Path("layer_0.safetensors")) is True
-    assert LlmDeployWorkflow._is_weight_file(Path(SAFETENSORS_INDEX_JSON)) is True
-    assert LlmDeployWorkflow._is_weight_file(Path(CONFIG_JSON)) is False
-
-
-def test_deploy_init_dtype_flags():
-    wf_int = _make_deploy_workflow(quant_dtype="int4")
-    assert wf_int.is_int is True
-    assert wf_int.is_mx is False
-    assert wf_int.is_hif is False
-
-    wf_mx = _make_deploy_workflow(quant_dtype="mxfp4")
-    assert wf_mx.is_mx is True
-    assert wf_mx.is_int is False
-
-    wf_hif = _make_deploy_workflow(quant_dtype="hifloat8")
-    assert wf_hif.is_hif is True
-
-
 def test_deploy_setup_creates_output_dir_and_registers(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "amct_pytorch.workflows.llm_deploy.register_llm_models", lambda: None
@@ -551,7 +485,7 @@ def test_deploy_setup_creates_output_dir_and_registers(tmp_path, monkeypatch):
         SimpleNamespace(get=lambda k: type("FM", (), {"__init__": lambda s, a: None})),
     )
     out = tmp_path / "deploy_out"
-    wf = _make_deploy_workflow(output_dir=str(out))
+    wf = _make_workflow(output_dir=str(out))
     wf.setup()
     assert out.exists()
     assert wf.pipeline is not None
@@ -562,9 +496,7 @@ def test_tensor_setup_validates_source_after_adapter_normalization(
 ):
     source = tmp_path / "source"
     source.mkdir()
-    (source / CONFIG_JSON).write_text(
-        json.dumps({"quantization_config": {"quant_method": "fp8"}})
-    )
+    (source / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
     output = tmp_path / "output"
     args = SimpleNamespace(
         model=str(source),
@@ -572,6 +504,7 @@ def test_tensor_setup_validates_source_after_adapter_normalization(
         quant_dtype="",
         granularity="tensor",
         output_dir=str(output),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
     )
     workflow = LlmDeployWorkflow.__new__(LlmDeployWorkflow)
     workflow.args = args
@@ -582,16 +515,10 @@ def test_tensor_setup_validates_source_after_adapter_normalization(
     workflow.quant_dtype = ""
     workflow.is_mx = workflow.is_int = workflow.is_hif = False
     workflow.pipeline = None
-    seen = []
 
     class Adapter:
         def __init__(self, adapter_args):
             adapter_args.quant_dtype = "int"
-
-        @classmethod
-        def validate_deploy_source(cls, adapter_args):
-            seen.append(adapter_args.quant_dtype)
-            return adapter_args.quant_dtype == "int"
 
     monkeypatch.setattr(
         "amct_pytorch.workflows.llm_deploy.MODEL_REGISTRY",
@@ -610,14 +537,14 @@ def test_tensor_setup_validates_source_after_adapter_normalization(
 
     workflow.setup()
 
-    assert seen == ["int"]
     assert workflow.quant_dtype == "int"
     assert output.exists()
 
 
 def test_deploy_run_unsupported_granularity(monkeypatch):
     monkeypatch.setattr("amct_pytorch.workflows.llm_deploy.logger", MagicMock())
-    wf = _make_deploy_workflow(granularity="model")
+    wf = _make_workflow()
+    wf.granularity = "model"
     wf.args._deploy_args_prepared = True
 
     def setup():
@@ -758,52 +685,6 @@ def test_deploy_init_requires_quant_dtype_for_block():
         LlmDeployWorkflow(args)
 
 
-def test_deploy_init_tensor_exempts_quant_args():
-    args = SimpleNamespace(
-        granularity="tensor",
-        quant_target=[],
-        model_name=MODEL_NAME_QWEN3,
-        model=FAKE_MODEL,
-        quant_dtype="",
-        output_dir=TMP_DEPLOY_OUT,
-        seed=0,
-    )
-    wf = LlmDeployWorkflow(args)
-    assert wf.granularity == "tensor"
-
-
-def test_deploy_init_mx_flag():
-    wf = LlmDeployWorkflow(
-        SimpleNamespace(
-            granularity=GRANULARITY_BLOCK,
-            quant_target=["mlp"],
-            model_name="q",
-            model="/m",
-            quant_dtype="mxfp8",
-            output_dir="/out",
-            seed=0,
-        )
-    )
-    assert wf.is_mx is True
-    assert wf.is_int is False
-    assert wf.is_hif is False
-
-
-def test_deploy_init_hif_flag():
-    wf = LlmDeployWorkflow(
-        SimpleNamespace(
-            granularity=GRANULARITY_BLOCK,
-            quant_target=["mlp"],
-            model_name="q",
-            model="/m",
-            quant_dtype="hifp8",
-            output_dir="/out",
-            seed=0,
-        )
-    )
-    assert wf.is_hif is True
-
-
 # ---- _write_remaining_original_weights: shard split -----------------------
 
 
@@ -871,20 +752,17 @@ def test_run_tensorwise_copies_and_rewrites_weight_index(monkeypatch, tmp_path):
     dst = tmp_path / "dst"
     src.mkdir()
     dst.mkdir()
+    (src / CONFIG_JSON).write_text("{}")
     (dst / CONFIG_JSON).write_text("{}")
     save_file(
-        {MODEL_LAYERS_0_MLP_UP_PROJ_WEIGHT: torch.ones(1)},
-        str(src / KEY_SHARD1_SAFETENSORS),
-    )
-
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.load_file",
-        lambda path, device="cpu": {
+        {
             MODEL_LAYERS_0_MLP_UP_PROJ_WEIGHT: torch.arange(
                 6, dtype=torch.bfloat16
             ).reshape(2, 3),
         },
+        str(src / KEY_SHARD1_SAFETENSORS),
     )
+
     monkeypatch.setattr(
         "amct_pytorch.workflows.llm_deploy.tqdm",
         lambda iterable, desc="": iterable,
@@ -1022,6 +900,7 @@ def test_run_tensorwise_int_quant_path(monkeypatch, tmp_path):
 
     wf = _make_workflow(model_path=str(src), output_dir=str(dst), quant_dtype="int")
     _tensor_json_args(wf, tmp_path=tmp_path)
+    wf.deploy_plan = None
     wf.pipeline = MagicMock(
         spec=[
             "config",
@@ -1097,10 +976,28 @@ def test_init_applies_seed_from_args(monkeypatch):
     assert workflow.seed == 13
 
 
+def test_cpu_tensor_deploy_seeds_without_a_registered_npu_backend(monkeypatch):
+    monkeypatch.delattr(torch, "npu", raising=False)
+    args = SimpleNamespace(
+        granularity="tensor",
+        device="cpu",
+        model_name=MODEL_NAME_QWEN3,
+        model=FAKE_MODEL,
+        output_dir=TMP_DEPLOY_OUT,
+        seed=13,
+    )
+
+    LlmDeployWorkflow(args)
+    first = torch.rand(2)
+    LlmDeployWorkflow(args)
+
+    assert torch.equal(torch.rand(2), first)
+
+
 @pytest.mark.parametrize(
     "marker",
     [
-        "config",
+        "is_rot_used",
         "quant_model_description.json",
         "quant_model_weights.safetensors.index.json",
         "rot.safetensors",
@@ -1109,13 +1006,9 @@ def test_init_applies_seed_from_args(monkeypatch):
 def test_ascend_rejects_quantized_source_before_output(tmp_path, marker, monkeypatch):
     source, output = tmp_path / "source", tmp_path / "output"
     source.mkdir()
-    config = (
-        {"quantization_config": {"quant_method": "compressed-tensors"}}
-        if marker == "config"
-        else {}
-    )
+    config = {"is_rot_used": True} if marker == "is_rot_used" else {}
     (source / "config.json").write_text(json.dumps(config))
-    if marker != "config":
+    if marker != "is_rot_used":
         (source / marker).write_text("{}")
     workflow = _make_workflow(str(source), str(output), "int")
     _tensor_json_args(workflow, tmp_path=tmp_path)
@@ -1130,18 +1023,25 @@ def test_shared_shard_export_serializes_payload_once(monkeypatch, tmp_path):
     from safetensors import safe_open
     from safetensors.torch import load_file
 
+    from amct_pytorch.common.models.llm.common.deployment import (
+        weight_conversion_graph,
+    )
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        DeploySelection,
+        QuantLayerRule,
+        QuantSpec,
+    )
     from amct_pytorch.quantization.dtypes import register_dtype
 
     register_dtype()
-    module = importlib.import_module("amct_pytorch.workflows.llm_deploy")
-    original_quant = module.quant_payload
+    original_int = weight_conversion_graph._to_int
     calls = []
 
-    def counted_quant(quant_cls, name, weight, bit, **kwargs):
-        calls.append(name)
-        return original_quant(quant_cls, name, weight, bit, **kwargs)
+    def counted_int(bits, payload):
+        calls.append(bits)
+        return original_int(bits, payload)
 
-    monkeypatch.setattr(module, "quant_payload", counted_quant)
+    monkeypatch.setattr(weight_conversion_graph, "_to_int", counted_int)
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
     dst.mkdir()
@@ -1150,19 +1050,35 @@ def test_shared_shard_export_serializes_payload_once(monkeypatch, tmp_path):
     weight = torch.tensor([[0, 0, 0], [2, 2, 2], [-1, 0.25, 0.5]], dtype=torch.bfloat16)
     tensors = {"layer.weight": weight, "ignored.weight": torch.ones(2, 3)}
     tensors["layer.bias"] = torch.ones(3, dtype=torch.bfloat16)
+    (src / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
     save_file(tensors, str(src / MODEL_SAFETENSORS))
+    src_cfg = tmp_path / "source_config.json"
+    src_cfg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "weights": [
+                    {"pattern": "layer.weight", "role": "linear", "format": "bf16"}
+                ],
+            }
+        )
+    )
     wf = _make_workflow(str(src), str(dst), "int")
+    wf.granularity = wf.args.granularity = "tensor"
+    wf.args.deploy_platform = "A3"
+    wf.args.source_config = str(src_cfg)
+    wf.args.deploy_selection = DeploySelection(
+        (QuantLayerRule("layer", QuantSpec("int", 8, 8)),)
+    )
     wf.pipeline = SimpleNamespace(
-        get_scale_name=lambda name: ("_scale_inv", "missing_scale_inv"),
-        block_size=lambda weight: 32,
+        args=wf.args,
+        config=SimpleNamespace(),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
     )
-    weight_map = dict.fromkeys(tensors, MODEL_SAFETENSORS)
-    exported = wf._convert_tensorwise_shard(
-        MODEL_SAFETENSORS, src, weight_map, {"layer": 8}, {}
-    )
+    wf._run_tensorwise()
     result = load_file(str(dst / MODEL_SAFETENSORS))
-    assert calls == ["layer.weight"]
-    assert set(exported) == set(result)
+    assert calls == [8]
     assert set(result) == set(tensors) | {"layer.weight_scale", "layer.weight_offset"}
     assert result["layer.weight"].shape == weight.shape
     assert result["layer.weight"].dtype == torch.int8
@@ -1205,69 +1121,99 @@ def test_shared_shard_export_serializes_payload_once(monkeypatch, tmp_path):
 def test_ascend_rejects_invalid_weight_before_quantization(
     monkeypatch, tmp_path, weight
 ):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        DeploySelection,
+        QuantLayerRule,
+        QuantSpec,
+    )
+    from amct_pytorch.quantization.dtypes.int import QuantDequantInt
+
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
     dst.mkdir()
+    (src / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
     save_file({"layer.weight": weight}, str(src / MODEL_SAFETENSORS))
     wf = _make_workflow(str(src), str(dst), "int")
+    wf.granularity = wf.args.granularity = "tensor"
+    wf.args.deploy_platform = "A3"
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
+    wf.args.deploy_selection = DeploySelection(
+        (QuantLayerRule("layer", QuantSpec("int", 8, 8)),)
+    )
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=SimpleNamespace(),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
+    )
 
-    def unexpected_quant(*args):
+    def unexpected_export(self, x):
         pytest.fail("Invalid source must be rejected before quantization")
 
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.quant_payload", unexpected_quant
-    )
-    with pytest.raises(ValueError, match="layer.weight"):
-        wf._convert_tensorwise_shard(
-            MODEL_SAFETENSORS,
-            src,
-            {"layer.weight": MODEL_SAFETENSORS},
-            {"layer": 8},
-            {},
-        )
-    assert list(dst.iterdir()) == []
-
-
-def test_tensor_payload_uses_ascend_adapter(monkeypatch):
-    from amct_pytorch.quantization.dtypes import register_dtype
-
-    register_dtype()
-    wf = _make_workflow(quant_dtype="int")
-
-    result = wf._export_tensor_payload(
-        "layer.weight", torch.ones(2, 3, dtype=torch.bfloat16), 8
-    )
-    assert result["layer.weight_scale"].dtype == torch.bfloat16
-    assert "layer.weight_offset" in result
+    monkeypatch.setattr(QuantDequantInt, "export_deploy", unexpected_export)
+    with pytest.raises(ValueError, match="layer.weight|matched no tensors"):
+        wf._run_tensorwise()
+    assert not (dst / MODEL_SAFETENSORS).exists()
 
 
 @pytest.mark.parametrize(
-    "quant_spec,global_dtype,expected_weight_dtype,expected_scale_dtype",
+    "quant_spec,expected_weight_dtype,expected_scale_dtype",
     [
-        ("int", "mxfp", torch.int8, torch.bfloat16),
-        ("mxfp", "int", torch.float8_e4m3fn, torch.uint8),
+        ("int", torch.int8, torch.bfloat16),
+        ("mxfp", torch.float8_e4m3fn, torch.uint8),
+        ("hifp", torch.uint8, torch.float32),
     ],
 )
-def test_structured_quant_spec_controls_ascend_payload(
-    quant_spec, global_dtype, expected_weight_dtype, expected_scale_dtype
+def test_structured_quant_spec_controls_standard_conversion_payload(
+    tmp_path, monkeypatch, quant_spec, expected_weight_dtype, expected_scale_dtype
 ):
+    from safetensors.torch import load_file
+
     from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        DeploySelection,
+        QuantLayerRule,
         QuantSpec,
     )
-    from amct_pytorch.quantization.dtypes import register_dtype
+    from amct_pytorch.quantization.dtypes import hifp_impl, register_dtype
 
     register_dtype()
-    wf = _make_workflow(quant_dtype=global_dtype)
-
-    result = wf._export_tensor_payload(
-        "layer.weight",
-        torch.ones(2, 64, dtype=torch.bfloat16),
-        QuantSpec(quant_spec, 8, 8),
+    if quant_spec == "hifp":
+        monkeypatch.setattr(
+            hifp_impl,
+            "hif8_pack",
+            lambda w: (
+                torch.ones(w.shape, dtype=torch.uint8),
+                torch.ones((w.shape[0], 1), dtype=torch.float32),
+            ),
+        )
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
+    save_file(
+        {"layer.weight": torch.ones(2, 64, dtype=torch.bfloat16)},
+        str(src / MODEL_SAFETENSORS),
     )
+    wf = _make_workflow(str(src), str(dst), quant_dtype="")
+    wf.args.deploy_platform = "ascend950"
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
+    wf.args.deploy_selection = DeploySelection(
+        (QuantLayerRule("layer", QuantSpec(quant_spec, 8, 8)),)
+    )
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=SimpleNamespace(),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
+    )
+    result_info = wf._run_tensorwise()
+    result = load_file(str(dst / MODEL_SAFETENSORS))
 
     assert result["layer.weight"].dtype == expected_weight_dtype
     assert result["layer.weight_scale"].dtype == expected_scale_dtype
     assert ("layer.weight_offset" in result) is (quant_spec == "int")
+    report = json.loads(Path(result_info["validation_path"]).read_text())
+    assert report["status"] == "passed", report
 
 
 @pytest.mark.parametrize(
@@ -1287,7 +1233,6 @@ def test_qwen3_6_dense_structured_plan_exports_planned_dtype(
         DeploySelection,
         QuantLayerRule,
         QuantSpec,
-        build_tensor_deploy_plan,
     )
     from amct_pytorch.quantization.dtypes import register_dtype
 
@@ -1306,9 +1251,16 @@ def test_qwen3_6_dense_structured_plan_exports_planned_dtype(
     selection = DeploySelection((QuantLayerRule(name, QuantSpec(quant_dtype, 8, 8)),))
 
     wf = _make_workflow(str(src), str(dst), global_dtype)
+    wf.granularity = wf.args.granularity = "tensor"
     wf.args.deploy_platform = platform
-    wf.pipeline = SimpleNamespace()
-    wf.deploy_plan = build_tensor_deploy_plan(index["weight_map"], selection)
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
+    wf.args.deploy_selection = selection
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=SimpleNamespace(num_hidden_layers=1),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
+    )
     wf._load_weight_index = lambda: index
 
     result = wf._run_tensorwise()
@@ -1345,7 +1297,6 @@ def test_tensorwise_exports_per_module_bit_and_dtype(
     from safetensors.torch import load_file
 
     from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        build_tensor_deploy_plan,
         load_deploy_selection,
     )
     from amct_pytorch.quantization.dtypes import DTYPE_REGISTRY, register_dtype
@@ -1382,12 +1333,20 @@ def test_tensorwise_exports_per_module_bit_and_dtype(
         rules.reverse()
     selection_path = tmp_path / "quant_layers.json"
     selection_path.write_text(json.dumps({"quant_layers": rules}), encoding="utf-8")
-    plan = build_tensor_deploy_plan(weight_map, load_deploy_selection(selection_path))
     index = {"metadata": {"source": "test"}, "weight_map": weight_map}
+    if shards > 1:
+        (src / SAFETENSORS_INDEX_JSON).write_text(json.dumps(index), encoding="utf-8")
     wf = _make_workflow(str(src), str(dst), "")
+    wf.granularity = wf.args.granularity = "tensor"
     wf.args.deploy_platform = "ascend950"
-    wf.pipeline = SimpleNamespace()
-    wf.deploy_plan = plan
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
+    wf.args.deploy_selection = load_deploy_selection(selection_path)
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=SimpleNamespace(num_hidden_layers=1),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
+    )
     wf._load_weight_index = lambda: index
 
     result = wf._run_tensorwise()
@@ -1453,21 +1412,17 @@ def test_tensorwise_exports_per_module_bit_and_dtype(
     )
     assert validation["status"] == "passed"
     if len(set(schemes)) > 1:
-        first_rule = next(rule for rule in rules if rule["pattern"] == "layer.0")
         from amct_pytorch.common.models.llm.common.deployment.schemes import (
-            QuantSchemeKey,
+            QuantSpec,
             get_quant_scheme,
         )
 
-        expected_globals = get_quant_scheme(
-            QuantSchemeKey(
-                first_rule["quant_dtype"],
-                first_rule["w_bits"],
-                first_rule["a_bits"],
-            )
-        ).globals_dict()
-        for key, value in expected_globals.items():
-            assert description[key] == value
+        expected_group_size = max(
+            get_quant_scheme(QuantSpec(*scheme)).group_size for scheme in set(schemes)
+        )
+        assert description["group_size"] == expected_group_size
+        assert "model_quant_type" not in description
+        assert set(description) - expected_names == {"group_size"}
 
 
 def test_qwen3_dense_tensorwise_reuses_generic_int_export(tmp_path):
@@ -1477,7 +1432,6 @@ def test_qwen3_dense_tensorwise_reuses_generic_int_export(tmp_path):
         DeploySelection,
         QuantLayerRule,
         QuantSpec,
-        build_tensor_deploy_plan,
     )
     from amct_pytorch.common.models.llm.qwen.qwen3.qwen3 import Qwen3
     from amct_pytorch.quantization.dtypes import register_dtype
@@ -1486,10 +1440,17 @@ def test_qwen3_dense_tensorwise_reuses_generic_int_export(tmp_path):
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
     dst.mkdir()
-    selected = "model.layers.0.mlp.gate_proj"
+    selected = (
+        "model.layers.0.mlp.gate_proj",
+        "model.layers.0.mlp.up_proj",
+        "model.layers.0.mlp.down_proj",
+    )
     untouched = "model.layers.0.self_attn.q_proj"
     tensors = {
-        selected + ".weight": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4),
+        **{
+            name + ".weight": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+            for name in selected
+        },
         untouched + ".weight": torch.ones(3, 4, dtype=torch.bfloat16),
     }
     save_file(tensors, str(src / MODEL_SAFETENSORS))
@@ -1497,26 +1458,29 @@ def test_qwen3_dense_tensorwise_reuses_generic_int_export(tmp_path):
     index = {"weight_map": dict.fromkeys(tensors, MODEL_SAFETENSORS)}
 
     selection = DeploySelection(
-        (QuantLayerRule(selected, QuantSpec("int", 8, 8)),),
+        tuple(QuantLayerRule(name, QuantSpec("int", 8, 8)) for name in selected),
     )
     wf = _make_workflow(str(src), str(dst), "int")
     wf.granularity = wf.args.granularity = "tensor"
     wf.args.deploy_platform = "A3"
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
     wf.args.deploy_selection = selection
     wf.pipeline = Qwen3.__new__(Qwen3)
     wf.pipeline.args = wf.args
     wf.pipeline.config = SimpleNamespace(num_hidden_layers=1)
-    wf.deploy_plan = build_tensor_deploy_plan(
-        index["weight_map"], selection, config=wf.pipeline.config
-    )
     wf._load_weight_index = lambda: index
 
     result = wf._run_tensorwise()
     output = load_file(str(dst / MODEL_SAFETENSORS))
 
-    assert output[selected + ".weight"].dtype == torch.int8
-    assert output[selected + ".weight_scale"].dtype == torch.bfloat16
-    assert output[selected + ".weight_offset"].dtype == torch.bfloat16
+    assert set(wf.deploy_plan.weight_conversion_jobs) == {
+        name + ".weight" for name in selected
+    }
+    assert wf._passthrough_map == {untouched + ".weight": MODEL_SAFETENSORS}
+    for name in selected:
+        assert output[name + ".weight"].dtype == torch.int8
+        assert output[name + ".weight_scale"].dtype == torch.bfloat16
+        assert output[name + ".weight_offset"].dtype == torch.bfloat16
     assert torch.equal(output[untouched + ".weight"], tensors[untouched + ".weight"])
     assert json.loads(Path(result["validation_path"]).read_text())["status"] == "passed"
 
@@ -1558,39 +1522,55 @@ def test_ascend_rejects_unsafe_output_before_setup(tmp_path, relation, monkeypat
 def test_ascend_shards_release_source_tensors(monkeypatch, tmp_path):
     import weakref
 
+    from amct_pytorch.common.models.llm.common.deployment import shard_writer
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        DeploySelection,
+        QuantLayerRule,
+        QuantSpec,
+    )
     from amct_pytorch.quantization.dtypes import register_dtype
 
     register_dtype()
-    module = importlib.import_module("amct_pytorch.workflows.llm_deploy")
-    original = module.load_file
+    original = shard_writer.execute_weight_conversion
     references = []
 
-    def tracked_load(*args, **kwargs):
-        assert all(ref() is None for ref in references)
-        state = original(*args, **kwargs)
-        references.extend(weakref.ref(tensor) for tensor in state.values())
-        return state
+    def tracked_execute(*args, **kwargs):
+        out = original(*args, **kwargs)
+        references.extend(weakref.ref(tensor) for tensor in out.values())
+        return out
 
-    monkeypatch.setattr(module, "load_file", tracked_load)
+    monkeypatch.setattr(shard_writer, "execute_weight_conversion", tracked_execute)
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
     dst.mkdir()
+    (src / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
+    weight_map = {}
     for i in range(2):
-        save_file(
-            {
-                f"layer{i}.weight": torch.ones(2, 3, dtype=torch.bfloat16),
-                f"mtp{i}.weight": torch.ones(2, 3, dtype=torch.bfloat16),
-            },
-            str(src / f"{i}.safetensors"),
-        )
+        shard_name = f"{i}.safetensors"
+        tensors = {
+            f"layer{i}.weight": torch.ones(2, 3, dtype=torch.bfloat16),
+            f"mtp{i}.weight": torch.ones(2, 3, dtype=torch.bfloat16),
+        }
+        save_file(tensors, str(src / shard_name))
+        weight_map.update(dict.fromkeys(tensors, shard_name))
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
     wf = _make_workflow(str(src), str(dst), "int")
-    cache = {}
-    for i in range(2):
-        wf._convert_tensorwise_shard(
-            f"{i}.safetensors", src, {}, {f"layer{i}": 8}, cache
-        )
-        assert cache == {}
-        assert all(ref() is None for ref in references)
+    wf.args.deploy_platform = "A3"
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
+    wf.args.deploy_selection = DeploySelection(
+        (QuantLayerRule("layer*", QuantSpec("int", 8, 8)),)
+    )
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=SimpleNamespace(),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
+    )
+    wf._run_tensorwise()
+    assert references
+    assert all(ref() is None for ref in references)
 
 
 @pytest.mark.parametrize(
@@ -1599,13 +1579,12 @@ def test_ascend_shards_release_source_tensors(monkeypatch, tmp_path):
 )
 def test_ascend_plan_rejects_nonlocal_shard_names(filename):
     wf = _make_workflow(quant_dtype="int")
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
     with pytest.raises(ValueError, match="shard"):
-        wf._prepare_tensor_deploy_plan_from_checkpoint(
-            {"weight_map": {"x.weight": filename}}
-        )
+        wf._prepare_tensor_deploy_plan({"weight_map": {"x.weight": filename}})
 
 
-def test_prepare_ascend_structured_plan_does_not_require_bit_policy():
+def test_prepare_ascend_structured_plan_does_not_require_bit_policy(tmp_path):
     from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
         DeploySelection,
         QuantLayerRule,
@@ -1613,8 +1592,14 @@ def test_prepare_ascend_structured_plan_does_not_require_bit_policy():
     )
 
     name = "model.language_model.layers.0.mlp.gate_proj"
-    wf = _make_workflow(quant_dtype="")
+    (tmp_path / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
+    save_file(
+        {name + ".weight": torch.ones(2, 4, dtype=torch.bfloat16)},
+        str(tmp_path / MODEL_SAFETENSORS),
+    )
+    wf = _make_workflow(model_path=str(tmp_path), quant_dtype="")
     wf.args.deploy_platform = "A3"
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
     wf.args.deploy_selection = DeploySelection(
         (QuantLayerRule(name, QuantSpec("int", 8, 8)),)
     )
@@ -1625,11 +1610,12 @@ def test_prepare_ascend_structured_plan_does_not_require_bit_policy():
         validate_deploy_selection=lambda selected: None,
     )
 
-    plan = wf._prepare_tensor_deploy_plan_from_checkpoint(
+    plan = wf._prepare_tensor_deploy_plan(
         {"weight_map": {name + ".weight": MODEL_SAFETENSORS}}
     )
 
-    assert plan.module_quant_specs[name] == QuantSpec("int", 8, 8)
+    assert plan.module_schemes[name].spec == QuantSpec("int", 8, 8)
+    assert name + ".weight" in plan.weight_conversion_jobs
 
 
 def test_json_tensor_export_two_shards_preserves_float_bias_and_metadata(
@@ -1668,6 +1654,21 @@ def test_json_tensor_export_two_shards_preserves_float_bias_and_metadata(
         '{"num_hidden_layers":1,"num_nextn_predict_layers":1}'
     )
     (src / SAFETENSORS_INDEX_JSON).write_text(json.dumps({"weight_map": weight_map}))
+    src_cfg = tmp_path / "source_config.json"
+    src_cfg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "weights": [
+                    {
+                        "pattern": selected + ".weight",
+                        "role": "linear",
+                        "format": "bf16",
+                    }
+                ],
+            }
+        )
+    )
     args = SimpleNamespace(
         model=str(src),
         model_name="glm5_2",
@@ -1677,6 +1678,7 @@ def test_json_tensor_export_two_shards_preserves_float_bias_and_metadata(
         output_dir=str(dst),
         quant_target=["moe"],
         quant_layers_config=str(tmp_path / "quant_layers_config.json"),
+        source_config=str(src_cfg),
         deploy_selection=DeploySelection(
             (
                 QuantLayerRule(
@@ -1763,6 +1765,7 @@ def test_tensor_invalid_bits_fails_before_setup(tmp_path, monkeypatch):
         quant_dtype="int",
         output_dir=str(tmp_path / "out"),
         quant_layers_config=str(tmp_path / "quant_layers_config.json"),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
         deploy_selection=DeploySelection(
             (
                 QuantLayerRule(
@@ -1793,15 +1796,11 @@ def test_tensor_invalid_bits_fails_before_setup(tmp_path, monkeypatch):
     assert not Path(args.output_dir).exists()
 
 
-@pytest.mark.parametrize("custom_description", [False, True])
-def test_ascend_tensor_run_preserves_source_config(
-    tmp_path, monkeypatch, custom_description
-):
+def test_ascend_tensor_run_preserves_source_config(tmp_path, monkeypatch):
     from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
         DeploySelection,
         QuantLayerRule,
         QuantSpec,
-        build_tensor_deploy_plan,
     )
     from amct_pytorch.quantization.dtypes import register_dtype
 
@@ -1818,18 +1817,17 @@ def test_ascend_tensor_run_preserves_source_config(
     )
     index = {"weight_map": {name + ".weight": MODEL_SAFETENSORS}}
     wf = _make_workflow(str(src), str(dst), "int")
+    wf.granularity = wf.args.granularity = "tensor"
     wf.args.model_name = "hy_v3"
-    wf.pipeline = SimpleNamespace(
-        get_scale_name=lambda key: ("_scale_inv", "missing_scale_inv")
+    wf.args.source_config = str(STANDARD_BF16_SOURCE_CONFIG)
+    wf.args.deploy_selection = DeploySelection(
+        (QuantLayerRule(name, QuantSpec("int", 8, 8)),), ()
     )
-    if custom_description:
-        wf.pipeline.make_description = lambda names, selected: {
-            "custom_tensors": sorted(names),
-            "custom_selected": sorted(selected),
-        }
-    wf.deploy_plan = build_tensor_deploy_plan(
-        index["weight_map"],
-        DeploySelection((QuantLayerRule(name, QuantSpec("int", 8, 8)),), ()),
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=SimpleNamespace(),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
     )
     monkeypatch.setattr(wf, "_load_weight_index", lambda: index)
     refresh = MagicMock(
@@ -1848,9 +1846,202 @@ def test_ascend_tensor_run_preserves_source_config(
         json.loads((dst / "deployment_validation.json").read_text())
         == validation_report
     )
-    if custom_description:
-        description = json.loads((dst / "quant_model_description.json").read_text())
-        assert description["custom_selected"] == [name]
-        assert set(description["custom_tensors"]) == {
-            name + suffix for suffix in (".weight", ".weight_scale", ".weight_offset")
-        }
+
+
+def test_weight_conversion_workflow_strips_quant_config_and_skips_sidecar(
+    tmp_path, monkeypatch
+):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        DeploySelection,
+        QuantLayerRule,
+        QuantSpec,
+    )
+    from amct_pytorch.quantization.dtypes import register_dtype
+
+    register_dtype()
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    cfg = {
+        "model_type": "glm_moe_dsa",
+        "expert_dtype": "fp4",
+        "quantization_config": {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [32, 32],
+        },
+        "custom_flag": True,
+    }
+    (src / CONFIG_JSON).write_text(json.dumps(cfg), encoding="utf-8")
+    (src / "hf_quant_config.json").write_text('{"model": {}}', encoding="utf-8")
+    mod = "model.layers.0.mlp.gate_proj"
+    save_file(
+        {
+            mod + ".weight": torch.ones((32, 32), dtype=torch.float8_e4m3fn),
+            mod + ".weight_scale_inv": torch.ones((1, 1), dtype=torch.float32),
+            "model.norm.weight": torch.ones((32,), dtype=torch.bfloat16),
+        },
+        str(src / MODEL_SAFETENSORS),
+    )
+    src_cfg = tmp_path / "source_config.json"
+    src_cfg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "weights": [
+                    {
+                        "pattern": mod + ".weight",
+                        "role": "mlp",
+                        "format": {
+                            "type": "block_fp8",
+                            "block_shape": [32, 32],
+                            "scale_encoding": "float",
+                        },
+                        "aux": {"block_scale": "{module}.weight_scale_inv"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    wf = _make_workflow(str(src), str(dst), "mxfp")
+    wf.granularity = wf.args.granularity = "tensor"
+    wf.args.deploy_platform = "ascend950"
+    wf.args.source_config = str(src_cfg)
+    wf.args.deploy_selection = DeploySelection(
+        (QuantLayerRule(mod, QuantSpec("mxfp", 8, 8)),), ()
+    )
+    wf.pipeline = SimpleNamespace(
+        args=wf.args,
+        config=cfg,
+        get_deploy_capabilities=lambda: {"ascend950": frozenset({"mxfp"})},
+        get_deploy_candidates=lambda names: {mod},
+        validate_deploy_selection=lambda selected: None,
+    )
+    first = wf._prepare_tensor_deploy_plan()
+    assert wf._passthrough_map == {"model.norm.weight": MODEL_SAFETENSORS}
+    with pytest.raises(ValueError, match="local filenames"):
+        wf._prepare_tensor_deploy_plan({"weight_map": {mod + ".weight": "../bad"}})
+    assert wf.deploy_plan is None
+    assert wf._passthrough_map is None
+
+    result = wf._run_tensorwise()
+    assert wf.deploy_plan is not first
+    assert wf._passthrough_map == {"model.norm.weight": MODEL_SAFETENSORS}
+    assert not (dst / "hf_quant_config.json").exists()
+    out_cfg = json.loads((dst / CONFIG_JSON).read_text(encoding="utf-8"))
+    assert out_cfg == {"model_type": "glm_moe_dsa", "custom_flag": True}
+    report = json.loads(Path(result["validation_path"]).read_text(encoding="utf-8"))
+    assert report["status"] == "passed", report
+
+
+def test_repeated_prepare_invalidates_previous_selection_before_retry(tmp_path):
+    (tmp_path / CONFIG_JSON).write_text(json.dumps({"model_type": "qwen3"}))
+    wf = _make_workflow(model_path=str(tmp_path), quant_dtype="int")
+    _tensor_json_args(wf, ("layer.*",))
+    wf.pipeline = SimpleNamespace(
+        config=SimpleNamespace(),
+        get_deploy_candidates=lambda names: names,
+        validate_deploy_selection=lambda selected: None,
+    )
+
+    def prepare(module):
+        save_file(
+            {module + ".weight": torch.ones(2, 4, dtype=torch.bfloat16)},
+            str(tmp_path / MODEL_SAFETENSORS),
+        )
+        return wf._prepare_tensor_deploy_plan(
+            {"weight_map": {module + ".weight": MODEL_SAFETENSORS}}
+        )
+
+    first = prepare("layer.a")
+    assert wf.deploy_plan is first
+    assert first.selected_modules == {"layer.a"}
+    with pytest.raises(ValueError, match="matched no modules"):
+        prepare("other")
+    assert wf.deploy_plan is None
+    assert wf._passthrough_map is None
+    retry = prepare("layer.b")
+    assert wf.deploy_plan is retry
+    assert retry.selected_modules == {"layer.b"}
+    assert prepare("layer.c").selected_modules == {"layer.c"}
+    assert wf.deploy_plan.selected_modules == {"layer.c"}
+
+
+def test_prepare_generic_conversion_inputs_distinguishes_empty_vs_uninitialized_passthrough(
+    tmp_path,
+):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        MtpSelectionReport,
+        ResolvedDeployPlan,
+    )
+    from amct_pytorch.common.models.llm.common.deployment.schemes import (
+        QuantSpec,
+        get_quant_scheme,
+    )
+    from amct_pytorch.common.models.llm.common.deployment.weight_conversion_types import (
+        BF16,
+        INT8,
+        TensorOutput,
+        TensorRef,
+        WeightConversionJob,
+        WeightReadPlan,
+    )
+
+    weight_key = "layer.0.proj.weight"
+    extra_key = "model.norm.weight"
+    source_weight_map = {
+        weight_key: MODEL_SAFETENSORS,
+        extra_key: MODEL_SAFETENSORS,
+    }
+    read = WeightReadPlan(
+        weight_key,
+        (2, 4),
+        "linear",
+        BF16,
+        TensorRef(MODEL_SAFETENSORS, weight_key, "BF16", (2, 4)),
+        {},
+        ("test",),
+    )
+    job = WeightConversionJob(
+        source=read,
+        target_format=INT8,
+        quant_spec=QuantSpec("int", 8, 8),
+        steps=("bf16_to_int8",),
+        output={"weight": TensorOutput(weight_key, "I8", (2, 4))},
+    )
+    empty = frozenset()
+    wf = _make_workflow(model_path=str(tmp_path), quant_dtype="int")
+    wf._passthrough_map = None
+
+    # 已初始化且合法为空 ({}) 时，不应误回退到 derive_passthrough_map。
+    initialized_empty_plan = ResolvedDeployPlan(
+        module_schemes={"layer.0.proj": get_quant_scheme(QuantSpec("int", 8, 8))},
+        ignored_modules=empty,
+        unselected_weight_modules=empty,
+        match_counts={},
+        mtp=MtpSelectionReport(empty, empty, empty),
+        weight_conversion_jobs={weight_key: job},
+        passthrough_tensors={},
+    )
+    _, resolved_empty = wf._prepare_generic_conversion_inputs(
+        tmp_path, source_weight_map, initialized_empty_plan
+    )
+    assert resolved_empty == {}
+
+    # 旧式预构建 plan (passthrough_tensors=None) 仍正确回退到 derive_passthrough_map。
+    legacy_prebuilt_plan = ResolvedDeployPlan(
+        module_schemes={"layer.0.proj": get_quant_scheme(QuantSpec("int", 8, 8))},
+        ignored_modules=empty,
+        unselected_weight_modules=empty,
+        match_counts={},
+        mtp=MtpSelectionReport(empty, empty, empty),
+        weight_conversion_jobs={weight_key: job},
+    )
+    assert legacy_prebuilt_plan.passthrough_tensors is None
+    assert legacy_prebuilt_plan.passthrough_map == {}
+    _, resolved_legacy = wf._prepare_generic_conversion_inputs(
+        tmp_path, source_weight_map, legacy_prebuilt_plan
+    )
+    assert resolved_legacy == {extra_key: MODEL_SAFETENSORS}

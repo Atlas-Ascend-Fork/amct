@@ -17,8 +17,27 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from amct_pytorch.common.models.llm.common.deployment.config_source_layout import (
+    ConfigSourceLayout,
+)
 from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     DeploySelection,
+    QuantLayerRule,
+    QuantSpec,
+    build_tensor_deploy_plan,
+)
+from amct_pytorch.common.models.llm.common.deployment.shard_writer import (
+    build_logical_weight_map,
+    write_converted_shards,
+)
+from amct_pytorch.common.models.llm.common.deployment.source_checkpoint import (
+    inspect_source_checkpoint,
+)
+from amct_pytorch.common.models.llm.common.deployment.weight_conversion import (
+    attach_weight_conversion_jobs,
+)
+from amct_pytorch.common.models.llm.common.deployment.weight_conversion_types import (
+    FP32,
 )
 from amct_pytorch.common.models.llm.deepseek.deepseek_v4_1.deepseekv4_1 import (
     DeepseekV41,
@@ -105,22 +124,45 @@ def _block_fp8(rows, columns=COLUMNS):
     return weight, scale.view(torch.float8_e8m0fnu)
 
 
+def _fp8_source_layout():
+    return ConfigSourceLayout(
+        {
+            "version": 1,
+            "weights": [
+                {
+                    "pattern": "layers.*.attn.*.weight",
+                    "role": "mla",
+                    "format": {
+                        "type": "block_fp8",
+                        "block_shape": [32, 32],
+                        "scale_encoding": "UE8M0",
+                    },
+                    "aux": {"block_scale": "{module}.scale"},
+                }
+            ],
+        }
+    )
+
+
 def _hif8_model(tmp_path, selected=(PLAIN, WO_A), groups=GROUPS):
     model = DeepseekV41.__new__(DeepseekV41)
+    selection = DeploySelection(
+        tuple(QuantLayerRule(name, QuantSpec("hifp", 8, 8)) for name in selected)
+    )
     model.args = SimpleNamespace(
         model_name="deepseek_v4_1",
         deploy_platform="ascend950",
         quant_dtype="hifp",
-        deploy_selection=DeploySelection(selected),
+        deploy_selection=selection,
     )
     model.model_path, model.output_dir = tmp_path / "model", tmp_path / "output"
     model.model_path.mkdir()
     model.output_dir.mkdir()
-    model.processed_modules = set()
     model.config = {
         "text_config": {"o_groups": groups, "o_lora_rank": RANK},
         "quantization_config": {"quant_method": "fp8"},
     }
+    (model.model_path / "config.json").write_text(json.dumps(model.config))
 
     tensors = {UNTOUCHED: torch.ones(COLUMNS, dtype=torch.bfloat16)}
     for name in (PLAIN, WO_A, UNSELECTED):
@@ -128,18 +170,33 @@ def _hif8_model(tmp_path, selected=(PLAIN, WO_A), groups=GROUPS):
         tensors[f"{name}.weight"], tensors[f"{name}.scale"] = weight, scale
     path = model.model_path / SHARD
     save_file(tensors, str(path), metadata={"format": "pt"})
-    model.safetensors_files = frozenset({path.resolve()})
     return model, tensors
 
 
-def test_convert_hif8_shard_writes_codes_and_decodes_unselected_weights(
+def test_generic_hif8_conversion_writes_grouped_wo_a_and_decodes_unselected(
     tmp_path, fake_hifloat8_cast
 ):
     model, source = _hif8_model(tmp_path)
-    source["orphan.scale"] = torch.tensor([1.25, 2.5], dtype=torch.float32)
-    save_file(source, str(model.model_path / SHARD))
-    routing = model.convert_tensorwise_shard(
-        SHARD, model.model_path, dict.fromkeys(source, SHARD), {PLAIN: 8, WO_A: 8}, {}
+    source_plan = inspect_source_checkpoint(
+        model.model_path, layout_adapter=_fp8_source_layout()
+    )
+    assert not source_plan.diagnostics
+    index_map = dict.fromkeys(source, SHARD)
+    selection_map, passthrough_map = build_logical_weight_map(index_map, source_plan)
+    plan = build_tensor_deploy_plan(selection_map, model.args.deploy_selection)
+    plan = attach_weight_conversion_jobs(
+        plan,
+        source_plan,
+        hifp8_groups=model.hifp8_groups,
+        unselected_mxfp4_format=model.unselected_mxfp4_format,
+    )
+    final_passthrough = {k: ref.shard for k, ref in plan.passthrough_tensors.items()}
+    result = write_converted_shards(
+        model.model_path,
+        model.output_dir,
+        plan.weight_conversion_jobs,
+        final_passthrough,
+        show_progress=False,
     )
 
     expected_names = {
@@ -149,10 +206,9 @@ def test_convert_hif8_shard_writes_codes_and_decodes_unselected_weights(
         f"{WO_A}.weight_scale",
         f"{UNSELECTED}.weight",
         UNTOUCHED,
-        "orphan.scale",
     }
-    assert set(routing) == expected_names
-    assert model.processed_modules == {PLAIN, WO_A}
+    assert set(result.weight_map) == expected_names
+    assert result.quantized_modules == frozenset({PLAIN, WO_A})
     with safe_open(str(model.output_dir / SHARD), framework="pt") as shard:
         assert shard.get_slice(f"{PLAIN}.weight").get_dtype() == "U8"
         assert shard.get_slice(f"{PLAIN}.weight_scale").get_dtype() == "F32"
@@ -160,17 +216,14 @@ def test_convert_hif8_shard_writes_codes_and_decodes_unselected_weights(
         scale = shard.get_tensor(f"{WO_A}.weight_scale")
         unselected = shard.get_tensor(f"{UNSELECTED}.weight")
         untouched = shard.get_tensor(UNTOUCHED)
-        orphan_scale = shard.get_tensor("orphan.scale")
     per_group = scale.view(GROUPS, RANK)
     assert torch.equal(per_group, per_group[0].expand(GROUPS, RANK))
     assert unselected.dtype == torch.bfloat16
     assert torch.equal(unselected, torch.ones_like(unselected))
     assert torch.equal(untouched, source[UNTOUCHED])
-    assert orphan_scale.dtype == torch.float32
-    assert torch.equal(orphan_scale, source["orphan.scale"])
 
 
-def test_convert_hif8_reads_scale_from_another_shard(tmp_path, fake_hifloat8_cast):
+def test_generic_hif8_reads_scale_from_another_shard(tmp_path, fake_hifloat8_cast):
     model, _ = _hif8_model(tmp_path, selected=(PLAIN,))
     weight, scale = _block_fp8(GROUPS * RANK)
     other = "model-00002.safetensors"
@@ -179,20 +232,30 @@ def test_convert_hif8_reads_scale_from_another_shard(tmp_path, fake_hifloat8_cas
         {f"{PLAIN}.scale": scale, UNTOUCHED: torch.ones(COLUMNS)},
         str(model.model_path / other),
     )
-    model.safetensors_files = frozenset(
-        (model.model_path / name).resolve() for name in (SHARD, other)
-    )
     weight_map = {f"{PLAIN}.weight": SHARD, f"{PLAIN}.scale": other, UNTOUCHED: other}
+    (model.model_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
 
-    routing = {}
-    for shard in (SHARD, other):
-        routing.update(
-            model.convert_tensorwise_shard(
-                shard, model.model_path, weight_map, {PLAIN: 8}, {}
-            )
-        )
+    source_plan = inspect_source_checkpoint(
+        model.model_path, layout_adapter=_fp8_source_layout()
+    )
+    assert not source_plan.diagnostics
+    selection_map, _ = build_logical_weight_map(weight_map, source_plan)
+    plan = build_tensor_deploy_plan(selection_map, model.args.deploy_selection)
+    plan = attach_weight_conversion_jobs(
+        plan, source_plan, hifp8_groups=model.hifp8_groups
+    )
+    final_passthrough = {k: ref.shard for k, ref in plan.passthrough_tensors.items()}
+    result = write_converted_shards(
+        model.model_path,
+        model.output_dir,
+        plan.weight_conversion_jobs,
+        final_passthrough,
+        show_progress=False,
+    )
 
-    assert routing == {
+    assert result.weight_map == {
         f"{PLAIN}.weight": SHARD,
         f"{PLAIN}.weight_scale": SHARD,
         UNTOUCHED: other,
@@ -204,73 +267,27 @@ def test_convert_hif8_reads_scale_from_another_shard(tmp_path, fake_hifloat8_cas
         assert set(shard.keys()) == {UNTOUCHED}
 
 
-def test_convert_hif8_shard_rejects_missing_scale(tmp_path, fake_hifloat8_cast):
+def test_hif8_groups_and_unselected_mxfp4_policy(tmp_path):
     model, _ = _hif8_model(tmp_path)
-    weight, _ = _block_fp8(32)
-    save_file({f"{PLAIN}.weight": weight}, str(model.model_path / SHARD))
+    assert model.unselected_mxfp4_format is FP32
+    assert model.hifp8_groups(WO_A, (GROUPS * RANK, COLUMNS)) == GROUPS
+    assert model.hifp8_groups(PLAIN, (GROUPS * RANK, COLUMNS)) == 1
 
-    with pytest.raises(ValueError, match="Missing source scale"):
-        model.convert_tensorwise_shard(SHARD, model.model_path, {}, {PLAIN: 8}, {})
-
-
-def test_convert_hif8_shard_rejects_wo_a_not_split_by_groups(
-    tmp_path, fake_hifloat8_cast
-):
-    model, source = _hif8_model(tmp_path, groups=GROUPS + 1)
-
+    model.config["text_config"]["o_groups"] = GROUPS + 1
     with pytest.raises(ValueError, match="o_groups \\* o_lora_rank"):
-        model.convert_tensorwise_shard(
-            SHARD, model.model_path, dict.fromkeys(source, SHARD), {WO_A: 8}, {}
-        )
-
-
-def test_prepare_hif8_plan_keeps_only_selected_modules(tmp_path):
-    model, source = _hif8_model(tmp_path)
-    plan = model.prepare_tensor_deploy_plan(dict.fromkeys(source, SHARD))
-
-    assert plan.selected_modules == {PLAIN, WO_A}
-    assert UNSELECTED in plan.unselected_weight_modules
-
-
-def test_prepare_hif8_plan_rejects_selected_non_matrix_module(tmp_path):
-    model, source = _hif8_model(tmp_path, selected=(PLAIN, "layers.0.attn.norm"))
-
-    with pytest.raises(ValueError, match="not nonempty 2-D weights"):
-        model.prepare_tensor_deploy_plan(dict.fromkeys(source, SHARD))
-
-
-def test_refresh_config_hif8_writes_source_config_unchanged(tmp_path):
-    model, _ = _hif8_model(tmp_path)
-    original = json.loads(json.dumps(model.config))
-
-    model.refresh_config([], tensor_plan=None)
-
-    written = json.loads((model.output_dir / "config.json").read_text())
-    assert model.config == original
-    expected = dict(original)
-    expected.pop("quantization_config", None)
-    assert written == expected
+        model.hifp8_groups(WO_A, (GROUPS * RANK, COLUMNS))
 
 
 @pytest.mark.parametrize("value", [None, "2"])
-def test_convert_hif8_shard_rejects_invalid_o_groups(
-    tmp_path, fake_hifloat8_cast, value
-):
-    model, source = _hif8_model(tmp_path)
+def test_hif8_groups_rejects_invalid_o_groups(tmp_path, value):
+    model, _ = _hif8_model(tmp_path)
     model.config["text_config"]["o_groups"] = value
 
     with pytest.raises(ValueError, match="integer 'o_groups'"):
-        model.convert_tensorwise_shard(
-            SHARD, model.model_path, dict.fromkeys(source, SHARD), {WO_A: 8}, {}
-        )
+        model.hifp8_groups(WO_A, (GROUPS * RANK, COLUMNS))
 
 
 def test_validate_deploy_args_accepts_hifp_tensor_deploy(tmp_path):
-    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        QuantLayerRule,
-        QuantSpec,
-    )
-
     model, _ = _hif8_model(tmp_path)
     model.args.granularity = "tensor"
     model.args.quant_layers_config = None

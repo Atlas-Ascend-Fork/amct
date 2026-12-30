@@ -16,6 +16,7 @@
 # ----------------------------------------------------------------------------
 
 import json
+import re
 from pathlib import Path
 
 import torch
@@ -33,6 +34,9 @@ from transformers import AutoModelForCausalLM
 from amct_pytorch.common.models import MODEL_REGISTRY
 from amct_pytorch.common.models.llm.common.base import BaseModel
 from amct_pytorch.common.models.llm.common.capture import Catcher
+from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+    validate_deploy_output_dir,
+)
 from amct_pytorch.common.models.llm.common.ptq_units import (
     iter_indexed_units,
     make_ptq_unit,
@@ -95,6 +99,52 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
         self.num_layers = self.config.n_layers
         self.sharded_block = False
 
+    @staticmethod
+    def get_deploy_capabilities():
+        return {
+            "A3": frozenset({"int"}),
+            "ascend950": frozenset({"int", "mxfp", "hifp"}),
+        }
+
+    def _is_candidate_module(self, name: str) -> bool:
+        if self._is_hif8() and re.fullmatch(
+            r"(?:layers|mtp)\.\d+\.attn\.wo_[ab]", name
+        ):
+            return True
+        if re.fullmatch(
+            r"(?:layers|mtp)\.\d+\.(?:attn\.(?:wkv|wq_[ab])|ffn\.shared_experts\.w[123])",
+            name,
+        ):
+            return True
+        if re.fullmatch(r"layers\.\d+\.attn\.indexer\.wq_b", name):
+            return True
+        match = re.fullmatch(r"(?:layers|mtp)\.\d+\.ffn\.experts\.(\d+)\.w[123]", name)
+        if match is None:
+            return False
+        text = self.config.get("text_config", self.config)
+        experts = text.get("n_routed_experts", 0)
+        return not isinstance(experts, int) or experts <= 0 or int(match[1]) < experts
+
+    def get_deploy_candidates(self, module_names):
+        return {name for name in module_names if self._is_candidate_module(name)}
+
+    def validate_deploy_selection(self, selected):
+        unsupported = sorted(
+            name for name in selected if not self._is_candidate_module(name)
+        )
+        if unsupported:
+            raise ValueError(f"Unsupported DeepSeek V4 selection: {unsupported[:20]}")
+
+    def supports_mtp_quantization(self, name):
+        if self._is_hif8() and re.fullmatch(r"mtp\.\d+\.attn\.wo_[ab]", name):
+            return True
+        return self.args.quant_dtype in {"int", "hifp"} and bool(
+            re.fullmatch(
+                r"mtp\.\d+\.(?:attn\.(?:wkv|wq_[ab])|ffn\.(?:shared_experts|experts\.\d+)\.w[123])",
+                name,
+            )
+        )
+
     def _init_tensor_deploy(self, args):
         """Initialize only checkpoint metadata for tensorwise deployment."""
         self.args = args
@@ -102,18 +152,12 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
         self.quant_dtype = args.quant_dtype
         self.model_path = Path(args.model)
         self.output_dir = Path(args.output_dir)
-        source, output = self.model_path.resolve(), self.output_dir.resolve()
-        if source == output or source in output.parents or output in source.parents:
-            raise ValueError(
-                "DeepSeek V4 deployment output and source directories must not overlap"
-            )
-        if output.exists() and (not output.is_dir() or any(output.iterdir())):
-            raise ValueError("DeepSeek V4 output directory must be new or empty")
+        validate_deploy_output_dir(
+            self.model_path, self.output_dir, label="DeepSeek V4 deployment"
+        )
         with open(self.model_path / "config.json", encoding="utf-8") as stream:
             self.config = json.load(stream)
         self.safetensors_files = collect_safetensors_files(self.model_path)
-        self.processed_modules = set()
-        self.output_tensor_bytes = 0
 
     @staticmethod
     def _resolve_param_device(local_name, device_map):

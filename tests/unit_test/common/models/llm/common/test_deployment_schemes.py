@@ -22,7 +22,7 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
 )
 from amct_pytorch.common.models.llm.common.deployment.schemes import (
     QUANT_SCHEMES,
-    QuantSchemeKey,
+    QuantSpec,
     get_quant_scheme,
     resolve_deploy_platform,
     validate_platform_quant_scheme,
@@ -35,11 +35,11 @@ def test_deployment_modules_are_available_from_new_path():
         make_description_from_plan as description,
     )
     from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        QuantSpec,
+        QuantSpec as SelectionSpec,
     )
 
     assert callable(description)
-    assert QuantSpec.__name__ == "QuantSpec"
+    assert SelectionSpec is QuantSpec
 
 
 def test_missing_deploy_platform_defaults_to_a3():
@@ -51,17 +51,24 @@ def test_missing_deploy_platform_defaults_to_a3():
 @pytest.mark.parametrize(
     "key, model_quant_type",
     [
-        (QuantSchemeKey("int", 8, 8), "W8A8_DYNAMIC"),
-        (QuantSchemeKey("mxfp", 8, 8), "W8A8_MXFP8"),
-        (QuantSchemeKey("mxfp", 4, 4), "W4A4_MXFP4"),
-        (QuantSchemeKey("hifp", 8, 8), "W8A8_HIFP8"),
-        (QuantSchemeKey("hifp", 4, 4), "W4A4_HIFP4"),
+        (QuantSpec("int", 8, 8), "W8A8_DYNAMIC"),
+        (QuantSpec("mxfp", 8, 8), "W8A8_MXFP8"),
+        (QuantSpec("mxfp", 4, 4), "W4A4_MXFP4"),
+        (QuantSpec("hifp", 8, 8), "W8A8_HIFP8"),
+        (QuantSpec("hifp", 4, 4), "W4A4_HIFP4"),
     ],
 )
 def test_supported_ascend_scheme_has_vllm_metadata(key, model_quant_type):
     scheme = get_quant_scheme(key)
 
     assert scheme is QUANT_SCHEMES[key]
+    assert scheme.spec == key
+    assert hash(scheme.spec) == hash(key)
+    assert (scheme.quant_dtype, scheme.weight_bits, scheme.activation_bits) == (
+        key.quant_dtype,
+        key.weight_bits,
+        key.activation_bits,
+    )
     assert scheme.model_quant_type == model_quant_type
     assert scheme.globals_dict()["model_quant_type"] == model_quant_type
 
@@ -69,9 +76,9 @@ def test_supported_ascend_scheme_has_vllm_metadata(key, model_quant_type):
 @pytest.mark.parametrize(
     "key",
     [
-        QuantSchemeKey("fp", 8, 8),
-        QuantSchemeKey("int", 4, 8),
-        QuantSchemeKey("hifp", 4, 8),
+        QuantSpec("fp", 8, 8),
+        QuantSpec("int", 4, 8),
+        QuantSpec("hifp", 4, 8),
     ],
 )
 def test_unsupported_ascend_scheme_is_rejected(key):
@@ -93,10 +100,13 @@ def test_cli_validator_requires_tensor_json_file(tmp_path):
 def test_cli_validator_does_not_require_global_quant_dtype(tmp_path):
     path = tmp_path / "layers.json"
     path.write_text("{}", encoding="utf-8")
+    source_path = tmp_path / "source.json"
+    source_path.write_text("{}", encoding="utf-8")
     args = SimpleNamespace(
         deploy_format="ascend",
         granularity="tensor",
         quant_layers_config=str(path),
+        source_config=str(source_path),
         quant_dtype="",
     )
 

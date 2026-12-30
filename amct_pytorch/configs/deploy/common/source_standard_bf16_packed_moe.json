@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "weights": [
+    {
+      "pattern": "*.weight",
+      "role": "linear",
+      "format": "bf16"
+    },
+    {
+      "pattern": "*.mlp.experts.gate_up_proj",
+      "role": "routed_experts",
+      "format": "bf16",
+      "layout": {
+        "expert_axis": 0,
+        "split": {"axis": 1, "parts": ["gate_proj", "up_proj"]}
+      },
+      "name": "{parent}.{expert}.{part}.weight"
+    },
+    {
+      "pattern": "*.mlp.experts.down_proj",
+      "role": "routed_experts",
+      "format": "bf16",
+      "layout": {"expert_axis": 0},
+      "name": "{parent}.{expert}.down_proj.weight"
+    }
+  ]
+}

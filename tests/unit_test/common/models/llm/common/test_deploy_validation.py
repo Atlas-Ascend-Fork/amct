@@ -21,6 +21,7 @@ import torch
 from safetensors.torch import save_file
 
 from amct_pytorch.common.models.llm.common.deployment.deploy_selection import QuantSpec
+from amct_pytorch.common.models.llm.common.deployment.schemes import get_quant_scheme
 
 
 def validate(path, quant_dtype="int"):
@@ -30,7 +31,7 @@ def validate(path, quant_dtype="int"):
     return module.validate_artifacts(
         path,
         SimpleNamespace(
-            module_quant_specs={"x": QuantSpec(quant_dtype, 8, 8)},
+            module_schemes={"x": get_quant_scheme(QuantSpec(quant_dtype, 8, 8))},
             selected_modules=frozenset({"x"}),
         ),
     )
@@ -176,9 +177,9 @@ def test_mixed_description_global_fields_are_not_tensors(tmp_path):
     )
     (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
     plan = SimpleNamespace(
-        module_quant_specs={
-            "mxfp8": QuantSpec("mxfp", 8, 8),
-            "mxfp4": QuantSpec("mxfp", 4, 8),
+        module_schemes={
+            "mxfp8": get_quant_scheme(QuantSpec("mxfp", 8, 8)),
+            "mxfp4": get_quant_scheme(QuantSpec("mxfp", 4, 8)),
         },
         selected_modules=frozenset({"mxfp8", "mxfp4"}),
     )
@@ -190,23 +191,23 @@ def test_mixed_description_global_fields_are_not_tensors(tmp_path):
     assert report["status"] == "passed"
 
 
-def test_mixed_contract_includes_per_module_activation_bits():
+def test_mixed_contract_includes_per_module_activation_bits(tmp_path):
     module = importlib.import_module(
         "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
     )
     plan = SimpleNamespace(
-        module_quant_specs={
-            "mxfp8": QuantSpec("mxfp", 8, 8),
-            "mxfp4": QuantSpec("mxfp", 4, 8),
-        }
+        selected_modules=frozenset({"mxfp8", "mxfp4"}),
+        module_schemes={
+            "mxfp8": get_quant_scheme(QuantSpec("mxfp", 8, 8)),
+            "mxfp4": get_quant_scheme(QuantSpec("mxfp", 4, 8)),
+        },
     )
 
-    quant_dtype, bits, contracts = module._resolve_plan_contracts(plan)
-
-    assert quant_dtype is None
-    assert bits is None
-    assert contracts["mxfp8"]["activation_bits"] == 8
-    assert contracts["mxfp4"]["activation_bits"] == 8
+    report = module.validate_artifacts(tmp_path, plan)
+    assert report["contract"] == {
+        "quant_schemes": [("mxfp", 4, 8), ("mxfp", 8, 8)],
+        "group_size": 32,
+    }
 
 
 def test_valid_mixed_int_hifp_contract_uses_zero_group_size(tmp_path):
@@ -221,9 +222,9 @@ def test_valid_mixed_int_hifp_contract_uses_zero_group_size(tmp_path):
         "hifp8.weight_scale": torch.ones(2, 1, dtype=torch.float32),
     }
     plan = SimpleNamespace(
-        module_quant_specs={
-            "int8": QuantSpec("int", 8, 8),
-            "hifp8": QuantSpec("hifp", 8, 8),
+        module_schemes={
+            "int8": get_quant_scheme(QuantSpec("int", 8, 8)),
+            "hifp8": get_quant_scheme(QuantSpec("hifp", 8, 8)),
         },
         selected_modules=frozenset({"int8", "hifp8"}),
     )
@@ -259,9 +260,9 @@ def test_mixed_contract_validation_reports_per_module_schemes(tmp_path):
         "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
     )
     plan = SimpleNamespace(
-        module_quant_specs={
-            "mxfp8": QuantSpec("mxfp", 8, 8),
-            "mxfp4": QuantSpec("mxfp", 4, 8),
+        module_schemes={
+            "mxfp8": get_quant_scheme(QuantSpec("mxfp", 8, 8)),
+            "mxfp4": get_quant_scheme(QuantSpec("mxfp", 4, 8)),
         },
         selected_modules=frozenset({"mxfp8", "mxfp4"}),
     )
@@ -310,9 +311,9 @@ def test_valid_mixed_contract_uses_shared_group_size(tmp_path):
         json.dumps(description), encoding="utf-8"
     )
     plan = SimpleNamespace(
-        module_quant_specs={
-            "mxfp8": QuantSpec("mxfp", 8, 8),
-            "mxfp4": QuantSpec("mxfp", 4, 8),
+        module_schemes={
+            "mxfp8": get_quant_scheme(QuantSpec("mxfp", 8, 8)),
+            "mxfp4": get_quant_scheme(QuantSpec("mxfp", 4, 8)),
         },
         selected_modules=frozenset({"mxfp8", "mxfp4"}),
     )
@@ -484,6 +485,234 @@ def test_validation_reads_only_auxiliary_tensor_values(artifacts, monkeypatch):
     monkeypatch.setattr(module, "safe_open", HeaderOnlyWeights)
     assert validate(path)["status"] == "passed"
     assert set(reads) == {"x.weight_scale", "x.weight_offset"}
+
+
+@pytest.mark.cpu
+def test_validation_detects_nested_text_config_language_model_mtp(tmp_path):
+    module = importlib.import_module(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_validation"
+    )
+    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+        MtpSelectionReport,
+        QuantSpec,
+        ResolvedDeployPlan,
+    )
+
+    mtp_mod = "model.language_model.layers.2.mlp.gate_proj"
+    tensors = {
+        "x.weight": torch.ones((2, 4), dtype=torch.int8),
+        "x.weight_scale": torch.ones((2, 1), dtype=torch.bfloat16),
+        "x.weight_offset": torch.zeros((2, 1), dtype=torch.bfloat16),
+        mtp_mod + ".weight": torch.ones((2, 4), dtype=torch.int8),
+        mtp_mod + ".weight_scale": torch.ones((2, 1), dtype=torch.bfloat16),
+        mtp_mod + ".weight_offset": torch.zeros((2, 1), dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "glm5_next",
+                "text_config": {
+                    "num_hidden_layers": 2,
+                    "num_nextn_predict_layers": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "total_size": sum(t.nbytes for t in tensors.values()),
+                },
+                "weight_map": dict.fromkeys(tensors, "model.safetensors"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "quant_model_description.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "model_quant_type": "W8A8_DYNAMIC",
+                "metadata": {},
+                "group_size": 0,
+                "is_rot_used": False,
+                "x.weight": "W8A8_DYNAMIC",
+                "x.weight_scale": "W8A8_DYNAMIC",
+                "x.weight_offset": "W8A8_DYNAMIC",
+                mtp_mod + ".weight": "W8A8_DYNAMIC",
+                mtp_mod + ".weight_scale": "W8A8_DYNAMIC",
+                mtp_mod + ".weight_offset": "W8A8_DYNAMIC",
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = QuantSpec("int", 8, 8)
+    plan = ResolvedDeployPlan(
+        module_schemes={"x": get_quant_scheme(spec), mtp_mod: get_quant_scheme(spec)},
+        ignored_modules=frozenset(),
+        unselected_weight_modules=frozenset(),
+        match_counts={"*": 2},
+        mtp=MtpSelectionReport(frozenset({mtp_mod}), frozenset(), frozenset({mtp_mod})),
+    )
+    report = module.validate_artifacts(tmp_path, plan)
+    assert report["status"] == "failed"
+    assert any("MTP must remain FLOAT" in err for err in report["errors"])
+
+
+def test_validate_artifacts_rejects_quantized_model_mtp_layers(artifacts):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_validation import (
+        validate_artifacts,
+    )
+
+    path, tensors, index, description, write = artifacts
+    mtp_mod = "model.mtp_layers.0.mlp.down_proj"
+    tensors[mtp_mod + ".weight"] = torch.ones((2, 2), dtype=torch.int8)
+    tensors[mtp_mod + ".weight_scale"] = torch.ones((2, 1), dtype=torch.bfloat16)
+    tensors[mtp_mod + ".weight_offset"] = torch.zeros((2, 1), dtype=torch.bfloat16)
+    for suffix in (".weight", ".weight_scale", ".weight_offset"):
+        key = mtp_mod + suffix
+        index["weight_map"][key] = "one.safetensors"
+        description[key] = "W8A8_DYNAMIC"
+        index["metadata"]["total_size"] += (
+            tensors[key].numel() * tensors[key].element_size()
+        )
+    write()
+    spec = QuantSpec("int", 8, 8)
+    plan = SimpleNamespace(
+        module_schemes={"x": get_quant_scheme(spec), mtp_mod: get_quant_scheme(spec)},
+        selected_modules=frozenset({"x", mtp_mod}),
+        mtp=None,
+    )
+    report = validate_artifacts(path, plan)
+    assert report["status"] == "failed"
+    assert any("MTP must remain FLOAT" in err for err in report["errors"])
+
+
+@pytest.mark.parametrize(
+    "source_dtype, value, error",
+    [
+        ("I64", torch.arange(3), None),
+        ("I32", torch.arange(3, dtype=torch.int32), None),
+        ("I32", torch.arange(3), "dtype"),
+        ("I64", torch.arange(3, dtype=torch.float32), "dtype"),
+        ("BF16", torch.arange(3, dtype=torch.float32), "dtype"),
+        ("I64", torch.arange(3).reshape(1, 3), "shape"),
+        ("I64", None, "missing"),
+    ],
+)
+def test_passthrough_requires_source_key_dtype_and_shape(
+    artifacts, source_dtype, value, error
+):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_validation import (
+        validate_artifacts,
+    )
+
+    from amct_pytorch.common.models.llm.common.deployment.weight_conversion_types import (
+        TensorRef,
+    )
+
+    path, tensors, index, description, write = artifacts
+    key = "model.lookup.offsets"
+    if value is not None:
+        tensors[key] = value
+        index["metadata"]["total_size"] += value.numel() * value.element_size()
+        index["weight_map"][key] = "one.safetensors"
+        description[key] = "FLOAT"
+        write()
+    plan = SimpleNamespace(
+        module_schemes={"x": get_quant_scheme(QuantSpec("int", 8, 8))},
+        selected_modules=frozenset({"x"}),
+        passthrough_tensors={
+            key: TensorRef("one.safetensors", key, source_dtype, (3,))
+        },
+    )
+    report = validate_artifacts(path, plan)
+    if error is None:
+        assert report["status"] == "passed"
+        assert validate(path)["error_counts"]["dtype"] == 1
+    else:
+        assert report["status"] == "failed"
+        assert report["error_counts"][error] == 1
+
+
+def test_passthrough_uses_source_headers_not_rank_dtype_or_suffix(tmp_path):
+    from amct_pytorch.common.models.llm.common.deployment.config_source_layout import (
+        ConfigSourceLayout,
+    )
+    from amct_pytorch.common.models.llm.common.deployment.source_checkpoint import (
+        inspect_source_checkpoint,
+    )
+
+    (tmp_path / "config.json").write_text("{}")
+    buffers = {
+        "lookup.offsets": torch.arange(3),
+        "lookup.table.weight": torch.arange(6, dtype=torch.int32).reshape(2, 3),
+        "flags": torch.tensor(True),
+        "conv.weight": torch.ones(2, 1, 4, dtype=torch.bfloat16),
+        "norm.weight": torch.ones(3, dtype=torch.float32),
+    }
+    linear = "proj.weight"
+    save_file(
+        {**buffers, linear: torch.ones(4, 32, dtype=torch.bfloat16)},
+        tmp_path / "model.safetensors",
+    )
+    layout = ConfigSourceLayout(
+        {
+            "version": 1,
+            "weights": [{"pattern": linear, "role": "linear", "format": "bf16"}],
+        }
+    )
+    plan = inspect_source_checkpoint(tmp_path, layout_adapter=layout)
+    assert not plan.diagnostics
+    assert set(plan.weights) == {linear}
+    assert set(plan.passthrough_tensors) == set(buffers)
+    assert plan.passthrough_tensors["lookup.table.weight"].storage_dtype == "I32"
+    for key, ref in plan.passthrough_tensors.items():
+        assert ref.storage_shape == tuple(buffers[key].shape)
+
+
+def test_mxfp_rejects_reserved_ue8m0_scale_code(tmp_path):
+    from amct_pytorch.common.models.llm.common.deployment.deploy_validation import (
+        validate_artifacts,
+    )
+
+    tensors = {
+        "x.weight": torch.ones((4, 32), dtype=torch.float8_e4m3fn),
+        "x.weight_scale": torch.full((4, 1), 127, dtype=torch.uint8),
+    }
+    tensors["x.weight_scale"][0, 0] = 0xFF
+    save_file(tensors, tmp_path / "one.safetensors")
+    total = sum(t.numel() * t.element_size() for t in tensors.values())
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": total},
+                "weight_map": dict.fromkeys(tensors, "one.safetensors"),
+            }
+        )
+    )
+    (tmp_path / "quant_model_description.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "model_quant_type": "W8A8_MXFP8",
+                "group_size": 32,
+                "x.weight": "W8A8_MXFP8",
+                "x.weight_scale": "W8A8_MXFP8",
+            }
+        )
+    )
+    plan = SimpleNamespace(
+        module_schemes={"x": get_quant_scheme(QuantSpec("mxfp", 8, 8))},
+        selected_modules=frozenset({"x"}),
+    )
+    report = validate_artifacts(tmp_path, plan)
+    assert report["status"] == "failed"
+    assert report["error_counts"]["values"] == 1
 
 
 def test_hif4_scale_expects_trailing_group_dim(tmp_path):

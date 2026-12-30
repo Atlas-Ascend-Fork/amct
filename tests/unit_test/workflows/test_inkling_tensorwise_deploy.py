@@ -15,16 +15,118 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
-"""Check mixed-source tensorwise quantization and reload the output shards."""
+"""Check mixed-source Inkling tensorwise quantization and BF16 dequantization."""
 
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
 from amct_pytorch.cli.llm.deploy import main
+from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
+    adapt_payload,
+    make_description_from_plan,
+)
+from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
+    DeploySelection,
+    QuantLayerRule,
+    QuantSpec,
+)
+from amct_pytorch.common.models.llm.common.deployment.schemes import get_quant_scheme
+from amct_pytorch.common.models.llm.common.deployment.weight_dequantization import (
+    ue8m0_codes,
+)
+from amct_pytorch.quantization.dtypes.int import QuantDequantInt
+from amct_pytorch.quantization.dtypes.mxfp import QuantDequantMx
+
+
+def _write_mini_inkling_source_config(path):
+    nvfp4_stacked_aux = {
+        "block_scale": {"key": "{key}_scale", "select": "same"},
+        "amax": {"key": "{key}_amax", "select": "expert"},
+        "outer_scale_denominator": {
+            "key": "{key}_outer_scale_denominator",
+            "select": "all",
+        },
+    }
+    nvfp4_plain_aux = {
+        "block_scale": "{key}_scale",
+        "amax": "{key}_amax",
+        "outer_scale_denominator": "{key}_outer_scale_denominator",
+    }
+    mxfp8_stacked_aux = {"block_scale": {"key": "{key}_scale", "select": "same"}}
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "supplemental_shards": ["mtp.safetensors"],
+                "weights": [
+                    {
+                        "pattern": "model.llm.layers.0.mlp.experts.w13_weight",
+                        "role": "routed_experts",
+                        "format": "nvfp4",
+                        "layout": {
+                            "expert_axis": 0,
+                            "split": {
+                                "axis": 1,
+                                "parts": ["gate", "up"],
+                                "mode": "interleaved",
+                            },
+                        },
+                        "name": "{parent}.{expert}.{part}_proj.weight",
+                        "aux": nvfp4_stacked_aux,
+                    },
+                    {
+                        "pattern": "model.llm.layers.0.mlp.experts.w2_weight",
+                        "role": "routed_experts",
+                        "format": "nvfp4",
+                        "layout": {"expert_axis": 0},
+                        "name": "{parent}.{expert}.down_proj.weight",
+                        "aux": nvfp4_stacked_aux,
+                    },
+                    {
+                        "pattern": "model.llm.layers.0.self_attn.q_proj.weight",
+                        "role": "attention",
+                        "format": "nvfp4",
+                        "aux": nvfp4_plain_aux,
+                    },
+                    {
+                        "pattern": "model.llm.layers.1.mlp.experts.w13_weight",
+                        "role": "routed_experts",
+                        "format": "mxfp8",
+                        "layout": {
+                            "expert_axis": 0,
+                            "split": {
+                                "axis": 1,
+                                "parts": ["gate", "up"],
+                                "mode": "interleaved",
+                            },
+                        },
+                        "name": "{parent}.{expert}.{part}_proj.weight",
+                        "aux": mxfp8_stacked_aux,
+                    },
+                    {
+                        "pattern": "model.llm.layers.1.mlp.experts.w2_weight",
+                        "role": "routed_experts",
+                        "format": "mxfp8",
+                        "layout": {"expert_axis": 0},
+                        "name": "{parent}.{expert}.down_proj.weight",
+                        "aux": mxfp8_stacked_aux,
+                    },
+                    {
+                        "pattern": "model.llm.layers.1.self_attn.q_proj.weight",
+                        "role": "attention",
+                        "format": "mxfp8",
+                        "aux": {"block_scale": "{key}_scale"},
+                    },
+                ],
+            }
+        )
+    )
+    return path
 
 
 @pytest.mark.parametrize(
@@ -56,15 +158,12 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
         "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
     }
     (source / "config.json").write_text(json.dumps(config))
-    groups = []
     weights = {"router.bias": torch.tensor([1.25], dtype=torch.float32)}
     expected = dict(weights)
     scales = {}
     for layer, fmt in enumerate(("nvfp4", "mxfp8")):
-        names = []
         for proj, rows in (("w13", 64), ("w2", 32)):
             name = f"model.llm.layers.{layer}.mlp.experts.{proj}_weight"
-            names.append(name)
             if fmt == "nvfp4":
                 weights[name] = torch.full((2, rows, 16), 0xB2, dtype=torch.uint8)
                 scales[name + "_amax"] = torch.tensor([2.0, 4.0])
@@ -85,10 +184,8 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
                     (2, rows, 1), 128, dtype=torch.uint8
                 )
                 expected[name] = torch.full((2, rows, 32), 2.0, dtype=torch.bfloat16)
-        # Use one matrix with the same encoding as w2, but with no expert axis.
         dense = f"model.llm.layers.{layer}.self_attn.q_proj.weight"
         packed = f"model.llm.layers.{layer}.mlp.experts.w2_weight"
-        names.append(dense)
         weights[dense] = weights[packed][1].clone()
         scales[dense + "_scale"] = scales[packed + "_scale"][1].clone()
         if fmt == "nvfp4":
@@ -97,9 +194,9 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
                 packed + "_outer_scale_denominator"
             ].clone()
         expected[dense] = expected[packed][1].clone()
-        groups.append({"compute_dtype": fmt, "tensors": names})
-    recipe = {"quant_method": "inkling2", "model": {"parameter_groups": groups}}
-    (source / "hf_quant_config.json").write_text(json.dumps(recipe))
+    (source / "hf_quant_config.json").write_text(
+        json.dumps({"quant_method": "inkling2"})
+    )
     if missing_scale:
         missing_key = next(key for key in scales if key.endswith("_scale"))
         del scales[missing_key]
@@ -107,7 +204,6 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
     source_shard = "model-00001-of-00001.safetensors"
     source_parts = {source_shard: source_tensors}
     if bf16:
-        # Keep scales in a separate shard to exercise index-based lookups.
         source_parts = {
             "model-00001-of-00003.safetensors": {
                 k: v for k, v in weights.items() if ".layers.1." not in k
@@ -130,6 +226,7 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
         json.dumps({"weight_map": mapping, "metadata": {"tag": "test"}})
     )
     save_file({"mtp": torch.ones(1)}, str(source / "mtp.safetensors"))
+    src_cfg = _write_mini_inkling_source_config(tmp_path / "source_config.json")
     rules = tmp_path / "rules.json"
     target_dtype, bits = ("mxfp", 4) if device == "npu:0" else ("int", 8)
     rules.write_text(
@@ -137,12 +234,11 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
             {
                 "quant_layers": [
                     {
-                        "pattern": pattern,
+                        "pattern": "*.experts.0.gate_proj",
                         "quant_dtype": target_dtype,
                         "w_bits": bits,
                         "a_bits": 8,
                     }
-                    for pattern in ("*.experts.0.gate_proj", "*.self_attn.q_proj")
                 ]
             }
         )
@@ -158,6 +254,8 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
             "tensor",
             "--model_name",
             "inkling2_mini",
+            "--source_config",
+            str(src_cfg),
             "--quant_layers_config",
             str(rules),
             "--model",
@@ -170,37 +268,9 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
             str(output),
         ],
     )
-    from amct_pytorch.common.models.llm.inkling.inkling2_mini import (
-        inkling2_mini as adapter,
-    )
-
-    decode = adapter._decode_expert_rows
-    decoded_formats = set()
-
-    def observe_decode(weight, scale, fmt, **kwargs):
-        assert str(weight.device) == str(scale.device) == device
-        assert all(
-            str(value.device) == device
-            for value in kwargs.values()
-            if value is not None
-        )
-        decoded_formats.add(fmt)
-        return decode(weight, scale, fmt, **kwargs)
-
-    monkeypatch.setattr(adapter, "_decode_expert_rows", observe_decode)
-    payload_inputs = {}
-    export_payload = adapter.quant_payload
-
-    def observe_payload(quant_cls, name, weight, bit, **kwargs):
-        assert str(weight.device) == device
-        payload_inputs[name] = weight.detach().cpu().clone()
-        return export_payload(quant_cls, name, weight, bit, **kwargs)
-
-    monkeypatch.setattr(adapter, "quant_payload", observe_payload)
     if missing_scale:
-        with pytest.raises(KeyError) as exc_info:
+        with pytest.raises(ValueError, match=missing_key):
             main()
-        assert exc_info.value.args == (missing_key,)
         return
     main()
     index = json.loads((output / index_name).read_text())
@@ -219,19 +289,9 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
     assert not (output / "hf_quant_config.json").exists()
     assert (source / "hf_quant_config.json").is_file()
     assert (output / "quant_model_description.json").is_file() == (not bf16)
-    assert decoded_formats == {"nvfp4", "mxfp8"}
-    assert len(payload_inputs) == (0 if bf16 else 4)
     for original, weight in expected.items():
         if original.endswith(".self_attn.q_proj.weight"):
-            if bf16:
-                torch.testing.assert_close(actual[original], weight, atol=0, rtol=0)
-            else:
-                torch.testing.assert_close(
-                    payload_inputs[original], weight, atol=0, rtol=0
-                )
-                assert actual[original].dtype == (
-                    torch.uint8 if bits == 4 else torch.int8
-                )
+            torch.testing.assert_close(actual[original], weight, atol=0, rtol=0)
             continue
         if original in {"router.bias", "embed.weight"}:
             torch.testing.assert_close(actual[original], weight)
@@ -246,12 +306,32 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
             for part, expected_matrix in projections.items():
                 key = f"{prefix}.{expert}.{part}.weight"
                 if not bf16 and expert == 0 and part == "gate_proj":
-                    torch.testing.assert_close(
-                        payload_inputs[key], expected_matrix, atol=0, rtol=0
-                    )
-                    assert actual[key].dtype == (
-                        torch.uint8 if bits == 4 else torch.int8
-                    )
+                    module_prefix = f"{prefix}.{expert}.{part}"
+                    if bits == 4:
+                        ref = QuantDequantMx(bits=4).export_deploy(expected_matrix)
+                        expected_q = {
+                            key: ref["qweight"].view(torch.uint8),
+                            module_prefix + ".weight_scale": ue8m0_codes(
+                                ref["weight_scale"]
+                            ),
+                        }
+                    else:
+                        ref = QuantDequantInt(bits=8).export_deploy(expected_matrix)
+                        expected_q = adapt_payload(
+                            key,
+                            {
+                                key: ref["qweight"],
+                                module_prefix + ".weight_scale": ref["weight_scale"],
+                            },
+                            quant_dtype="int",
+                            weight_bits=8,
+                            activation_bits=8,
+                        )
+                    for q_key, q_tensor in expected_q.items():
+                        assert actual[q_key].dtype == q_tensor.dtype
+                        torch.testing.assert_close(
+                            actual[q_key], q_tensor, atol=0, rtol=0
+                        )
                 else:
                     torch.testing.assert_close(
                         actual[key], expected_matrix, atol=0, rtol=0
@@ -267,18 +347,15 @@ def test_mixed_checkpoint_export(tmp_path, monkeypatch, device, missing_scale, b
 @pytest.mark.cpu
 @pytest.mark.parametrize("reverse_order", [False, True])
 def test_inkling_mixed_description(reverse_order):
-    from types import SimpleNamespace
-
-    from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
-        QuantSpec,
+    schemes = [
+        ("four", get_quant_scheme(QuantSpec("mxfp", 4, 8))),
+        ("eight", get_quant_scheme(QuantSpec("mxfp", 8, 8))),
+    ]
+    module_schemes = dict(reversed(schemes) if reverse_order else schemes)
+    plan = SimpleNamespace(
+        module_schemes=module_schemes,
+        selected_modules=frozenset(module_schemes),
     )
-    from amct_pytorch.common.models.llm.inkling.inkling2_mini import Inkling2Mini
-
-    specs = [("four", QuantSpec("mxfp", 4, 8)), ("eight", QuantSpec("mxfp", 8, 8))]
-    adapter = SimpleNamespace(
-        _deploy_specs=dict(reversed(specs) if reverse_order else specs)
-    )
-    selected = frozenset(adapter._deploy_specs)
     expected = {
         "four.weight": "W4A8_MXFP",
         "four.weight_scale": "W4A8_MXFP",
@@ -287,32 +364,16 @@ def test_inkling_mixed_description(reverse_order):
         "model.norm.weight": "FLOAT",
     }
     names = set(expected)
-    assert Inkling2Mini.make_description(adapter, names, selected) == {
+    assert make_description_from_plan(names, plan) == {
         "group_size": 32,
         **expected,
     }
     with pytest.raises(ValueError, match=r"four\.weight_scale"):
-        Inkling2Mini.make_description(adapter, names - {"four.weight_scale"}, selected)
-
-
-@pytest.mark.cpu
-def test_missing_recipe_identifies_source_directory(tmp_path):
-    from amct_pytorch.common.models.llm.inkling.inkling2_mini.inkling2_mini import (
-        _source_groups,
-    )
-
-    with pytest.raises(
-        FileNotFoundError,
-        match="Set --model to the original Inkling2 Mini checkpoint directory",
-    ) as err:
-        _source_groups(tmp_path)
-    assert err.value.filename == str(tmp_path / "hf_quant_config.json")
+        make_description_from_plan(names - {"four.weight_scale"}, plan)
 
 
 @pytest.mark.cpu
 def test_only_tensor_deploy_accepts_inkling():
-    from types import SimpleNamespace
-
     from amct_pytorch.common.models.llm.inkling.inkling2_mini import Inkling2Mini
 
     with pytest.raises(ValueError, match="only deploy --granularity tensor"):
@@ -323,6 +384,17 @@ def test_only_tensor_deploy_accepts_inkling():
 def test_bf16_requires_adapter_support(tmp_path, monkeypatch):
     rules = tmp_path / "rules.json"
     rules.write_text(json.dumps({"mode": "dequantize", "output_dtype": "bf16"}))
+    src_cfg = tmp_path / "source_config.json"
+    src_cfg.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "weights": [
+                    {"pattern": "*.weight", "role": "linear", "format": "bf16"}
+                ],
+            }
+        )
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -334,6 +406,8 @@ def test_bf16_requires_adapter_support(tmp_path, monkeypatch):
             "qwen3",
             "--device",
             "cpu",
+            "--source_config",
+            str(src_cfg),
             "--quant_layers_config",
             str(rules),
             "--model",
@@ -342,6 +416,24 @@ def test_bf16_requires_adapter_support(tmp_path, monkeypatch):
             str(tmp_path / "out"),
         ],
     )
-    with pytest.raises(ValueError, match="qwen3 does not support tensorwise BF16"):
+    with pytest.raises(ValueError, match="does not support.*BF16"):
         main()
     assert not (tmp_path / "out").exists()
+
+
+def test_inkling_rejects_ignored_hifp_before_loading_source(tmp_path):
+    from amct_pytorch.common.models.llm.inkling.inkling2_mini import Inkling2Mini
+
+    selection = DeploySelection(
+        (
+            QuantLayerRule("a", QuantSpec("int", 8, 8)),
+            QuantLayerRule("b", QuantSpec("hifp", 8, 8)),
+        ),
+        ignore_layers=("b",),
+    )
+    with pytest.raises(ValueError, match="Inkling2.*INT and MXFP.*hifp"):
+        Inkling2Mini(
+            SimpleNamespace(
+                granularity="tensor", model=tmp_path, deploy_selection=selection
+            )
+        )

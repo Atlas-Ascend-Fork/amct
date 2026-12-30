@@ -312,7 +312,7 @@ grep 'PPL:' outputs/quick_start_qwen3_5_9b_mxfp_a4w4/quant_eval/logs/eval_qwen3_
 
 ### 8.1 导出部署权重
 
-当前 `deploy` CLI 使用 `--granularity tensor`，并要求结构化的 `--quant_layers_config` JSON。本文前面的 PTQ 命令使用 `--granularity block`，部署导出时需要根据目标推理框架准备对应的 tensorwise 配置，并单独检查导出权重、索引和加载结果。
+当前 `deploy` CLI 使用 `--granularity tensor`，并要求显式传入 `--source_config`（如标准 BF16 模型复用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`）与结构化的 `--quant_layers_config` JSON。本文前面的 PTQ 命令使用 `--granularity block`，部署导出时需要根据目标推理框架准备对应的 tensorwise 配置，并单独检查导出权重、索引和加载结果。
 
 ### 8.2 部署限制
 
@@ -338,7 +338,7 @@ grep 'PPL:' outputs/quick_start_qwen3_5_9b_mxfp_a4w4/quant_eval/logs/eval_qwen3_
 | 显存不足 | 确认 `granularity=block`；PTQ 可先减小 `cali_bsz`；修改序列长度或校准样本数后需重新提取数据并记录口径 |
 | BF16 模式拒绝位宽配置 | 基线使用 `bf16.yaml`，不要使用 `w4a4.yaml` |
 | 量化 PPL 异常或缺少参数 | 按层类型检查 `layer_*_linear_attn.pt`、`layer_*_self_attn.pt` 和 32 层 MLP 参数，以及模型、算法、dtype、位宽和目标的一致性 |
-| 部署命令提示 `Deployment requires --granularity tensor` | 当前 `deploy` CLI 只接受 tensor 粒度，并要求结构化的 `--quant_layers_config` JSON |
+| 部署命令提示 `Deployment requires --granularity tensor` 或缺少 `--source_config` | 当前 `deploy` CLI 只接受 tensor 粒度，并要求同时提供 `--source_config` 与结构化的 `--quant_layers_config` JSON |
 
 更多问题见 [问题排查](../07_troubleshooting/01_troubleshooting.md)。
 

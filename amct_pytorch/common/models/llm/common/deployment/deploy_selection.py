@@ -17,30 +17,34 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field as dataclass_field, replace
 from fnmatch import fnmatchcase
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from amct_pytorch.quantization.bit_policy import BitPolicy
 
 from .schemes import (
-    QuantSchemeKey,
-    get_quant_scheme,
+    QuantScheme,
+    QuantSpec,
+    configured_schemes,
+    effective_schemes,
     resolve_deploy_platform,
     validate_platform_quant_scheme,
-    validate_selection_quant_scheme,
+    validate_quant_spec,
 )
 
 
-@dataclass(frozen=True)
-class QuantSpec:
-    """Quantization scheme assigned to one checkpoint module."""
-
-    quant_dtype: str
-    weight_bits: int
-    activation_bits: int
+if TYPE_CHECKING:
+    from .weight_conversion_types import (
+        SourceCheckpointPlan,
+        TensorRef,
+        WeightConversionJob,
+    )
 
 
 @dataclass(frozen=True)
@@ -98,52 +102,139 @@ class ResolvedDeployPlan:
     (for example, ``model.layers.0.self_attn.o_proj``).
 
     Attributes:
-        module_quant_specs: Selected module name to explicit QuantSpec. Modules
-            are matched by quant_layers after ignore_layers takes precedence.
-            Every selected module has a .weight tensor.
-        selected_weight_keys: Exact checkpoint keys to quantize, formed by
-            appending .weight to each selected module name. Biases are excluded.
+        module_schemes: The sole module-level quantization mapping. After JSON
+            matching and ``ignore_layers``, keys are selected full logical
+            module names without wildcards or trailing ``.weight``. Values are
+            shared registry ``QuantScheme`` instances (original spec:
+            ``scheme.spec``). Model checks, conversion, description and artifact
+            validation share this mapping. Unselected modules are absent even if
+            they require dequantization. Pure BF16 / dequant-only export may
+            have an empty mapping.
         ignored_modules: Existing parameter-bearing modules matched explicitly
-            by JSON ignore_layers, including matches outside quant_layers.
-            This is not the set of all modules left unquantized.
-        unselected_weight_modules: All checkpoint modules with .weight tensors
-            minus selected_modules. Legacy metadata combines this set with
-            ignored_modules so unselected weights are not advertised as quantized.
+            by JSON ``ignore_layers``, including matches outside
+            ``quant_layers``. This is not the set of all modules left
+            unquantized.
+        unselected_weight_modules: All checkpoint modules with ``.weight`` (or
+            legacy ``.weight_packed``) tensors minus ``selected_modules``.
+            Legacy metadata combines this set with ``ignored_modules`` so
+            unselected weights are not advertised as quantized.
         match_counts: Raw checkpoint module hit count for each unique JSON
-            pattern, before ignore precedence. Zero-hit ignore rules remain here.
+            pattern, before ignore precedence. Zero-hit ignore rules remain
+            here.
         mtp: Observed MTP modules and their ignored/selected subsets, used for
             validation and logging without changing selection.
         unmatched_ignore_patterns: JSON ignore patterns with zero checkpoint
-            module matches; retained for warning logs and configuration auditing.
+            module matches; retained for warning logs and configuration
+            auditing.
+        weight_conversion_jobs: Logical weight key (``<module>.weight``) mapped
+            to its planned ``WeightConversionJob`` after
+            ``attach_weight_conversion_jobs()`` runs. Covers selected quantized
+            weights, unselected low-precision weights requiring ``to_bf16``,
+            and unselected sliced/renamed BF16 weights. Empty before job
+            attachment or in legacy MXFP4/HiF4 compatibility runs.
+        passthrough_tensors: Physical tensor key mapped to its source
+            ``TensorRef`` for tensors copied verbatim into output shards (stage-1
+            non-target tensors plus stage-2 unselected identity BF16/FP32
+            weights). ``None`` means conversion jobs have not been attached yet;
+            an empty mapping ``{}`` means job attachment completed and there are
+            legitimately no passthrough tensors.
+        approved_mtp: Subset of ``mtp.selected`` explicitly approved by the
+            model adapter's ``supports_mtp_quantization()`` hook. Only approved
+            MTP modules may relax the FLOAT-only MTP validation invariant.
     """
 
-    module_quant_specs: dict[str, QuantSpec]
-    selected_weight_keys: frozenset[str]
+    module_schemes: Mapping[str, QuantScheme]
     ignored_modules: frozenset[str]
     unselected_weight_modules: frozenset[str]
     match_counts: dict[str, int]
     mtp: MtpSelectionReport
     unmatched_ignore_patterns: frozenset[str] = frozenset()
+    weight_conversion_jobs: Mapping[str, WeightConversionJob] = dataclass_field(
+        default_factory=dict
+    )
+    # None 表示尚未挂载转换任务（未初始化）；空字典 {} 表示已初始化且合法无透传张量。
+    passthrough_tensors: Mapping[str, TensorRef] | None = None
+    # Only explicit adapter approvals may relax the FLOAT-only MTP invariant.
+    approved_mtp: frozenset[str] = frozenset()
+
+    @property
+    def module_quant_specs(self) -> dict[str, QuantSpec]:
+        """Per-module QuantSpec compatibility view for HiF4/legacy callers."""
+        return {name: scheme.spec for name, scheme in self.module_schemes.items()}
+
+    @property
+    def passthrough_map(self) -> dict[str, str]:
+        """Final physical tensor-to-shard routing derived from passthrough_tensors."""
+        if not self.passthrough_tensors:
+            return {}
+        return {name: ref.shard for name, ref in self.passthrough_tensors.items()}
 
     @property
     def selected_modules(self):
-        """Return modules with an explicit quantization plan."""
-        return frozenset(self.module_quant_specs)
+        """Return logical module names that have an explicit quantization plan."""
+        return frozenset(self.module_schemes)
+
+    @cached_property
+    def selected_weight_keys(self):
+        """Exact logical weight keys (``<module>.weight``) selected for quantization."""
+        return frozenset(name + ".weight" for name in self.module_schemes)
 
     @property
     def module_bits(self):
-        """Compatibility view for callers not migrated to QuantSpec yet."""
+        """Per-module ``(weight_bits, activation_bits)`` pairs for MTP logging."""
         return {
-            name: (spec.weight_bits, spec.activation_bits)
-            for name, spec in self.module_quant_specs.items()
+            name: (scheme.weight_bits, scheme.activation_bits)
+            for name, scheme in self.module_schemes.items()
         }
 
     @property
     def quant_layers(self):
-        """Return selected module names mapped to weight bits for conversion."""
+        """Per-module weight bitwidth view for legacy conversion helpers."""
         return {
-            name: spec.weight_bits for name, spec in self.module_quant_specs.items()
+            name: scheme.weight_bits for name, scheme in self.module_schemes.items()
         }
+
+
+def _selection_uses_hifp4(selection) -> bool:
+    if not isinstance(selection, DeploySelection):
+        return False
+    return any(
+        isinstance(rule, QuantLayerRule)
+        and rule.quant_spec.quant_dtype == "hifp"
+        and rule.quant_spec.weight_bits == 4
+        for rule in selection.quant_layers
+    )
+
+
+def is_legacy_mxfp4_hif4_deploy(args, selection=None) -> bool:
+    """Return whether args opt into upstream MXFP4->BF16->HiF4 compat mode.
+
+    Standard tensorwise deployment requires ``--source_config`` and routes
+    through ``ConfigSourceLayout`` + Generic Conversion. Only legacy MXFP4/HiF4
+    invocations without ``--source_config`` use the upstream compatibility path.
+    """
+    if getattr(args, "source_config", None) is not None:
+        return False
+    if (
+        getattr(args, "allow_quantized_source", False)
+        or getattr(args, "keep_mxfp_scales", False)
+        or getattr(args, "hif4_scale_format", None) == "e6m0"
+    ):
+        return True
+    sel = (
+        selection if selection is not None else getattr(args, "deploy_selection", None)
+    )
+    if _selection_uses_hifp4(sel):
+        return True
+    selection_path = getattr(args, "quant_layers_config", None)
+    if sel is None and selection_path and Path(selection_path).is_file():
+        try:
+            loaded = load_deploy_selection(selection_path)
+        except ValueError:
+            return False
+        if _selection_uses_hifp4(loaded):
+            return True
+    return False
 
 
 def _prepare_tensor_deploy_args(args):
@@ -157,6 +248,18 @@ def _prepare_tensor_deploy_args(args):
             "Configured tensor deployment requires --quant_layers_config"
         )
     if selection.dequantize_to_bf16:
+        if getattr(args, "source_config", None) is not None:
+            # CLI parsing may precede model registration. The workflow also
+            # checks the concrete adapter before creating an output directory.
+            from amct_pytorch.common.models import MODEL_REGISTRY
+
+            model = getattr(args, "model_name", None)
+            if model in MODEL_REGISTRY and not callable(
+                getattr(MODEL_REGISTRY.get(model), "prepare_configured_bf16_plan", None)
+            ):
+                raise ValueError(
+                    "--source_config does not support BF16 dequantization for this model"
+                )
         for key in ("quant_target", "quant_dtype", "bit_config"):
             if getattr(args, key, None):
                 raise ValueError(f"BF16 dequantization does not consume --{key}")
@@ -166,30 +269,66 @@ def _prepare_tensor_deploy_args(args):
             "Configured tensor deployment JSON must use structured rules with "
             "pattern, quant_dtype, w_bits, and a_bits"
         )
-    scheme = validate_selection_quant_scheme(selection)
-    if scheme is None and not getattr(args, "allow_quantized_source", False):
-        raise ValueError(
-            "Deployment requires a nonempty quantization scheme "
-            "(or pass --allow_quantized_source for MXFP4→BF16 dequant-only)"
-        )
+    if not selection.quant_layers:
+        if getattr(args, "source_config", None) is not None:
+            raise ValueError(
+                "--source_config tensor deployment requires nonempty quant_layers "
+                "(for BF16 dequantization, use mode='dequantize' with "
+                "output_dtype='bf16' on a supported model)"
+            )
+        if not getattr(args, "allow_quantized_source", False):
+            raise ValueError(
+                "Deployment requires a nonempty quantization scheme "
+                "(or pass --allow_quantized_source for MXFP4→BF16 dequant-only)"
+            )
     if getattr(args, "quant_target", None):
         logger.warning(
             "Tensor JSON selection replaces quant_target; quant_target is not used"
         )
 
 
+_TENSOR_UNSUPPORTED_ARGS = (
+    "algos",
+    "attn_linear_param_dir",
+    "attn_cache_param_dir",
+    "moe_mlp_param_dir",
+)
+
+
+def validate_deploy_output_dir(
+    model_path, output_dir, *, label: str = "Deployment"
+) -> None:
+    """Ensure deployment output does not overlap source and is new or empty."""
+    source = Path(model_path).resolve()
+    output = Path(output_dir).resolve()
+    if source == output or source in output.parents or output in source.parents:
+        raise ValueError(f"{label} output and source directories must not overlap")
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError(f"{label} output directory must be new or empty")
+
+
 def validate_deploy_cli_args(args):
     """Validate deploy-only CLI shape before loading a model or checkpoint."""
     selection_path = getattr(args, "quant_layers_config", None)
+    source_path = getattr(args, "source_config", None)
+    granularity = getattr(args, "granularity", None)
+    if source_path is not None and granularity != "tensor":
+        raise ValueError("--source_config requires --granularity tensor")
     if selection_path is not None and not Path(selection_path).is_file():
         raise ValueError(
             f"quant_layers_config must be an existing file: {selection_path}"
         )
 
-    if getattr(args, "granularity", None) != "tensor":
+    if granularity != "tensor":
         raise ValueError("Deployment requires --granularity tensor")
     if not selection_path:
         raise ValueError("Deployment requires --quant_layers_config")
+    if not source_path:
+        if not is_legacy_mxfp4_hif4_deploy(args):
+            raise ValueError("Tensor deployment requires --source_config")
+        return
+    if not Path(source_path).is_file():
+        raise ValueError(f"--source_config must be an existing file: {source_path}")
 
 
 def _quant_pattern(rule):
@@ -213,45 +352,66 @@ def get_structured_quant_spec(selection, module_name):
     return matches[0]
 
 
-def _validate_quant_spec(spec, path):
-    if not isinstance(spec.quant_dtype, str) or spec.quant_dtype not in {
-        "int",
-        "mxfp",
-        "hifp",
-    }:
-        raise ValueError(
-            f"{path}.quant_dtype={spec.quant_dtype!r}: expected 'int', 'mxfp', or 'hifp'"
+def _config_int(config, key: str) -> int:
+    if config is None:
+        return 0
+    candidates = []
+    if isinstance(config, Mapping):
+        text = config.get("text_config")
+        if isinstance(text, Mapping):
+            candidates.append(text)
+        candidates.append(config)
+        for cfg in candidates:
+            value = cfg.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        return 0
+    text = getattr(config, "text_config", None)
+    if text is not None:
+        candidates.append(text)
+    candidates.append(config)
+    for cfg in candidates:
+        value = getattr(cfg, key, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return 0
+
+
+def _mtp_report(
+    names,
+    ignored,
+    selected,
+    config,
+    *,
+    source_plan: SourceCheckpointPlan | None = None,
+):
+    start = _config_int(config, "num_hidden_layers")
+    count = _config_int(config, "num_nextn_predict_layers")
+    prefixes = tuple(
+        f"{prefix}{i}."
+        for prefix in (
+            "model.layers.",
+            "model.language_model.layers.",
+            "language_model.model.layers.",
         )
-    for field, value in (
-        ("w_bits", spec.weight_bits),
-        ("a_bits", spec.activation_bits),
-    ):
-        if type(value) is not int or value not in {4, 8}:
-            raise ValueError(f"{path}.{field}={value!r}: expected 4 or 8")
-    if (spec.weight_bits, spec.activation_bits) not in {(8, 8), (4, 8), (4, 4)}:
-        raise ValueError(
-            f"{path}: Quantization configuration compatibility issue: "
-            f"bit combination W{spec.weight_bits}A{spec.activation_bits} "
-            "is outside the AMCT selection schema; "
-            "expected W8A8, W4A8, or W4A4"
-        )
-
-
-def _validate_executable_quant_spec(spec, path):
-    _validate_quant_spec(spec, path)
-    try:
-        get_quant_scheme(
-            QuantSchemeKey(spec.quant_dtype, spec.weight_bits, spec.activation_bits)
-        )
-    except ValueError as exc:
-        raise ValueError(f"{path}: {exc}") from exc
-
-
-def _mtp_report(names, ignored, selected, config):
-    start = getattr(config, "num_hidden_layers", 0)
-    count = getattr(config, "num_nextn_predict_layers", 0)
-    prefixes = tuple(f"model.layers.{i}." for i in range(start, start + count))
-    modules = frozenset(name for name in names if name.startswith(prefixes))
+        for i in range(start, start + count)
+    )
+    role_mtp = set()
+    if source_plan is not None:
+        for read in source_plan.weights.values():
+            if read.module_role == "mtp" or read.module_role.startswith(
+                ("mtp.", "dspark.")
+            ):
+                role_mtp.add(read.logical_name.removesuffix(".weight"))
+    modules = frozenset(
+        name
+        for name in names
+        if name.startswith(prefixes)
+        or name.startswith(("mtp.", "model.mtp_layers."))
+        or ".mtp." in name
+        or ".mtp_layers." in name
+        or name in role_mtp
+    )
     return MtpSelectionReport(modules, modules & ignored, modules & selected)
 
 
@@ -299,10 +459,21 @@ def _module_name_from_tensor_key(key: str) -> str:
 
 
 def build_tensor_deploy_plan(
-    weight_map, selection, policy=None, *, config=None, quant_dtype="int"
+    weight_map,
+    selection,
+    policy=None,
+    *,
+    config=None,
+    source_plan: SourceCheckpointPlan | None = None,
+    quant_dtype="int",
 ):
+    del policy, quant_dtype
     if not selection.uses_structured_rules:
         raise ValueError("Tensor deployment requires structured quant_layers rules")
+    by_spec = {
+        scheme.spec: scheme
+        for scheme in configured_schemes(selection, allow_empty=True)
+    }
     names = {_module_name_from_tensor_key(key) for key in weight_map}
     selected, counts = match_deploy_modules(names, selection)
     ignored = frozenset(
@@ -310,8 +481,6 @@ def build_tensor_deploy_plan(
         for name in names
         if any(fnmatchcase(name, p) for p in selection.ignore_layers)
     )
-    # Logical Linear modules may store dense BF16 as *.weight or MXFP4 as
-    # compressed-tensors *.weight_packed (+ *.weight_scale).
     weights = {
         key.removesuffix(".weight") for key in weight_map if key.endswith(".weight")
     } | {
@@ -319,34 +488,28 @@ def build_tensor_deploy_plan(
         for key in weight_map
         if key.endswith(".weight_packed")
     }
-    report = _mtp_report(names, ignored, selected, config)
-    log_mtp_selection(report)
+    mtp_report = _mtp_report(names, ignored, selected, config, source_plan=source_plan)
+    log_mtp_selection(mtp_report)
     if missing := selected - weights:
         raise ValueError(
             f"Selected modules have no .weight / .weight_packed tensor: "
             f"{sorted(missing)}"
         )
-    specs = {}
+    module_schemes = {}
     for name in sorted(selected):
-        try:
-            rule = next(
-                rule
-                for rule in selection.quant_layers
-                if fnmatchcase(name, rule.pattern)
-            )
-            _validate_executable_quant_spec(rule.quant_spec, rule.pattern)
-            specs[name] = rule.quant_spec
-        except ValueError as exc:
-            prefix = "MTP " if name in report.selected else ""
-            raise ValueError(f"{prefix}{exc}") from exc
+        rule = next(
+            rule for rule in selection.quant_layers if fnmatchcase(name, rule.pattern)
+        )
+        module_schemes[name] = by_spec[rule.quant_spec]
     return ResolvedDeployPlan(
-        specs,
-        frozenset(name + ".weight" for name in selected),
-        ignored,
-        frozenset(weights - selected),
-        counts,
-        report,
-        frozenset(p for p in selection.ignore_layers if counts[p] == 0),
+        module_schemes=module_schemes,
+        ignored_modules=ignored,
+        unselected_weight_modules=frozenset(weights - selected),
+        match_counts=counts,
+        mtp=mtp_report,
+        unmatched_ignore_patterns=frozenset(
+            p for p in selection.ignore_layers if counts[p] == 0
+        ),
     )
 
 
@@ -359,17 +522,14 @@ def validate_tensor_deploy_plan(plan, weight_map, adapter):
             f"Deployment adapter {type(adapter).__name__} lacks required "
             f"capabilities: {missing}"
         )
-    if plan.mtp.selected:
+    supports = getattr(adapter, "supports_mtp_quantization", None)
+    if plan.mtp.selected and not (
+        callable(supports) and all(supports(k) for k in plan.mtp.selected)
+    ):
         raise ValueError(
             "Deployment MTP quantization is not supported: "
             f"{sorted(plan.mtp.selected)}; use ignore_layers"
         )
-    scheme_keys = {
-        QuantSchemeKey(spec.quant_dtype, spec.weight_bits, spec.activation_bits)
-        for spec in plan.module_quant_specs.values()
-    }
-    for key in scheme_keys:
-        get_quant_scheme(key)
     capabilities = getattr(adapter, "get_deploy_capabilities", None)
     if callable(capabilities):
         platform = resolve_deploy_platform(
@@ -381,9 +541,9 @@ def validate_tensor_deploy_plan(plan, weight_map, adapter):
                 f"{type(adapter).__name__} does not support Deployment platform {platform}"
             )
         unsupported = {
-            key.quant_dtype
-            for key in scheme_keys
-            if key.quant_dtype not in set(platform_capabilities[platform])
+            scheme.quant_dtype
+            for scheme in effective_schemes(plan.module_schemes.values())
+            if scheme.quant_dtype not in set(platform_capabilities[platform])
         }
         if unsupported:
             raise ValueError(
@@ -398,10 +558,14 @@ def validate_tensor_deploy_plan(plan, weight_map, adapter):
             if key.endswith(".weight_packed")
         }
     )
-    if unsupported := plan.selected_modules - candidates:
+    selected_modules = plan.selected_modules
+    if unsupported := selected_modules - candidates:
         raise ValueError(f"Unsupported Deployment modules: {sorted(unsupported)}")
-    adapter.validate_deploy_selection(plan.selected_modules)
-    return plan
+    adapter.validate_deploy_selection(selected_modules)
+    validate_specs = getattr(adapter, "validate_deploy_quant_specs", None)
+    if callable(validate_specs):
+        validate_specs(plan.module_schemes)
+    return replace(plan, approved_mtp=plan.mtp.selected) if plan.mtp.selected else plan
 
 
 def load_deploy_selection(path: Path) -> DeploySelection:
@@ -431,13 +595,11 @@ def load_deploy_selection(path: Path) -> DeploySelection:
         raise ValueError(f"{path}: unknown selection fields: {sorted(unknown)}")
     if "quant_layers" not in data:
         raise ValueError(f"{path}: quant_layers is required")
-    if not isinstance(data.get("quant_layers"), list):
-        raise ValueError(f"{path}: quant_layers must be a list")
 
     quant_layers = data["quant_layers"]
     if not isinstance(quant_layers, list):
         raise ValueError(  # noqa: TRY004
-            f"{path}: quant_layers must be a non-empty list"
+            f"{path}: quant_layers must be a list"
         )
     if all(isinstance(value, dict) for value in quant_layers):
         quant_rules = tuple(
@@ -474,7 +636,7 @@ def _load_quant_layer_rule(data, path, index):
     if pattern.endswith(".weight"):
         raise ValueError(f"{location}.pattern must not include the .weight suffix")
     spec = QuantSpec(data["quant_dtype"], data["w_bits"], data["a_bits"])
-    _validate_quant_spec(spec, location)
+    validate_quant_spec(spec, location)
     return QuantLayerRule(pattern, spec)
 
 
@@ -539,6 +701,16 @@ def prepare_deploy_args(args) -> None:
     supported quantization contract, and checks the requested platform. Weight
     and model-structure checks happen later in the deploy workflow.
     """
+    if getattr(args, "granularity", None) == "block":
+        if getattr(args, "source_config", None) is not None:
+            raise ValueError("--source_config requires --granularity tensor")
+        if getattr(args, "bit_config", None):
+            args.bit_policy = BitPolicy.from_yaml(args.bit_config)
+        else:
+            args.bit_policy = BitPolicy()
+        args._deploy_args_prepared = True
+        return
+
     validate_deploy_cli_args(args)
     if getattr(args, "granularity", None) == "tensor":
         _prepare_tensor_deploy_args(args)
@@ -554,12 +726,7 @@ def prepare_deploy_args(args) -> None:
         if not selection.dequantize_to_bf16:
             platform = resolve_deploy_platform(getattr(args, "deploy_platform", None))
             validate_platform_quant_scheme(selection, platform)
-        for key in (
-            "algos",
-            "attn_linear_param_dir",
-            "attn_cache_param_dir",
-            "moe_mlp_param_dir",
-        ):
+        for key in _TENSOR_UNSUPPORTED_ARGS:
             if getattr(args, key, None):
                 raise ValueError(f"Tensor deployment does not consume --{key}")
     args._deploy_args_prepared = True

@@ -14,8 +14,12 @@
 
 """Validate Deployment artifacts using headers and one auxiliary tensor at a time."""
 
+from __future__ import annotations
+
 import json
 import math
+from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -25,7 +29,13 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     ResolvedDeployPlan,
 )
 
-from .schemes import QUANT_SCHEMES, QuantSchemeKey, get_quant_scheme
+from .schemes import (
+    QUANT_SCHEMES,
+    QuantScheme,
+    QuantSpec,
+    effective_schemes,
+    get_quant_scheme,
+)
 
 _FLOAT_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8}
 _DTYPE_BYTES = {
@@ -40,41 +50,102 @@ _DTYPE_BYTES = {
 }
 
 
-def _artifact_contract(
-    quant_dtype: str, weight_bits: int = 8, activation_bits: int = 8
-) -> dict:
-    scheme = get_quant_scheme(QuantSchemeKey(quant_dtype, weight_bits, activation_bits))
-    return {
-        "quant_dtype": scheme.quant_dtype,
-        "quant_type": scheme.model_quant_type,
-        "suffixes": scheme.tensor_suffixes,
-        "weight_dtype": scheme.weight_dtype,
-        "weight_bits": scheme.weight_bits,
-        "activation_bits": scheme.activation_bits,
-        "scale_dtype": scheme.scale_dtype,
-        "group_size": scheme.group_size,
-        "globals": scheme.globals_dict(),
-    }
-
-
-def _resolve_plan_contracts(plan: ResolvedDeployPlan):
+def _resolve_plan_module_schemes(plan) -> dict[str, QuantScheme] | None:
+    module_schemes = getattr(plan, "module_schemes", None)
+    if isinstance(module_schemes, Mapping) and module_schemes:
+        return dict(module_schemes)
     specs = getattr(plan, "module_quant_specs", None)
-    if not isinstance(specs, dict) or not specs:
-        raise ValueError("Deployment artifact validation requires module_quant_specs")
-    module_contracts = {}
-    scheme_keys = set()
-    for module, spec in specs.items():
-        bits = (spec.weight_bits, spec.activation_bits)
-        key = QuantSchemeKey(spec.quant_dtype, *bits)
-        get_quant_scheme(key)
-        scheme_keys.add(key)
-        module_contracts[module] = _artifact_contract(
-            key.quant_dtype, key.weight_bits, key.activation_bits
-        )
-    if len(scheme_keys) == 1:
-        key = next(iter(scheme_keys))
-        return key.quant_dtype, (key.weight_bits, key.activation_bits), module_contracts
-    return None, None, module_contracts
+    if isinstance(specs, Mapping) and specs:
+        return {
+            module: (
+                spec
+                if isinstance(spec, QuantScheme)
+                else get_quant_scheme(
+                    QuantSpec(spec.quant_dtype, spec.weight_bits, spec.activation_bits)
+                )
+            )
+            for module, spec in specs.items()
+        }
+    return None
+
+
+class _ShardArtifactObserver:
+    """Read shard headers and check auxiliary tensors one shard at a time."""
+
+    def __init__(self, root: Path, module_schemes: Mapping[str, QuantScheme]):
+        self.root = Path(root)
+        self.module_schemes = module_schemes
+        self.dynamic = _dynamic_keys(module_schemes)
+        self.shards: set[str] = set()
+        self.headers: dict[str, tuple[str, list[int]]] = {}
+        self.locations: dict[str, str] = {}
+        self.total_bytes = 0
+        self.error_counts: Counter[str] = Counter()
+        self.errors: list[str] = []
+
+    def _error(self, kind: str, message: str) -> None:
+        self.error_counts[kind] += 1
+        if len(self.errors) < 100:
+            self.errors.append(message)
+
+    def observe(self, filename: str) -> None:
+        """Inspect one output shard header and verify dynamic auxiliary values."""
+        if Path(filename).name != filename or not filename.endswith(".safetensors"):
+            raise ValueError(f"Expected a local SafeTensors filename, got {filename!r}")
+        self.shards.add(filename)
+        path = self.root / filename
+        if path.is_symlink():
+            self._error("files", f"Symlink shard is not allowed: {path.name}")
+            return
+        try:
+            with safe_open(str(path), framework="pt", device="cpu") as shard:
+                for name in shard.keys():  # noqa: SIM118
+                    if name in self.headers:
+                        self._error("duplicate", f"Duplicate tensor: {name}")
+                    view = shard.get_slice(name)
+                    dtype, shape = view.get_dtype(), view.get_shape()
+                    self.headers[name] = (dtype, shape)
+                    self.locations[name] = path.name
+                    if dtype not in _DTYPE_BYTES:
+                        self._error("dtype", f"Unsupported dtype {dtype}: {name}")
+                    else:
+                        self.total_bytes += math.prod(shape) * _DTYPE_BYTES[dtype]
+                    if name in self.dynamic and name.endswith(
+                        (".weight_scale", ".weight_offset")
+                    ):
+                        quant_dtype = self.module_schemes[
+                            name.rsplit(".", 1)[0]
+                        ].quant_dtype
+                        if quant_dtype in {"int", "hifp"}:
+                            tensor = shard.get_tensor(name)
+                            if name.endswith(".weight_scale"):
+                                valid = (
+                                    torch.isfinite(tensor).all() and (tensor > 0).all()
+                                )
+                            else:
+                                valid = (tensor == 0).all()
+                            if not valid:
+                                self._error(
+                                    "values", f"Invalid auxiliary values: {name}"
+                                )
+                            del tensor
+                        elif quant_dtype == "mxfp" and name.endswith(".weight_scale"):
+                            tensor = shard.get_tensor(name)
+                            if tensor.dtype != torch.uint8 or (tensor == 0xFF).any():
+                                self._error(
+                                    "values", f"Invalid MXFP UE8M0 scale values: {name}"
+                                )
+                            del tensor
+        except (OSError, ValueError, SafetensorError) as exc:
+            self._error("files", f"Cannot inspect {path.name}: {exc}")
+
+
+def _dynamic_keys(module_schemes: Mapping[str, QuantScheme]) -> set[str]:
+    return {
+        module + suffix
+        for module, scheme in module_schemes.items()
+        for suffix in scheme.tensor_suffixes
+    }
 
 
 def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
@@ -121,38 +192,36 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
         },
     }
     try:
-        quant_dtype, bits, module_contracts = _resolve_plan_contracts(plan)
+        module_schemes = _resolve_plan_module_schemes(plan)
+        if not module_schemes:
+            error("metadata", "Deployment artifact validation requires module_schemes")
+            return report
+        schemes = effective_schemes(module_schemes.values())
     except (AttributeError, TypeError, ValueError) as exc:
         error("metadata", str(exc))
         return report
-    mixed = quant_dtype is None
+    mixed = len(schemes) > 1
     if mixed:
-        contract = None
-        group_size = max(
-            module_contract["group_size"]
-            for module_contract in module_contracts.values()
-        )
+        group_size = max(scheme.group_size for scheme in schemes)
         report["contract"] = {
             "quant_schemes": sorted(
-                {
-                    (
-                        item["quant_dtype"],
-                        item["weight_bits"],
-                        item["activation_bits"],
-                    )
-                    for item in module_contracts.values()
-                }
+                (scheme.quant_dtype, scheme.weight_bits, scheme.activation_bits)
+                for scheme in schemes
             ),
             "group_size": group_size,
         }
+        globals_ = {"group_size": group_size}
+        quant_type = None
     else:
-        contract = _artifact_contract(quant_dtype, *bits)
+        scheme = schemes[0]
+        globals_ = scheme.globals_dict()
+        quant_type = scheme.model_quant_type
         report["contract"] = {
-            "quant_dtype": quant_dtype,
-            "weight_bits": bits[0],
-            "activation_bits": bits[1],
-            "model_quant_type": contract["quant_type"],
-            "group_size": contract["globals"]["group_size"],
+            "quant_dtype": scheme.quant_dtype,
+            "weight_bits": scheme.weight_bits,
+            "activation_bits": scheme.activation_bits,
+            "model_quant_type": quant_type,
+            "group_size": globals_["group_size"],
         }
     try:
         index = json.loads(
@@ -171,19 +240,13 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
         error("files", f"Cannot read artifact metadata: {exc}")
         return report
 
-    globals_ = (
-        {"group_size": report["contract"]["group_size"]}
-        if mixed
-        else contract["globals"]
-    )
-    quant_type = None if mixed else contract["quant_type"]
     for key, value in globals_.items():
         if (
             type(description.get(key)) is not type(value)
             or description.get(key) != value
         ):
             error("metadata", f"Invalid description field: {key}")
-    if not mixed and quant_dtype == "int" and "optional" in description:
+    if not mixed and schemes[0].quant_dtype == "int" and "optional" in description:
         error("metadata", "Rotation optional metadata must be absent")
     quantization_config = config.get("quantization_config")
     if quantization_config is not None:
@@ -199,16 +262,17 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
                 )
     if config.get("is_rot_used") not in (None, False):
         error("metadata", "config.json must not enable rotation")
-    dynamic_contracts = {
-        module + suffix: module_contract
-        for module, module_contract in module_contracts.items()
-        for suffix in module_contract["suffixes"]
-    }
-    dynamic = set(dynamic_contracts)
-    headers = {}
-    locations = {}
-    shard_paths = sorted(root.glob("*.safetensors"))
-    report["artifacts"]["shards"] = [path.name for path in shard_paths]
+
+    observed = _ShardArtifactObserver(root, module_schemes)
+    for path in sorted(root.glob("*.safetensors")):
+        observed.observe(path.name)
+    dynamic = observed.dynamic
+    headers, locations = observed.headers, observed.locations
+    report["total_tensor_bytes"] = observed.total_bytes
+    report["artifacts"]["shards"] = sorted(observed.shards)
+    for kind, count in observed.error_counts.items():
+        counts[kind] += count
+    errors.extend(observed.errors[: 100 - len(errors)])
     actual_shards = set(report["artifacts"]["shards"])
     indexed_shards = set()
     for name, file_name in weight_map.items():
@@ -228,48 +292,13 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
         error("files", f"Index references missing shard: {file_name}")
     for file_name in sorted(actual_shards - indexed_shards):
         error("files", f"Unreferenced shard in output directory: {file_name}")
-    for path in shard_paths:
-        if path.is_symlink():
-            error("files", f"Symlink shard is not allowed: {path.name}")
-            continue
-        try:
-            with safe_open(str(path), framework="pt", device="cpu") as shard:
-                for name in shard.keys():  # noqa: SIM118
-                    if name in headers:
-                        error("duplicate", f"Duplicate tensor: {name}")
-                    view = shard.get_slice(name)
-                    dtype, shape = view.get_dtype(), view.get_shape()
-                    headers[name] = (dtype, shape)
-                    locations[name] = path.name
-                    if dtype not in _DTYPE_BYTES:
-                        error("dtype", f"Unsupported dtype {dtype}: {name}")
-                    else:
-                        report["total_tensor_bytes"] += (
-                            math.prod(shape) * _DTYPE_BYTES[dtype]
-                        )
-                    if (
-                        name in dynamic
-                        and dynamic_contracts[name]["quant_dtype"] in {"int", "hifp"}
-                        and name.endswith((".weight_scale", ".weight_offset"))
-                    ):
-                        tensor = shard.get_tensor(name)
-                        if name.endswith(".weight_scale"):
-                            valid = torch.isfinite(tensor).all() and (tensor > 0).all()
-                        else:
-                            valid = (tensor == 0).all()
-                        if not valid:
-                            error("values", f"Invalid auxiliary values: {name}")
-                        del tensor
-        except (OSError, ValueError, SafetensorError) as exc:
-            error("files", f"Cannot inspect {path.name}: {exc}")
-
     names = set(headers)
     if not names:
         error("missing", "No output tensors")
     unexpected_offsets = {
         module + ".weight_offset"
-        for module, module_contract in module_contracts.items()
-        if ".weight_offset" not in module_contract["suffixes"]
+        for module, scheme in module_schemes.items()
+        if ".weight_offset" not in scheme.tensor_suffixes
     } & names
     for name in sorted(unexpected_offsets):
         error("description", f"{quant_type} must not contain weight_offset: {name}")
@@ -285,24 +314,36 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
             error("extra", f"Tensor absent from {label}: {name}")
     for name in sorted(dynamic - names):
         error("missing", f"Missing quantized tensor: {name}")
+    passthrough = getattr(plan, "passthrough_tensors", None) or {}
+    for name in sorted(passthrough.keys() - names):
+        error("missing", f"Missing passthrough tensor: {name}")
     for name in names:
         if weight_map.get(name) != locations[name]:
             error("mapping", f"Wrong shard mapping: {name}")
-        expected_type = (
-            dynamic_contracts[name]["quant_type"] if name in dynamic else "FLOAT"
-        )
+        scheme = module_schemes[name.rsplit(".", 1)[0]] if name in dynamic else None
+        expected_type = scheme.model_quant_type if scheme else "FLOAT"
         if description.get(name) != expected_type:
             error("description", f"Wrong quantization type: {name}")
         dtype, shape = headers[name]
-        if name in dynamic:
-            module_contract = dynamic_contracts[name]
+        if scheme is not None:
             expected_dtype = (
-                module_contract["weight_dtype"]
-                if name.endswith(".weight")
-                else module_contract["scale_dtype"]
+                scheme.weight_dtype if name.endswith(".weight") else scheme.scale_dtype
             )
             if dtype != expected_dtype:
                 error("dtype", f"Wrong dynamic dtype: {name}")
+        elif name in passthrough:
+            # FLOAT 标识未量化。透传张量的实际类型和形状由源文件头决定。
+            ref = passthrough[name]
+            if dtype != ref.storage_dtype:
+                error(
+                    "dtype",
+                    f"Wrong passthrough dtype for {name}: expected {ref.storage_dtype}, got {dtype}",
+                )
+            if tuple(shape) != ref.storage_shape:
+                error(
+                    "shape",
+                    f"Wrong passthrough shape for {name}: expected {ref.storage_shape}, got {shape}",
+                )
         elif dtype not in _FLOAT_BYTES:
             error("dtype", f"FLOAT tensor is not floating point: {name}")
         if name == "rot.weight" or name.endswith(
@@ -315,7 +356,7 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
             )
         ):
             error("description", f"Unexpected rotation/static parameter: {name}")
-    for module, module_contract in module_contracts.items():
+    for module, scheme in module_schemes.items():
         weight = headers.get(module + ".weight")
         if weight is None:
             continue
@@ -324,16 +365,16 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
             error("shape", f"Weight must be nonempty 2-D: {module}")
             continue
         # Stored MXFP4/HiF4 columns contain two logical weights per UINT8 element.
-        input_size = shape[1] * (8 // module_contract["weight_bits"])
-        for suffix in module_contract["suffixes"][1:]:
+        input_size = shape[1] * (8 // scheme.weight_bits)
+        for suffix in scheme.tensor_suffixes[1:]:
             auxiliary = headers.get(module + suffix)
             expected_shape = [shape[0], 1]
-            if module_contract["group_size"]:
-                expected_shape = [shape[0], input_size // module_contract["group_size"]]
+            if scheme.group_size:
+                expected_shape = [shape[0], input_size // scheme.group_size]
             # AMCT HiF4 packs a 4-byte group scale: [out, groups, 4].
             if (
-                module_contract["quant_dtype"] == "hifp"
-                and module_contract["weight_bits"] == 4
+                scheme.quant_dtype == "hifp"
+                and scheme.weight_bits == 4
                 and suffix == ".scale"
             ):
                 expected_shape = expected_shape + [4]
@@ -342,25 +383,50 @@ def validate_artifacts(output_dir: Path, plan: ResolvedDeployPlan) -> dict:
                     "shape",
                     f"Auxiliary must have shape {expected_shape}: {module + suffix}",
                 )
-        if (
-            module_contract["group_size"]
-            and input_size % module_contract["group_size"] != 0
-        ):
+        if scheme.group_size and input_size % scheme.group_size != 0:
             error(
                 "shape",
-                f"{module_contract['quant_type']} logical input size {input_size} "
-                f"must be divisible by {module_contract['group_size']}: {module}",
+                f"{scheme.model_quant_type} logical input size {input_size} "
+                f"must be divisible by {scheme.group_size}: {module}",
             )
     try:
-        main_layers = int(config.get("num_hidden_layers", 0))
-        mtp_layers = int(config.get("num_nextn_predict_layers", 0))
+        text_config = (
+            config.get("text_config")
+            if isinstance(config.get("text_config"), dict)
+            else config
+        )
+        main_layers = int(
+            text_config.get("num_hidden_layers", config.get("num_hidden_layers", 0))
+        )
+        mtp_layers = int(
+            text_config.get(
+                "num_nextn_predict_layers", config.get("num_nextn_predict_layers", 0)
+            )
+        )
         mtp_prefixes = tuple(
-            f"model.layers.{i}." for i in range(main_layers, main_layers + mtp_layers)
+            f"{prefix}{i}."
+            for prefix in (
+                "model.layers.",
+                "model.language_model.layers.",
+                "language_model.model.layers.",
+            )
+            for i in range(main_layers, main_layers + mtp_layers)
+        )
+        plan_mtp_modules = (
+            plan.mtp.modules if getattr(plan, "mtp", None) is not None else frozenset()
         )
         for name in names:
-            if name.startswith(mtp_prefixes) and (
-                name in dynamic or description.get(name) != "FLOAT"
-            ):
+            module_name = name.rsplit(".", 1)[0]
+            is_mtp = (
+                name.startswith(mtp_prefixes)
+                or name.startswith(("mtp.", "model.mtp_layers."))
+                or ".mtp." in name
+                or ".mtp_layers." in name
+                or module_name in plan_mtp_modules
+            )
+            if module_name in getattr(plan, "approved_mtp", ()) and name in dynamic:
+                continue  # Already checked against the selected scheme above.
+            if is_mtp and (name in dynamic or description.get(name) != "FLOAT"):
                 error("description", f"MTP must remain FLOAT: {name}")
         if index.get("metadata", {}).get("total_size") != report["total_tensor_bytes"]:
             error("metadata", "Index total_size differs from actual tensor bytes")

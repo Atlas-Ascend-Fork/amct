@@ -151,7 +151,11 @@ def test_deploy_accepts_multiple_quant_targets():
     assert args.quant_target == ["mlp", "attn-linear"]
 
 
-def test_tensor_model_requires_structured_json():
+def test_tensor_model_requires_source_config(tmp_path):
+    layers = tmp_path / "layers.json"
+    layers.write_text(
+        '{"quant_layers": [{"pattern": "layers.0.attn.wq_a", "quant_dtype": "int", "w_bits": 8, "a_bits": 8}]}'
+    )
     argv = [
         "amct",
         "--model_name",
@@ -159,19 +163,33 @@ def test_tensor_model_requires_structured_json():
         "--trust_remote_code",
         "--granularity",
         "tensor",
+        "--quant_layers_config",
+        str(layers),
         "--eval_mode",
         "bf16",
     ]
     with (
         patch.object(sys, "argv", argv),
-        pytest.raises(ValueError, match="quant_layers_config"),
+        pytest.raises(ValueError, match="source_config"),
     ):
         parser_gen(command="deploy")
 
 
 @pytest.mark.parametrize("model_name", ["glm5_2", "qwen3_6", "qwen3_6_moe"])
-def test_configured_tensor_model_requires_structured_json(model_name):
-    argv = ["amct", "--model_name", model_name, "--granularity", "tensor"]
+def test_configured_tensor_model_requires_structured_json(tmp_path, model_name):
+    source = tmp_path / "source.json"
+    source.write_text(
+        '{"version": 1, "weights": [{"pattern": "*.weight", "role": "linear", "format": "bf16"}]}'
+    )
+    argv = [
+        "amct",
+        "--model_name",
+        model_name,
+        "--granularity",
+        "tensor",
+        "--source_config",
+        str(source),
+    ]
     with (
         patch.object(sys, "argv", argv),
         pytest.raises(ValueError, match="quant_layers_config"),
@@ -220,6 +238,10 @@ def test_deploy_options_unavailable_elsewhere(monkeypatch, command, option):
 
 
 def test_ascend_cli_loads_selection(monkeypatch, tmp_path):
+    source = tmp_path / "source.json"
+    source.write_text(
+        '{"version": 1, "weights": [{"pattern": "*.weight", "role": "linear", "format": "bf16"}]}'
+    )
     config = tmp_path / "layers.json"
     config.write_text(
         '{"quant_layers": [{"pattern": "model.layers.*.self_attn.q_a_proj", '
@@ -238,6 +260,8 @@ def test_ascend_cli_loads_selection(monkeypatch, tmp_path):
             "tensor",
             "--quant_dtype",
             "int",
+            "--source_config",
+            str(source),
             "--quant_layers_config",
             str(config),
             "--bit_config",
@@ -252,6 +276,10 @@ def test_ascend_cli_loads_selection(monkeypatch, tmp_path):
 
 
 def test_tensor_cli_structured_json_is_the_only_control(monkeypatch, tmp_path):
+    source = tmp_path / "source.json"
+    source.write_text(
+        '{"version": 1, "weights": [{"pattern": "*.weight", "role": "linear", "format": "bf16"}]}'
+    )
     config = tmp_path / "layers.json"
     config.write_text(
         '{"quant_layers": [{"pattern": "model.layers.*.self_attn.o_proj", '
@@ -266,6 +294,8 @@ def test_tensor_cli_structured_json_is_the_only_control(monkeypatch, tmp_path):
             "tensor",
             "--model_name",
             "glm5_2",
+            "--source_config",
+            str(source),
             "--quant_layers_config",
             str(config),
         ],
@@ -279,6 +309,10 @@ def test_tensor_cli_structured_json_is_the_only_control(monkeypatch, tmp_path):
 def test_tensor_cli_rejects_legacy_pattern_json_for_migrated_model(
     monkeypatch, tmp_path
 ):
+    source = tmp_path / "source.json"
+    source.write_text(
+        '{"version": 1, "weights": [{"pattern": "*.weight", "role": "linear", "format": "bf16"}]}'
+    )
     config = tmp_path / "layers.json"
     config.write_text('{"quant_layers": ["model.layers.*.self_attn.o_proj"]}')
     monkeypatch.setattr(
@@ -290,6 +324,8 @@ def test_tensor_cli_rejects_legacy_pattern_json_for_migrated_model(
             "tensor",
             "--model_name",
             "glm5_2",
+            "--source_config",
+            str(source),
             "--quant_layers_config",
             str(config),
         ],

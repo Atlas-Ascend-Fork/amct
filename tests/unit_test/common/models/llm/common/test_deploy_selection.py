@@ -31,8 +31,15 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     load_deploy_selection,
     match_deploy_modules,
     prepare_deploy_args,
+    validate_tensor_deploy_plan,
 )
+from amct_pytorch.common.models.llm.common.deployment.schemes import get_quant_scheme
 from amct_pytorch.quantization.bit_policy import BitPolicy
+
+STANDARD_BF16_SOURCE_CONFIG = (
+    Path(__file__).resolve().parents[6]
+    / "amct_pytorch/configs/deploy/common/source_standard_bf16.json"
+)
 
 
 def _structured_rules(*patterns, quant_dtype="int"):
@@ -61,6 +68,36 @@ def test_tensor_validation_rejects_prebuilt_legacy_selection():
         prepare_deploy_args(args)
 
 
+def test_tensor_validation_requires_source_config(tmp_path):
+    config = tmp_path / "selection.json"
+    config.write_text(
+        json.dumps(
+            {
+                "quant_layers": [
+                    {
+                        "pattern": "model.layers.*.mlp.down_proj",
+                        "quant_dtype": "int",
+                        "w_bits": 8,
+                        "a_bits": 8,
+                    }
+                ]
+            }
+        )
+    )
+    args = SimpleNamespace(
+        model_name="qwen3_5",
+        granularity="tensor",
+        quant_dtype="",
+        quant_layers_config=str(config),
+    )
+    with pytest.raises(ValueError, match="requires --source_config"):
+        prepare_deploy_args(args)
+
+    args.source_config = str(tmp_path / "missing_source_config.json")
+    with pytest.raises(ValueError, match="--source_config must be an existing file"):
+        prepare_deploy_args(args)
+
+
 def test_tensor_validation_rejects_legacy_json_rules(tmp_path):
     config = tmp_path / "selection.json"
     config.write_text(json.dumps({"quant_layers": ["model.layers.*"]}))
@@ -69,6 +106,7 @@ def test_tensor_validation_rejects_legacy_json_rules(tmp_path):
         granularity="tensor",
         quant_dtype="int",
         quant_layers_config=str(config),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
     )
     with pytest.raises(ValueError, match="structured rules"):
         prepare_deploy_args(args)
@@ -96,6 +134,7 @@ def test_prepare_deploy_args_leaves_model_specific_dtype_to_adapter(tmp_path):
         quant_dtype="",
         deploy_platform="ascend950",
         quant_layers_config=str(config),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
     )
 
     prepare_deploy_args(args)
@@ -147,6 +186,7 @@ def test_tensor_hifp_validates_platform_with_structured_json(tmp_path, platform)
         quant_dtype="",
         deploy_platform=platform,
         quant_layers_config=str(config),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
     )
 
     if platform == "A3":
@@ -261,6 +301,7 @@ def test_structured_tensor_args_do_not_require_global_dtype_or_bit_policy(tmp_pa
         granularity="tensor",
         quant_dtype=None,
         quant_layers_config=str(path),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
         bit_config=None,
         algos=[],
     )
@@ -269,6 +310,44 @@ def test_structured_tensor_args_do_not_require_global_dtype_or_bit_policy(tmp_pa
 
     assert args.deploy_selection.uses_structured_rules
     assert not hasattr(args, "bit_policy")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("algos", ["lwc"]),
+        ("attn_linear_param_dir", "params"),
+        ("attn_cache_param_dir", "params"),
+        ("moe_mlp_param_dir", "params"),
+    ],
+)
+def test_prepare_deploy_args_rejects_ptq_only_arguments(tmp_path, field, value):
+    path = tmp_path / "layers.json"
+    path.write_text(
+        json.dumps(
+            {
+                "quant_layers": [
+                    {
+                        "pattern": "model.layers.*.mlp.gate_proj",
+                        "quant_dtype": "int",
+                        "w_bits": 8,
+                        "a_bits": 8,
+                    }
+                ]
+            }
+        )
+    )
+    args = SimpleNamespace(
+        deploy_platform="ascend950",
+        model_name="qwen3_6",
+        granularity="tensor",
+        quant_layers_config=str(path),
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
+        **{field: value},
+    )
+
+    with pytest.raises(ValueError, match=f"does not consume --{field}"):
+        prepare_deploy_args(args)
 
 
 @pytest.mark.parametrize(
@@ -476,7 +555,7 @@ def test_public_plan_resolves_ignore_and_explicit_bits():
     assert plan.module_bits[names[0]] == (8, 8)
 
 
-def test_structured_plan_resolves_per_module_quant_specs_without_bit_policy():
+def test_structured_plan_resolves_per_module_schemes_without_bit_policy():
     q_proj = "model.layers.0.self_attn.q_proj"
     down_proj = "model.layers.0.mlp.down_proj"
     selection = DeploySelection(
@@ -494,29 +573,12 @@ def test_structured_plan_resolves_per_module_quant_specs_without_bit_policy():
         selection,
     )
 
-    assert plan.module_quant_specs == {
-        q_proj: QuantSpec("int", 8, 8),
-        down_proj: QuantSpec("mxfp", 8, 8),
+    assert plan.module_schemes == {
+        q_proj: get_quant_scheme(QuantSpec("int", 8, 8)),
+        down_proj: get_quant_scheme(QuantSpec("mxfp", 8, 8)),
     }
     assert plan.module_bits == {q_proj: (8, 8), down_proj: (8, 8)}
     assert plan.quant_layers == {q_proj: 8, down_proj: 8}
-
-
-def test_structured_plan_accepts_weight_packed_mxfp4_modules():
-    up_proj = "model.layers.0.mlp.up_proj"
-    selection = DeploySelection(
-        (QuantLayerRule("*.mlp.up_proj", QuantSpec("hifp", 4, 4)),)
-    )
-    plan = build_tensor_deploy_plan(
-        {
-            up_proj + ".weight_packed": "one.safetensors",
-            up_proj + ".weight_scale": "one.safetensors",
-        },
-        selection,
-    )
-    assert plan.module_quant_specs == {up_proj: QuantSpec("hifp", 4, 4)}
-    assert plan.selected_weight_keys == {up_proj + ".weight"}
-    assert plan.selected_modules == {up_proj}
 
 
 def test_structured_plan_rejects_overlapping_quant_rules():
@@ -551,7 +613,7 @@ def test_structured_plan_ignore_precedence_suppresses_quant_rule_overlap():
         selection,
     )
 
-    assert plan.module_quant_specs == {selected: QuantSpec("int", 8, 8)}
+    assert plan.module_schemes == {selected: get_quant_scheme(QuantSpec("int", 8, 8))}
     assert plan.ignored_modules == {ignored}
 
 
@@ -609,6 +671,38 @@ def test_mtp_report_does_not_change_selection(ignore, quant, status):
         status in {"selected", "partially_ignored"}
     )
     assert len(plan.mtp.modules) == 2
+
+
+def test_mtp_report_supports_nested_dict_text_config_and_language_model_prefix():
+    import amct_pytorch.common.models.llm.common.deployment.deploy_selection as selection
+
+    weights = {
+        "model.language_model.layers.0.mlp.gate_proj.weight": "x",
+        "model.language_model.layers.2.mlp.gate_proj.weight": "x",
+        "model.language_model.layers.2.eh_proj.weight": "x",
+    }
+    plan = selection.build_tensor_deploy_plan(
+        weights,
+        DeploySelection(
+            _structured_rules("model.language_model.layers.0.mlp.gate_proj"),
+            ("model.language_model.layers.2.*",),
+        ),
+        config={
+            "model_type": "glm5_next",
+            "text_config": {
+                "num_hidden_layers": 2,
+                "num_nextn_predict_layers": 1,
+            },
+        },
+    )
+    assert plan.mtp.modules == frozenset(
+        {
+            "model.language_model.layers.2.mlp.gate_proj",
+            "model.language_model.layers.2.eh_proj",
+        }
+    )
+    assert plan.mtp.status == "fully_ignored"
+    assert not plan.mtp.selected
 
 
 def test_no_mtp_and_nonweight_selection_rejected():
@@ -713,7 +807,9 @@ def test_ascend_plan_accepts_mixed_quant_dtypes_before_export():
         {name + ".weight": "one.safetensors" for name in names},
         adapter,
     )
-    assert resolved.module_quant_specs == names
+    assert {
+        name: scheme.spec for name, scheme in resolved.module_schemes.items()
+    } == names
 
 
 @pytest.mark.parametrize(
@@ -746,3 +842,184 @@ def test_ascend_plan_rejects_unsupported_platform_contract(
         validate_tensor_deploy_plan(
             plan, {name + ".weight": "one.safetensors"}, adapter
         )
+
+
+def test_selected_rules_share_registered_scheme_and_exclude_ignored_spec():
+    spec = QuantSpec("int", 8, 8)
+    selection = DeploySelection(
+        (
+            QuantLayerRule("a.*", spec),
+            QuantLayerRule("b", QuantSpec("int", 8, 8)),
+            QuantLayerRule("c", QuantSpec("mxfp", 4, 4)),
+        ),
+        ignore_layers=("c",),
+    )
+    deploy_plan = build_tensor_deploy_plan(
+        dict.fromkeys(("a.0.weight", "b.weight", "c.weight"), "one.safetensors"),
+        selection,
+    )
+    assert deploy_plan.selected_modules == {"a.0", "b"}
+    assert deploy_plan.selected_weight_keys == {"a.0.weight", "b.weight"}
+    assert (
+        deploy_plan.module_schemes["a.0"]
+        is deploy_plan.module_schemes["b"]
+        is get_quant_scheme(spec)
+    )
+    assert deploy_plan.match_counts["c"] == 1
+    assert deploy_plan.ignored_modules == deploy_plan.unselected_weight_modules == {"c"}
+
+
+def test_configured_schemes_preserve_first_use_and_include_ignored(monkeypatch):
+    from amct_pytorch.common.models.llm.common.deployment import schemes
+
+    first = QuantSpec("mxfp", 4, 8)
+    second = QuantSpec("mxfp", 4, 4)
+    selection = DeploySelection(
+        (
+            QuantLayerRule("a", first),
+            QuantLayerRule("b", second),
+            QuantLayerRule("c", first),
+        ),
+        ignore_layers=("b",),
+    )
+    lookups = []
+
+    def lookup(spec):
+        lookups.append(spec)
+        return get_quant_scheme(spec)
+
+    monkeypatch.setattr(schemes, "get_quant_scheme", lookup)
+    declared = schemes.configured_schemes(selection)
+    assert lookups == [first, second]
+    assert declared == (get_quant_scheme(first), get_quant_scheme(second))
+    assert schemes.validate_selection_quant_scheme(selection) is None
+    assert schemes.validate_platform_quant_scheme(selection, "ascend950") is None
+    plan = build_tensor_deploy_plan(
+        dict.fromkeys(("a.weight", "b.weight", "c.weight"), "one"), selection
+    )
+    assert schemes.effective_schemes(plan.module_schemes.values()) == (declared[0],)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "activation"),
+    [("int", 4), ("int", 8), ("hifp", 8)],
+)
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_invalid_declaration_rejected_even_when_ignored(dtype, activation, position):
+    from amct_pytorch.common.models.llm.common.deployment import schemes
+
+    rules = list(_structured_rules("a", "b"))
+    rules.insert(position, QuantLayerRule("skip", QuantSpec(dtype, 4, activation)))
+    selection = DeploySelection(tuple(rules), ignore_layers=("skip",))
+    message = (
+        rf"quant_layers\[{position}\].*skip.*Unsupported deployment quantization scheme"
+    )
+    with pytest.raises(ValueError, match=message):
+        schemes.validate_selection_quant_scheme(selection)
+    with pytest.raises(ValueError, match=message):
+        schemes.validate_platform_quant_scheme(selection, "ascend950")
+    with pytest.raises(ValueError, match=message):
+        build_tensor_deploy_plan(
+            {"a.weight": "one", "b.weight": "one", "skip.weight": "one"}, selection
+        )
+
+
+def test_platform_checks_all_dtypes_before_registry_even_for_ignored_rules(tmp_path):
+    config = tmp_path / "selection.json"
+    config.write_text(
+        json.dumps(
+            {
+                "quant_layers": [
+                    {"pattern": "a", "quant_dtype": "int", "w_bits": 4, "a_bits": 8},
+                    {"pattern": "b", "quant_dtype": "mxfp", "w_bits": 4, "a_bits": 4},
+                ],
+                "ignore_layers": ["b"],
+            }
+        )
+    )
+    args = SimpleNamespace(
+        granularity="tensor",
+        quant_layers_config=config,
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
+    )
+    with pytest.raises(ValueError, match=r"quant_layers\[1\].*b.*A3.*mxfp"):
+        prepare_deploy_args(args)
+    assert not getattr(args, "_deploy_args_prepared", False)
+    args.deploy_platform = "ascend950"
+    with pytest.raises(
+        ValueError, match=r"quant_layers\[0\].*a.*Unsupported deployment"
+    ):
+        prepare_deploy_args(args)
+
+
+def test_first_invalid_declaration_precedes_module_matching():
+    selection = DeploySelection(
+        (
+            QuantLayerRule("keep", QuantSpec("int", 8, 8)),
+            QuantLayerRule("absent", QuantSpec("int", 4, 8)),
+            QuantLayerRule("later", QuantSpec("hifp", 4, 8)),
+        )
+    )
+    with pytest.raises(
+        ValueError, match=r"quant_layers\[1\].*absent.*Unsupported deployment"
+    ):
+        build_tensor_deploy_plan({"keep.weight": "one"}, selection)
+
+
+def test_structured_plan_accepts_weight_packed_mxfp4_modules():
+    up_proj = "model.layers.0.mlp.up_proj"
+    selection = DeploySelection(
+        (QuantLayerRule("*.mlp.up_proj", QuantSpec("hifp", 4, 4)),)
+    )
+    plan = build_tensor_deploy_plan(
+        {
+            up_proj + ".weight_packed": "one.safetensors",
+            up_proj + ".weight_scale": "one.safetensors",
+        },
+        selection,
+    )
+    assert plan.module_quant_specs == {up_proj: QuantSpec("hifp", 4, 4)}
+    assert plan.selected_weight_keys == {up_proj + ".weight"}
+    assert plan.selected_modules == {up_proj}
+
+
+def test_source_config_rejects_empty_quant_layers_even_with_allow_quantized_source(
+    tmp_path,
+):
+    config = tmp_path / "dequant_only.json"
+    config.write_text(json.dumps({"quant_layers": [], "ignore_layers": []}))
+    args = SimpleNamespace(
+        granularity="tensor",
+        quant_layers_config=config,
+        source_config=str(STANDARD_BF16_SOURCE_CONFIG),
+        allow_quantized_source=True,
+    )
+    with pytest.raises(ValueError, match="source_config.*nonempty quant_layers"):
+        prepare_deploy_args(args)
+
+
+def test_mtp_report_recognizes_model_mtp_layers_prefix():
+    weight_map = {
+        "model.layers.0.mlp.down_proj.weight": "one.safetensors",
+        "model.mtp_layers.0.mlp.down_proj.weight": "one.safetensors",
+    }
+    selection = DeploySelection(
+        (QuantLayerRule("*.mlp.down_proj", QuantSpec("int", 8, 8)),),
+        ("model.mtp_layers.*",),
+    )
+    plan = build_tensor_deploy_plan(weight_map, selection)
+    assert plan.mtp.modules == frozenset({"model.mtp_layers.0.mlp.down_proj"})
+    assert plan.mtp.status == "fully_ignored"
+
+    unignored = DeploySelection(
+        (QuantLayerRule("*.mlp.down_proj", QuantSpec("int", 8, 8)),)
+    )
+    selected_plan = build_tensor_deploy_plan(weight_map, unignored)
+    assert selected_plan.mtp.selected == frozenset({"model.mtp_layers.0.mlp.down_proj"})
+    adapter = SimpleNamespace(
+        args=SimpleNamespace(deploy_platform="A3"),
+        get_deploy_candidates=lambda names: set(names),
+        validate_deploy_selection=lambda selected: None,
+    )
+    with pytest.raises(ValueError, match="MTP quantization is not supported"):
+        validate_tensor_deploy_plan(selected_plan, weight_map, adapter)

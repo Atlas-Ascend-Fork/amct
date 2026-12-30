@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "exclude": ["language_model.model.embed_tokens.weight"],
+  "weights": [
+    {
+      "pattern": [
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w1.weight_packed",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w2.weight_packed",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w3.weight_packed"
+      ],
+      "role": "routed_experts",
+      "format": "mxfp4",
+      "name": "{module}.weight",
+      "aux": {"block_scale": "{module}.weight_scale"}
+    },
+    {
+      "pattern": [
+        "language_model.model.layers.*.weight",
+        "language_model.model.output_attn_res_proj.weight",
+        "language_model.lm_head.weight",
+        "vision_tower.encoder.blocks.*.weight",
+        "mm_projector.proj.*.weight"
+      ],
+      "role": "linear",
+      "format": "bf16"
+    }
+  ]
+}

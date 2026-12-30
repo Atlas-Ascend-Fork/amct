@@ -61,7 +61,7 @@
 
 - 现象：加载权重时报 shape mismatch / dtype 不符。
 - 原因：模型版本与适配器预期不符，或权重被其他工具改写过。
-- 解决：用官方发布的原始 BF16 checkpoint；`deploy` 明确要求源是未量化、未旋转的 BF16 权重。
+- 解决：使用官方原始 BF16 checkpoint 或与 `--source_config` 匹配的官方低精度源 checkpoint；`deploy` 不接受已旋转或已部署产物目录。
 
 ## 4. CLI 和配置
 
@@ -198,10 +198,16 @@
 - 现象：误以为 `deploy` 需要 PTQ 参数。
 - 说明：tensorwise `deploy` 从原始 BF16 权重直转，**不消费** PTQ 参数——传 `--algos` 或参数目录会报 `Tensor deployment does not consume --xxx`。PTQ 参数由 `eval --eval_mode quant` 或 blockwise 程序化部署使用。
 
+### 缺少 `--source_config` 或源规则校验失败
+
+- 现象：deploy 参数校验报错要求 `--source_config`，或在扫描阶段报 `weights[i] matched no tensors`、`expected nonempty ('BF16',) rank 2`、`Low-precision tensor has no logical projection`、`unexpected scale companions`。
+- 原因：未显式传入 `--source_config`，或所选源配置与 checkpoint 实际物理键、dtype、scale 网格或 3-D 专家排布不匹配（例如将独立 2-D 专家模型误配打包专家配置，或用 `common/source_standard_bf16.json` 匹配含原生低精度权重的快照）。
+- 解决：先对照源目录 `model.safetensors.index.json` 与文件头确认物理格式，标准 2-D BF16 选用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`，3-D 连续打包 MoE 选用 `common/source_standard_bf16_packed_moe.json`，原生低精度模型选用对应模型目录下的 `source_config.json`，排障细节见 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md#33-高频易错问题排查)。
+
 ### blockwise 和 tensorwise 配置混用
 
 - 现象：tensorwise 传了 `quant_target`（warning `Tensor JSON selection replaces quant_target`）或传了 PTQ 参数目录（报错）。
-- 解决：tensorwise 只用 `quant_layers_config` JSON + `deploy_platform`；`quant_target` / `bit_config` 由 JSON 规则替代，`quant_dtype` 由 JSON 决定（显式传时与规则一致）。
+- 解决：tensorwise 使用 `--source_config` + `--quant_layers_config` JSON + `--deploy_platform`；`quant_target` / `bit_config` 由 JSON 规则替代，`quant_dtype` 由 JSON 决定（显式传时与规则一致）。
 
 ### `quant_layers_config` 路径不匹配
 

@@ -41,6 +41,10 @@ def _workflow(checkpoint, quant_dtype="int", platform=None, profile=None):
             Path(__file__).resolve().parents[6]
             / "amct_pytorch/configs/deploy/hy/hy_v4/hy_v4_w8a8_int.json"
         )
+    source_config = (
+        Path(__file__).resolve().parents[6]
+        / "amct_pytorch/configs/deploy/common/source_standard_bf16_packed_moe.json"
+    )
     with patch(
         "sys.argv",
         [
@@ -53,6 +57,8 @@ def _workflow(checkpoint, quant_dtype="int", platform=None, profile=None):
             "tensor",
             "--deploy_platform",
             platform or ("ascend950" if quant_dtype == "mxfp" else "A3"),
+            "--source_config",
+            str(source_config),
             "--quant_layers_config",
             str(profile),
             "--output_dir",
@@ -89,10 +95,17 @@ def _read_output(output):
 
 
 def _logical_tensors(checkpoint, workflow):
-    logical = workflow.checkpoint_layout.expand_tensors(
-        checkpoint.tensors,
-        workflow.deploy_plan.selected_weight_keys,
+    from amct_pytorch.common.models.llm.common.deployment.weight_conversion import (
+        read_tensor_ref,
     )
+
+    logical = {
+        key: checkpoint.tensors[key]
+        for key in workflow._passthrough_map
+        if key in checkpoint.tensors
+    }
+    for key, job in workflow.deploy_plan.weight_conversion_jobs.items():
+        logical[key] = read_tensor_ref(checkpoint.model, job.source.weight)
     return logical
 
 

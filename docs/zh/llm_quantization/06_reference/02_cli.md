@@ -13,7 +13,7 @@ AMCT LLM 的工作流通过 4 个 CLI 命令完成评估、校准数据提取、
 | `eval` | 评估 BF16 或量化模型的 PPL | 模型、bit 配置、可选 PTQ 参数 | 评估日志（含 PPL） |
 | `extract_ptq_data` | 提取 PTQ 校准所需的中间数据 | 模型、`quant_target`、`data_dir` | 校准数据目录（pkl 文件） |
 | `ptq` | 训练并保存 PTQ 量化参数 | 模型、校准数据、bit 配置、算法 | PTQ 参数目录（`layer_*.pt`） |
-| `deploy` | 导出部署所需的量化权重和配置 | 模型、`quant_layers_config` | 部署权重 + 索引 + 描述 + 验证报告 |
+| `deploy` | 导出部署所需的量化权重和配置 | 模型、`source_config`、`quant_layers_config` | 部署权重 + 索引 + 描述 + 验证报告 |
 
 ### 调用方式
 
@@ -42,7 +42,7 @@ eval（量化模型，加载 PTQ 参数对比基线）
 deploy（部署导出与验证）
 ```
 
-`deploy` 的 tensorwise 路径直接从原始 BF16 权重转换（DeepSeek V4/V4.1 的官方 FP8 源例外），不依赖 PTQ 参数；其余步骤按上图顺序衔接。各命令对模型、量化目标、粒度和数据配置必须保持一致（见第 4 节）。
+`deploy` 的 tensorwise 路径统一通过 `--source_config` 声明式解析源权重（支持标准 BF16、3-D 打包 MoE 以及 DeepSeek V4/V4.1、GLM-5.3、Inkling-2-Mini、Kimi-K3 等官方低精度源格式）并经通用格式转换直转导出，不依赖 PTQ 参数；其余步骤按上图顺序衔接。各命令对模型、量化目标、粒度和数据配置必须保持一致（见第 4 节）。
 
 ## 2. 通用参数
 
@@ -142,7 +142,8 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 | 参数 | 类型 | 默认值 | 取值 | 说明 |
 |---|---|---|---|---|
 | `--deploy_platform` | str | None（解析为 `A3`） | `A3` / `ascend950` | 目标部署硬件。A3 仅支持 `int`；ascend950 支持 `int`、`mxfp` 和 `hifp`（hifp 仅 W8A8）。DeepSeek V4.1 必须显式指定 |
-| `--quant_layers_config` | str | None | JSON 路径 | tensorwise 部署的层选择与量化规则（module glob + 逐规则 dtype/位宽），**deploy 必填**。JSON 规则替代 `quant_target` 和 `bit_config`；dtype 由 JSON 决定，显式传 `--quant_dtype` 时应与规则一致。样例见 `amct_pytorch/configs/deploy/`，详见[配置参考](04_config.md) |
+| `--source_config` | str | None | JSON 路径 | 源 checkpoint 物理键、数值格式、辅助 scale 与 3-D 专家切片声明，**tensorwise deploy 必填**。标准 BF16 复用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`（或 `common/source_standard_bf16_packed_moe.json`），原生低精度源模型使用各自模型目录下的 `source_config.json`，详见[配置参考](04_config.md)与 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md) |
+| `--quant_layers_config` | str | None | JSON 路径 | tensorwise 部署的层选择与量化规则（module glob + 逐规则 dtype/位宽，或 BF16 纯反量化模式），**deploy 必填**。JSON 规则替代 `quant_target` 和 `bit_config`；dtype 由 JSON 决定，显式传 `--quant_dtype` 时应与规则一致。样例见 `amct_pytorch/configs/deploy/`，详见[配置参考](04_config.md) |
 
 ### tensorwise 支持的模型
 
@@ -155,7 +156,7 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 | GLM | `glm5_2`、`glm5_3` |
 | 其他 | `hy_v3`、`kimi_k3`、`inkling2_mini` |
 
-`inkling2_mini` 仅支持 `deploy --granularity tensor`，源权重目录须包含 `hf_quant_config.json`。
+`inkling2_mini` 仅支持 `deploy --granularity tensor`，通过 `--source_config amct_pytorch/configs/deploy/inkling/inkling2_mini/source_config.json` 解析 NVFP4/MXFP8 交错专家权重（支持 MXFP 混精与整模 BF16 反量化）。
 
 其余注册名（`qwen3_moe`、`qwen3_next`、`deepseek_v3_2`、`glm5`、`longcat_lite`、`longcat_next`）当前不支持 CLI tensorwise deploy；其中部分模型仍可通过 Python workflow 的 blockwise 路径部署。
 
@@ -196,6 +197,7 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 |---|---|
 | `data_dir` 对 `extract_ptq_data` / `ptq` 必填 | 缺失时命令在参数校验阶段报错 |
 | `ptq` 直接读取 `extract_ptq_data` 生成的校准数据 | `quant_target`、`seq_len`、模型必须与提取时一致 |
+| tensorwise `deploy` 必须传 `--source_config` | 未传时在参数校验阶段报错（Legacy HiF4 兼容调用除外）；须与源 checkpoint 物理格式匹配 |
 | tensorwise `deploy` 拒绝 PTQ 相关参数 | 传 `--algos` / `--attn_linear_param_dir` / `--attn_cache_param_dir` / `--moe_mlp_param_dir` 报错 `Tensor deployment does not consume --xxx` |
 | tensorwise `deploy` 的 `hifp` 仅支持 `ascend950` | `hifp` 仅支持 W8A8；A3 上使用会报平台不支持。当前由 DeepSeek V4/V4.1 适配器支持 |
 | `bit_config` 的 `w_bits`/`a_bits` 必须成对 | 只写一个会在加载时报 `Incomplete bit entry` |

@@ -22,7 +22,9 @@ Deploy 导出部署权重
 下游运行时加载并评测
 ```
 
-Deploy 命令使用模型 checkpoint、模型名称、部署平台和模块选择 JSON 生成部署目录。Blockwise 工作流的 PTQ 参数及入口限制见第 2 节。模型精度在导出后使用 EvalScope `math_500` 单独评测。
+Deploy 命令使用模型 checkpoint、模型名称、源布局配置（`--source_config`）、模块选择 JSON（`--quant_layers_config`）和部署平台生成部署目录。Blockwise 工作流的 PTQ 参数及入口限制见第 2 节。模型精度在导出后使用 EvalScope `math_500` 单独评测。
+
+> 深入了解声明式源权重解析与通用格式转换引擎原理，可参阅 [AMCT 通用权重格式转换与 Tensorwise 部署总览](../../../../examples/weight_conversion/generic_weight_conversion_and_tensorwise_deploy.md)、[`source_config.json` 与 `ConfigSourceLayout` 编写指南](../../../../examples/weight_conversion/source_config_guide.md) 与 [格式转换路径说明](../../../../examples/weight_conversion/format_conversion_paths.md)。
 
 ### 1.2 基本命令
 
@@ -30,7 +32,9 @@ Deploy 命令使用模型 checkpoint、模型名称、部署平台和模块选�
 python3 -m amct_pytorch.deploy \
   --model /data/qwen3_6-bf16 \
   --model_name qwen3_6 \
+  --device cpu \
   --granularity tensor \
+  --source_config amct_pytorch/configs/deploy/common/source_standard_bf16.json \
   --quant_layers_config amct_pytorch/configs/deploy/qwen/qwen3_6/qwen3_6_w8a8_int.json \
   --deploy_platform A3 \
   --output_dir /data/qwen3_6-a3-w8a8
@@ -41,25 +45,26 @@ python3 -m amct_pytorch.deploy \
 | 参数 | 说明 |
 |---|---|
 | `--model` | 本地模型目录。目录中应包含 `config.json` 和 safetensors 权重；通常还需要 tokenizer 文件。 |
-| `--model_name` | AMCT 已注册的模型名称，例如 `qwen3_6`、`qwen3_6_moe`、`glm5_2`、`deepseek_v4`、`deepseek_v4_1`。 |
+| `--model_name` | AMCT 已注册的模型名称，例如 `qwen3_6`、`qwen3_6_moe`、`hy_v3`、`glm5_2`、`glm5_3`、`deepseek_v4`、`deepseek_v4_1`、`inkling2_mini`、`kimi_k3`。 |
+| `--device` | 执行设备；INT8 / MXFP / BF16 导出推荐使用 `cpu`（零 NPU 显存占用），HiFP8 需在支持原生 `torch_npu.hifloat8` 的 Ascend950 环境执行。 |
 | `--granularity tensor` | Deploy 命令使用 tensor 粒度，必须显式传入。 |
-| `--quant_layers_config` | 模块选择 JSON，必须提供。JSON 同时声明待量化模块、dtype 和位宽。 |
+| `--source_config` | 源权重物理布局与数值格式声明 JSON，**Tensorwise 部署必填**。标准 BF16 模型可直接复用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`（含 2-D 独立专家 MoE）或 `common/source_standard_bf16_packed_moe.json`（3-D 连续打包 MoE）；原生低精度源模型使用各自目录下的 `source_config.json`。 |
+| `--quant_layers_config` | 模块选择 JSON，必须提供。JSON 同时声明待量化模块、dtype 和位宽（或纯 BF16 反量化模式）。 |
 | `--deploy_platform` | `A3` 或 `ascend950`。不填写时公共路径默认按 A3 检查，DeepSeek 部署建议显式填写。 |
 | `--output_dir` | 导出目录，必须是新目录或空目录，不能与源目录重叠。 |
 | `--trust_remote_code` | 是否允许 Transformers 加载远程模型代码，默认关闭；需要自定义模型代码时再开启。 |
 
-结构化 tensor JSON 同时定义模块选择和位宽配置，因此通常不需要同时传入 `--quant_target`、`--bit_config` 或 `--quant_dtype`。
+`--source_config` 与 `--quant_layers_config` 职责正交：前者描述源 checkpoint 中的物理键、格式、scale 与专家切片规则，后者描述逻辑模块选层与目标量化方案。结构化 tensor JSON 同时定义模块选择和位宽配置，因此通常不需要同时传入 `--quant_target`、`--bit_config` 或 `--quant_dtype`。
 
 ### 1.3 模型和目录要求
 
 使用前确认：
 
-- 源目录是未量化、未旋转的 BF16 checkpoint；普通路径不接受已经带有量化声明或旋转权重的目录。
-- 权重使用 safetensors 格式，可以是单文件 `model.safetensors`，也可以带 `model.safetensors.index.json` 的多分片 checkpoint。
-- 输出目录与源目录分离，并且为空。
-- JSON 中的模块名称与 checkpoint 的真实 tensor key 一致，包括模型前缀和大小写。
-
-DeepSeek V4/V4.1 有专属的源权重处理逻辑，可以处理特定的官方 FP8 来源；这不代表任意低比特 checkpoint 都能直接作为 Deploy 输入。
+- 源目录未经过旋转处理且不是已部署产物（不含 `is_rot_used` / `rot.safetensors` / `quant_model_description.json`）；
+- 权重使用 safetensors 格式，可以是单文件 `model.safetensors`，也可以带 `model.safetensors.index.json` 的多分片 checkpoint；
+- 已为源权重准备匹配的 `--source_config` JSON（标准 BF16 复用 `common/source_standard_bf16*.json`，DeepSeek V4/V4.1、GLM-5.3-Flash、Kimi-K3、Inkling-2-Mini 等官方低比特源格式使用各自模型目录下的 `source_config.json`）；
+- 输出目录与源目录分离，并且为空；
+- JSON 中的模块名称与逻辑投影名（含模型前缀和大小写）一致。
 
 ## 2. Blockwise 导出
 
@@ -94,35 +99,40 @@ Blockwise 处理全部模型层，输出包含量化结果和其余模型权重�
 
 ## 3. Tensorwise 导出
 
-### 3.1 导出流程
+### 3.1 导出流程（声明式源解析 + 通用权重格式转换）
 
-Tensorwise Deploy 使用 `--granularity tensor`，按照模型适配关系和选择配置，将 checkpoint 转换为可供下游运行时加载的部署目录。整体流程如下：
+Tensorwise Deploy 使用 `--granularity tensor` 与必传 `--source_config`，统一通过 **`ConfigSourceLayout` + 通用权重格式转换（Generic Conversion）** 四阶段流水线完成导出，不再按模型维护独立 Python Layout 或私有格式转换分支：
 
 ```text
-model_name + checkpoint + quant_layers_config
+model_name + checkpoint + --source_config + --quant_layers_config
                          ↓
-                 解析并校验 Deploy 配置
+  阶段 1 · 零权重加载源扫描（ConfigSourceLayout + 三层透传守卫）
                          ↓
-                 模型注册表 → 模型适配器
+  阶段 2 · 统一选层与模型约束校验（模型注册表 → 适配器能力/成组校验）
                          ↓
-                 校验源模型并准备部署计划
+  阶段 3 · 通用格式转换图规划与两阶段透传分流（0 跳透传 / 1 跳直转 / BF16 中转）
                          ↓
-                 加载 checkpoint 与权重索引
-                         ↓
-                 按部署计划转换 tensor 权重
-                         ↓
-                 生成部署权重和配套配置
-                         ↓
-                 校验部署产物
+  阶段 4 · 逐分片流式写出（shard_writer）+ 元数据刷新与静态契约闭环校验
                          ↓
                  下游运行时加载与评测
 ```
 
-Deploy 先解析并校验选择配置，再通过模型注册表构建对应的模型适配器。适配器确认源模型和可用部署模块后，Deploy 读取 checkpoint 索引，按部署计划转换目标 tensor，生成权重、索引、配置和量化说明，并对部署目录进行校验。
+核心阶段职责：
 
-### 3.2 配置 JSON
+1. **源扫描（零权重内存）**：`ConfigSourceLayout` 仅读取 `source_config.json`、`config.json`、权重索引和 SafeTensors 文件头，解析物理键、源数值格式、辅助 scale 绑定及 3-D 专家切片，并通过三层守卫拦截孤儿辅助张量或未消费低精度张量。
+2. **统一选层与约束校验**：将 `quant_layers_config` 作用到解析出的逻辑模块集合，由对应模型适配器执行平台能力、候选范围、融合组/专家组成组完整性及混精一致性校验。
+3. **通用格式转换图规划**：通过 `weight_conversion_graph` 自动规划单权重最短路径——同格式走 0 跳原码透传，兼容格式走 1 跳无损直转（如 `Block FP8 (32×32 UE8M0) → MXFP8`、`MXFP4 → MXFP8`），跨格式走经 `BF16` 中转的 2 跳路径（`to_bf16` → 目标量化）；未选中的 2-D 恒等 BF16/FP32 权重并入透传集合，未选中的低精度权重自动反解为 BF16。
+4. **流式写片与闭环自检**：`shard_writer` 按源分片顺序流式写出部署权重（有界句柄缓存、原子写盘），刷新 `model.safetensors.index.json`、`quant_model_description.json` 与清理后的 `config.json`，最后执行 `deployment_validation.json` 静态契约校验。
 
-示例：
+### 3.2 源布局配置（`--source_config`）与选层配置（`--quant_layers_config`）
+
+`--source_config` 与 `--quant_layers_config` 必须配套传入：
+
+- **`--source_config` 选型**：
+  - 全部 2-D `.weight` 为 BF16（含 Dense 模型与 `Hy3` 等独立 2-D 专家 MoE）：直接复用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`。
+  - BF16 + 标准 3-D 连续堆叠专家（`gate_up_proj` 前半 gate / 后半 up + `down_proj`，如 `Qwen3.5/3.6 MoE`）：直接复用 `amct_pytorch/configs/deploy/common/source_standard_bf16_packed_moe.json`。
+  - 原生低精度或特殊排布模型：使用各自模型目录下的 `source_config.json`（如 `deepseek/deepseekv4/source_config.json`、`deepseek/deepseek4_1/source_config.json`、`glm/glm5_3/source_config.json`、`inkling/inkling2_mini/source_config.json`、`kimi/kimi_k3/source_config.json`）。完整 v1 协议规范与编写方法见 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md)。
+- **`--quant_layers_config` 示例**：
 
 ```json
 {
@@ -168,7 +178,7 @@ Deploy 先解析并校验选择配置，再通过模型注册表构建对应的�
 
 配置规则：
 
-- 所有量化规则必须使用同一套完整方案，不能在同一次导出中混用 dtype 或位宽方案。
+- 标准单方案导出应保持同一套 dtype 和位宽；支持混精的模型（如 GLM-5.3-Flash、DeepSeek V4.1 的 MXFP 混精）允许不同层选用不同位宽，但融合组和同层路由专家须满足模型适配器的一致性约束。
 - 每条量化规则都应至少命中一个真实模块；零命中会报错。零命中的 ignore 规则只产生警告。
 - 一个模块不能同时被多条未忽略的量化规则命中。
 - ignore 后不能一个模块都不剩。
@@ -180,23 +190,23 @@ Deploy 先解析并校验选择配置，再通过模型注册表构建对应的�
 | 方案 | 平台 | 主要输出 | 适用说明 |
 |---|---|---|---|
 | `int/W8A8` | A3、`ascend950` | INT8 weight、BF16 scale 和 zero offset | 通用的整型方案。 |
-| `int/W4A8` | A3、`ascend950` | INT4 packed weight、BF16 scale 和 zero offset | 权重压缩方案。 |
 | `mxfp/W8A8` | `ascend950` | FP8 E4M3 weight、E8M0 分组 scale | 输入维度需要满足 32 列分组。 |
-| `hifp/W8A8` | `ascend950` | UINT8 HiFloat8 weight、FP32 scale | 华为自研 HiFloat 格式。 |
+| `mxfp/W4A8` / `mxfp/W4A4` | `ascend950` | E2M1 packed weight、E8M0 分组 scale | 常见于 MoE 专家权重压缩及与 `mxfp/W8A8` 混精部署。 |
+| `hifp/W8A8` | `ascend950` | UINT8 HiFloat8 weight、FP32 scale | 华为自研 HiFloat8 格式，需原生 `torch_npu` 环境。 |
 
-一次导出只选择一套方案。平台支持方案不等于每个模型都支持该方案：例如 GLM5.2 当前校验要求 W8A8，DeepSeek V4/V4.1 对可用 dtype 还有额外限制。
+平台支持方案不等于每个模型都支持该方案：单方案模型一次导出只使用一套 dtype/位宽，支持混精的模型（如 Qwen3.5/3.6 MoE、GLM-5.3-Flash、DeepSeek V4/V4.1、Inkling-2-Mini、Kimi-K3）需满足模型适配器对融合组与专家组的一致性校验。
 
 MXFP 的逻辑输入维度必须能被 32 整除。INT 的 scale 必须为有限正数，offset 为全零；MXFP 和 HiFloat8 不生成 offset。
 
-**模型适配范围**：已支持 Tensorwise 导出可部署模型，具体支持范围及矩阵详情请参见[支持矩阵](../04_model_adaptation/03_support_matrix.md)。
+**模型适配范围**：已支持 Tensorwise 导出可部署模型，具体支持范围及矩阵详情请参见[支持矩阵](../04_model_adaptation/03_support_matrix.md)及[已验证源配置矩阵](../../../../examples/weight_conversion/source_config_guide.md#已验证可用模型与配套-source_configjson-矩阵)。
 
-### 3.4 MoE 和特殊来源
+### 3.4 MoE 声明式展开与多源格式特例
 
-标准 packed MoE 权重可以展开为逐 expert 的 `gate_proj`、`up_proj`、`down_proj`，前提是 checkpoint 的布局和 config 中的 expert 数量符合约定。其他 MoE 布局需要模型适配器专门处理。
-
-对于普通 BF16 checkpoint，通用路径要求选中的 weight 是非空二维 BF16 tensor。DeepSeek V4/V4.1 可以读取特定源格式的 scale，先还原源权重，再写出目标量化格式；缺少配套 scale 或 shape 不匹配时会失败。
-
-HiFloat8 需要 native `torch_npu` 支持。通用 `hifp` dtype 当前没有通用的 8-bit `export_deploy()` 实现，不能仅因为 JSON 和平台检查通过，就认为所有模型都支持 HiFloat8。
+- **3-D 堆叠 MoE 声明式展开**：在 `--source_config` 中通过 `layout.expert_axis=0` 与 `layout.split`（`mode: "contiguous"` 或 `"interleaved"`）声明专家堆叠与门控切分后，`ConfigSourceLayout` 自动展开为独立 2-D 逻辑投影并按目标格式转换，无需编写模型专属展开代码（未选中的 3-D 专家同样走 0 跳切片写出独立 2-D BF16）。
+- **多源低精度格式支持**：通用格式转换引擎统一支持 `BF16`、`FP32`、`Block FP8`（`UE8M0` / `float` scale）、`MXFP4`（含 `.weight_packed`）、`MXFP8` 与 `NVFP4` 源权重，按转换图自动选择 0 跳透传、1 跳直转或 `to_bf16` 中转；缺少配套 scale 或网格形状不匹配会在扫描规划期立即阻断。导出后统一由 `strip_source_quantization_config()` 清理源 `quantization_config` 与 `expert_dtype`，并跳过拷贝源 `hf_quant_config.json`。
+- **已知特例**：
+  - **Inkling-2-Mini 整模 BF16 反量化**：当 `--quant_layers_config` 为 `{"mode": "dequantize", "output_dtype": "bf16"}`（如 `amct_pytorch/configs/deploy/inkling/inkling2_mini/inkling2_mini_bf16.json`）时，走专用整模反量化计划与 `validate_bf16_export()` 校验，不生成 `quant_model_description.json`。
+  - **HiFloat8（`hifp/W8A8`）**：通用转换图已支持 `bf16_to_hifp8`，但运行依赖原生 `torch_npu.hifloat8`（`ascend950` 平台）且受模型适配器 `get_deploy_capabilities()` 与分组策略约束，不能仅因 JSON 语法正确就假定所有模型或纯 CPU 环境均支持。
 
 ## 4. 输出产物
 
@@ -307,15 +317,16 @@ errors                  错误明细
 | 问题 | 处理建议 |
 |---|---|
 | Deploy 命令报粒度错误 | 当前命令入口仅接受 tensor 粒度；Blockwise 配置及入口限制见第 2 节。 |
+| 缺少 `--source_config` 或源规则校验失败 | Tensorwise Deploy 必须显式传入匹配的 `--source_config` JSON；标准 BF16 复用 `common/source_standard_bf16.json`（或 `common/source_standard_bf16_packed_moe.json`），原生低精度模型使用各自目录下的 `source_config.json`，详见 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md)。 |
 | 找不到 `quant_layers_config` | 检查路径，并确认 JSON 使用结构化规则。 |
 | pattern 零命中 | 根据 `model.safetensors.index.json` 检查真实 tensor 前缀、大小写和是否误写 `.weight`。 |
 | 选中模块不支持 | 查看对应模型的候选模块和成组要求。 |
-| 混用 dtype 或位宽 | 一次导出只能使用一套完整方案。 |
+| 混用 dtype 或位宽 | 确认模型适配器是否允许混精；不支持混精的模型一次导出只能使用一套方案，支持混精的模型仍需满足融合组与专家组规格一致。 |
 | A3 使用 MXFP 或 HiFloat | A3 公共方案只支持 INT；MXFP/HiFloat 选择 `ascend950`，并确认模型适配器支持。 |
 | MXFP 维度错误 | 检查逻辑输入维度是否能被 32 整除。 |
 | MTP 被量化 | 在 `ignore_layers` 中排除 MTP 模块。 |
 | 缺少 source scale | 对于 DeepSeek 等特殊来源，检查 weight 与 `.scale` 是否同时存在且 shape 匹配。 |
-| HiFloat8 导出失败 | 确认使用了提供 HiFloat8 专属 converter 的模型，并具备 native `torch_npu` 支持。 |
+| HiFloat8 导出失败 | 确认平台为 `ascend950`、对应模型适配器能力声明支持 `hifp`，且运行环境具备 native `torch_npu` HiFloat8 支持。 |
 | 输出目录已存在文件 | 使用新的空目录；失败后的残留目录不要直接复用。 |
 | validation 失败 | 先查看 `error_counts` 和 `errors`，修正输入或配置后重新导出。 |
 
@@ -330,13 +341,20 @@ errors                  错误明细
 关键实现位置供复核：
 
 ```text
-amct_pytorch/cli/llm/args.py                                      # 命令行参数定义与校验
-amct_pytorch/workflows/llm_deploy.py                              # Deploy 工作流编排
-amct_pytorch/common/models/llm/common/deployment/deploy_selection.py # 量化模块选择与匹配校验
-amct_pytorch/common/models/llm/common/deployment/schemes.py       # dtype、位宽和部署方案约束
-amct_pytorch/common/models/llm/common/deployment/deploy_export.py # tensorwise 权重转换与产物写出
-amct_pytorch/common/models/llm/common/deployment/deploy_validation.py # 导出目录和 tensor contract 校验
-amct_pytorch/common/models/llm/common/deployment/packed_expert_export.py # packed MoE expert 权重展开与导出
+amct_pytorch/cli/llm/args.py                                               # 命令行参数定义与校验（含 --source_config）
+amct_pytorch/workflows/llm_deploy.py                                       # Deploy 工作流编排（四阶段流水线）
+amct_pytorch/common/models/llm/common/deployment/config_source_layout.py   # 声明式 source_config.json 解析与规则展开
+amct_pytorch/common/models/llm/common/deployment/source_checkpoint.py      # 零权重加载源扫描、读计划构建与三层透传守卫
+amct_pytorch/common/models/llm/common/deployment/deploy_selection.py       # 量化模块选择、MTP 守门与匹配校验
+amct_pytorch/common/models/llm/common/deployment/schemes.py                # dtype、位宽和部署方案契约
+amct_pytorch/common/models/llm/common/deployment/weight_conversion_types.py # 源/目标格式与规划数据结构定义
+amct_pytorch/common/models/llm/common/deployment/weight_conversion_graph.py # 通用格式转换图与 BFS 最短路径求解
+amct_pytorch/common/models/llm/common/deployment/weight_dequantization.py  # 低精度源权重反解至 BF16（Block FP8 / MXFP / NVFP4）
+amct_pytorch/common/models/llm/common/deployment/weight_direct_conversion.py # 无损快速直转（Block FP8→MXFP8、MXFP4→MXFP8 等）
+amct_pytorch/common/models/llm/common/deployment/weight_conversion.py      # 逐权重转换任务规划、两阶段透传分流与执行
+amct_pytorch/common/models/llm/common/deployment/shard_writer.py           # 统一分片流式写出与非目标张量透传
+amct_pytorch/common/models/llm/common/deployment/deploy_export.py          # tensorwise 量化辅助、配置清理与描述生成
+amct_pytorch/common/models/llm/common/deployment/deploy_validation.py      # 导出目录和 tensor contract 闭环校验
 ```
 
 这些路径用于复核实现，日常使用 Deploy 时通常只需要关注命令参数、选择 JSON、导出目录和验证报告。

@@ -191,12 +191,19 @@ def test_deploy_json_configs_are_packaged():
         path.relative_to(package_root).as_posix() for path in package_root.glob(pattern)
     }
     expected = {
+        f"{DEPLOY_CONFIG_REL_DIR}/common/source_standard_bf16.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/common/source_standard_bf16_packed_moe.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/deepseek/deepseekv4/source_config.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/deepseek/deepseek4_1/source_config.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/glm/glm5_3/source_config.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/inkling/inkling2_mini/source_config.json",
+        f"{DEPLOY_CONFIG_REL_DIR}/kimi/kimi_k3/source_config.json",
         f"{DEPLOY_CONFIG_REL_DIR}/hy/hy_v3/hy_v3_w8a8_int.json",
         f"{DEPLOY_CONFIG_REL_DIR}/hy/hy_v3/hy_v3_w8a8_mxfp.json",
         f"{DEPLOY_CONFIG_REL_DIR}/hy/hy_v4/hy_v4_w8a8_int.json",
     }
     assert expected <= matched, (
-        "deployment package_data pattern did not match the expected HY3/HY4 configs: "
+        "deployment package_data pattern did not match the expected source and target configs: "
         f"{sorted(expected - matched)}"
     )
 

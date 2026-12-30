@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "exclude": ["model.language_model.embed_tokens.weight"],
+  "weights": [
+    {
+      "pattern": [
+        "model.language_model.layers.[0-9].self_attn.q_[ab]_proj.weight",
+        "model.language_model.layers.[1-3][0-9].self_attn.q_[ab]_proj.weight",
+        "model.language_model.layers.4[0-4].self_attn.q_[ab]_proj.weight",
+        "model.language_model.layers.[0-9].self_attn.kv_a_proj_with_mqa.weight",
+        "model.language_model.layers.[1-3][0-9].self_attn.kv_a_proj_with_mqa.weight",
+        "model.language_model.layers.4[0-4].self_attn.kv_a_proj_with_mqa.weight",
+        "model.language_model.layers.[37].self_attn.o_proj.weight",
+        "model.language_model.layers.[13][159].self_attn.o_proj.weight",
+        "model.language_model.layers.2[37].self_attn.o_proj.weight",
+        "model.language_model.layers.43.self_attn.o_proj.weight"
+      ],
+      "role": "mla",
+      "format": {"type": "block_fp8", "block_shape": [128, 128], "scale_encoding": "float"},
+      "aux": {"block_scale": "{module}.weight_scale_inv"}
+    },
+    {
+      "pattern": "model.language_model.layers.[0-2].mlp.[dgu]*_proj.weight",
+      "role": "dense_ffn",
+      "format": {"type": "block_fp8", "block_shape": [128, 128], "scale_encoding": "float"},
+      "aux": {"block_scale": "{module}.weight_scale_inv"}
+    },
+    {
+      "pattern": [
+        "model.language_model.layers.[3-9].mlp.experts.*.[dgu]*_proj.weight",
+        "model.language_model.layers.[1-3][0-9].mlp.experts.*.[dgu]*_proj.weight",
+        "model.language_model.layers.4[0-4].mlp.experts.*.[dgu]*_proj.weight"
+      ],
+      "role": "routed_experts",
+      "format": {"type": "block_fp8", "block_shape": [128, 128], "scale_encoding": "float"},
+      "aux": {"block_scale": "{module}.weight_scale_inv"}
+    },
+    {
+      "pattern": [
+        "model.language_model.layers.[3-9].mlp.shared_experts.[dgu]*_proj.weight",
+        "model.language_model.layers.[1-3][0-9].mlp.shared_experts.[dgu]*_proj.weight",
+        "model.language_model.layers.4[0-4].mlp.shared_experts.[dgu]*_proj.weight"
+      ],
+      "role": "shared_experts",
+      "format": {"type": "block_fp8", "block_shape": [128, 128], "scale_encoding": "float"},
+      "aux": {"block_scale": "{module}.weight_scale_inv"}
+    },
+    {
+      "pattern": [
+        "model.language_model.layers.*.self_attn.[qkv]_proj.weight",
+        "model.language_model.layers.*.self_attn.b_proj.weight",
+        "model.language_model.layers.*.self_attn.[fg]_[ab]_proj.weight",
+        "model.language_model.layers.[01245689].self_attn.o_proj.weight",
+        "model.language_model.layers.1[0234678].self_attn.o_proj.weight",
+        "model.language_model.layers.2[01245689].self_attn.o_proj.weight",
+        "model.language_model.layers.3[0234678].self_attn.o_proj.weight",
+        "model.language_model.layers.4[0124].self_attn.o_proj.weight",
+        "model.language_model.layers.[0-9].self_attn.kv_b_proj.weight",
+        "model.language_model.layers.[1-3][0-9].self_attn.kv_b_proj.weight",
+        "model.language_model.layers.4[0-4].self_attn.kv_b_proj.weight",
+        "model.language_model.layers.[0-9].self_attn.indexer.w*.weight",
+        "model.language_model.layers.[1-3][0-9].self_attn.indexer.w*.weight",
+        "model.language_model.layers.4[0-4].self_attn.indexer.w*.weight",
+        "model.language_model.layers.[3-9].mlp.gate.weight",
+        "model.language_model.layers.[1-3][0-9].mlp.gate.weight",
+        "model.language_model.layers.4[0-4].mlp.gate.weight",
+        "model.visual.blocks.*.attn.*.weight",
+        "model.visual.blocks.*.mlp.*.weight",
+        "model.visual.merger.*.weight",
+        "lm_head.weight"
+      ],
+      "role": "linear",
+      "format": "bf16"
+    },
+    {
+      "pattern": [
+        "model.language_model.layers.45.self_attn.q_[ab]_proj.weight",
+        "model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.weight",
+        "model.language_model.layers.45.self_attn.o_proj.weight",
+        "model.language_model.layers.45.mlp.experts.*.[dgu]*_proj.weight",
+        "model.language_model.layers.45.mlp.shared_experts.[dgu]*_proj.weight"
+      ],
+      "role": "mtp",
+      "format": {"type": "block_fp8", "block_shape": [128, 128], "scale_encoding": "float"},
+      "aux": {"block_scale": "{module}.weight_scale_inv"}
+    },
+    {
+      "pattern": [
+        "model.language_model.layers.45.self_attn.kv_b_proj.weight",
+        "model.language_model.layers.45.self_attn.indexer.w*.weight",
+        "model.language_model.layers.45.mlp.gate.weight",
+        "model.language_model.layers.45.eh_proj.weight"
+      ],
+      "role": "mtp",
+      "format": "bf16"
+    }
+  ]
+}

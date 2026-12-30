@@ -435,6 +435,38 @@ def test_unpack_mxfloat4_to_fp32_shape_doubles():
     assert unpacked.is_floating_point()
 
 
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8])
+def test_unpack_mxfloat4_to_fp32_matches_all_256_bytes_bitwise(dtype):
+    e2m1 = torch.tensor(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
+        dtype=torch.float32,
+    )
+    raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
+    expected = torch.stack(
+        [e2m1[(raw & 0x0F).long()], e2m1[((raw >> 4) & 0x0F).long()]], dim=-1
+    ).reshape(16, 32)
+    actual = unpack_mxfloat4_to_fp32(raw.view(dtype))
+    assert actual.dtype == torch.float32
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
 def test_weight_dequant_is_mx():
     weight = torch.randn(16, 32, dtype=torch.float32)
     scale = torch.randn(1, 4, dtype=torch.float32)

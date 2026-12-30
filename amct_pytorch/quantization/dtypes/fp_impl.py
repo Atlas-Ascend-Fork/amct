@@ -32,40 +32,62 @@ FP32_MIN_NORMAL = 2 ** (-FP32_EXPONENT_BIAS + 1)
 EBITS_F4_E2M1, MBITS_F4_E2M1 = 2, 1
 
 
+_E2M1_VALUES = torch.tensor(
+    [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    ],
+    dtype=torch.float32,
+)
+_E2M1_BYTE_LUT = torch.stack(
+    [
+        _E2M1_VALUES[torch.arange(256, dtype=torch.long) & 0x0F],
+        _E2M1_VALUES[(torch.arange(256, dtype=torch.long) >> 4) & 0x0F],
+    ],
+    dim=-1,
+)
+# Per-device read-only LUT cache (256 x 2 float32 = 2 KB per device).
+# Only the CPU entry is created at import time so pure-CPU paths (e.g. offline
+# weight format conversion) never touch NPU/HBM. When an NPU/GPU tensor is
+# unpacked, a single 2 KB copy is lazily cached for that device to avoid
+# repeated LUT construction and H2D transfers across layers/experts.
+_E2M1_BYTE_LUT_CACHE = {torch.device("cpu"): _E2M1_BYTE_LUT}
+
+
 def unpack_mxfloat4_to_fp32(packed_tensor):
-    e2m1_values = torch.tensor(
-        [
-            0.0,
-            0.5,
-            1.0,
-            1.5,
-            2.0,
-            3.0,
-            4.0,
-            6.0,
-            -0.0,
-            -0.5,
-            -1.0,
-            -1.5,
-            -2.0,
-            -3.0,
-            -4.0,
-            -6.0,
-        ],
-        dtype=torch.float32,
-        device=packed_tensor.device,
-    )
+    device = packed_tensor.device
+    lut = _E2M1_BYTE_LUT_CACHE.get(device)
+    if lut is None:
+        # Lazily mirror the 2 KB constant LUT onto the input tensor's device.
+        lut = _E2M1_BYTE_LUT.to(device=device)
+        _E2M1_BYTE_LUT_CACHE[device] = lut
 
-    low_4bits = packed_tensor & 0x0F
-    high_4bits = (packed_tensor // 16) & 0x0F
+    if packed_tensor.dtype == torch.uint8:
+        indices = packed_tensor.to(torch.int32)
+    elif packed_tensor.dtype == torch.int8:
+        indices = packed_tensor.view(torch.uint8).to(torch.int32)
+    else:
+        indices = packed_tensor.to(torch.int32) & 0xFF
 
-    unpacked = torch.stack([low_4bits, high_4bits], dim=-1)
-
-    fp32_tensor = e2m1_values[unpacked.long()]
+    fp32_tensor = lut[indices]
     new_shape = list(packed_tensor.shape)
     new_shape[-1] = new_shape[-1] * 2
 
-    return fp32_tensor.view(*new_shape)
+    return fp32_tensor.reshape(*new_shape)
 
 
 def weight_dequant(

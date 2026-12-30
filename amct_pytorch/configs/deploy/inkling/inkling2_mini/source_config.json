@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "supplemental_shards": [
+    "mtp.safetensors"
+  ],
+  "weights": [
+    {
+      "pattern": [
+        "model.llm.layers.[0-9].mlp.experts.w13_weight",
+        "model.llm.layers.1[0-9].mlp.experts.w13_weight"
+      ],
+      "role": "routed_experts",
+      "format": "nvfp4",
+      "layout": {
+        "expert_axis": 0,
+        "split": {
+          "axis": 1,
+          "parts": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "mode": "interleaved"
+        }
+      },
+      "name": "{parent}.{expert}.{part}.weight",
+      "aux": {
+        "block_scale": {
+          "key": "{key}_scale",
+          "select": "same"
+        },
+        "amax": {
+          "key": "{key}_amax",
+          "select": "expert"
+        },
+        "outer_scale_denominator": "{key}_outer_scale_denominator"
+      }
+    },
+    {
+      "pattern": [
+        "model.llm.layers.[0-9].mlp.experts.w2_weight",
+        "model.llm.layers.1[0-9].mlp.experts.w2_weight"
+      ],
+      "role": "routed_experts",
+      "format": "nvfp4",
+      "layout": {
+        "expert_axis": 0
+      },
+      "name": "{parent}.{expert}.down_proj.weight",
+      "aux": {
+        "block_scale": {
+          "key": "{key}_scale",
+          "select": "same"
+        },
+        "amax": {
+          "key": "{key}_amax",
+          "select": "expert"
+        },
+        "outer_scale_denominator": "{key}_outer_scale_denominator"
+      }
+    },
+    {
+      "pattern": "model.llm.layers.2[0-3].mlp.experts.w13_weight",
+      "role": "routed_experts",
+      "format": "mxfp8",
+      "layout": {
+        "expert_axis": 0,
+        "split": {
+          "axis": 1,
+          "parts": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "mode": "interleaved"
+        }
+      },
+      "name": "{parent}.{expert}.{part}.weight",
+      "aux": {
+        "block_scale": {
+          "key": "{key}_scale",
+          "select": "same"
+        }
+      }
+    },
+    {
+      "pattern": "model.llm.layers.2[0-3].mlp.experts.w2_weight",
+      "role": "routed_experts",
+      "format": "mxfp8",
+      "layout": {
+        "expert_axis": 0
+      },
+      "name": "{parent}.{expert}.down_proj.weight",
+      "aux": {
+        "block_scale": {
+          "key": "{key}_scale",
+          "select": "same"
+        }
+      }
+    }
+  ]
+}

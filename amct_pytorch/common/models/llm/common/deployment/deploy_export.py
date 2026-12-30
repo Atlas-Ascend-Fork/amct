@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ----------------------------------------------------------------------------
+from __future__ import annotations
+
 import json
 from pathlib import Path
 
@@ -34,7 +36,7 @@ from amct_pytorch.quantization.dtypes.hifp_impl import (
 )
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
-from .schemes import QuantSchemeKey, get_quant_scheme
+from .schemes import QuantScheme, QuantSpec, effective_schemes, get_quant_scheme
 
 
 def generate_quant_group(a_bits=8, w_bits=8, qtype="float", activation_use_clip=False):
@@ -93,8 +95,7 @@ def generate_quant_config(
     linear_bits=None,
     hif4_scale_format=None,
 ):
-    """
-    Generate a quantization configuration dictionary based on the specified parameters.
+    """Generate a quantization configuration dictionary based on the parameters.
 
     When ``hif4_scale_format`` is set (``e6m2`` / ``e6m0``), it is written to
     ``quantization_config.hif4_scale_format`` so later unpack can tell E6M2
@@ -164,6 +165,25 @@ def read_hif4_scale_mbits(model_dir) -> int:
     return scale_mbits_from_format(fmt)
 
 
+def _plan_module_schemes(plan) -> dict[str, QuantScheme]:
+    schemes = getattr(plan, "module_schemes", None)
+    if schemes is not None:
+        return dict(schemes)
+    specs = getattr(plan, "module_quant_specs", None)
+    if specs is None:
+        return {}
+    return {
+        module: (
+            spec
+            if isinstance(spec, QuantScheme)
+            else get_quant_scheme(
+                QuantSpec(spec.quant_dtype, spec.weight_bits, spec.activation_bits)
+            )
+        )
+        for module, spec in specs.items()
+    }
+
+
 def generate_tensor_quant_config(plan, cache_scheme=None, hif4_scale_format=None):
     """Describe the actual tensor plan without model-specific selection methods.
 
@@ -172,20 +192,16 @@ def generate_tensor_quant_config(plan, cache_scheme=None, hif4_scale_format=None
     ignore set on the plan for selection-equivalence auditing.
     """
     ignores = sorted(plan.ignored_modules | plan.unselected_weight_modules)
-    specs = tuple(plan.module_quant_specs.values())
-    if not specs:
+    schemes = effective_schemes(_plan_module_schemes(plan).values())
+    if not schemes:
         raise ValueError(
             "Tensor quantization config requires a nonempty deployment plan"
         )
-    keys = {
-        QuantSchemeKey(spec.quant_dtype, spec.weight_bits, spec.activation_bits)
-        for spec in specs
-    }
-    if len(keys) != 1:
+    if len(schemes) != 1:
         raise ValueError(
             "Tensor quantization config requires one quantization scheme per model"
         )
-    scheme = get_quant_scheme(next(iter(keys)))
+    scheme = schemes[0]
     if scheme.quant_dtype == "hifp" and scheme.weight_bits == 4:
         # Lean HiF4 config: do not reuse the INT8 compressed-tensors template
         # (format/quant_method/config_groups disagree with W4A4_HIFP4 weights).
@@ -419,12 +435,15 @@ def adapt_payload(
     quant_dtype: str = "int",
     weight_bits: int = 8,
     activation_bits: int = 8,
+    *,
+    scheme: QuantScheme | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Adapt a tensorwise payload to its deployment checkpoint contract."""
+    """Use the bound scheme when available, otherwise resolve standalone arguments."""
     if not weight_name.endswith(".weight"):
         raise ValueError(f"Deployment payload requires a .weight key: {weight_name}")
     prefix = weight_name.removesuffix(".weight")
-    scheme = get_quant_scheme(QuantSchemeKey(quant_dtype, weight_bits, activation_bits))
+    if scheme is None:  # Standalone callers supply the raw specification.
+        scheme = get_quant_scheme(QuantSpec(quant_dtype, weight_bits, activation_bits))
     if scheme.quant_dtype == "hifp" and scheme.weight_bits == 4:
         scale_name = prefix + ".scale"
         if set(payload) != {weight_name, scale_name}:
@@ -520,41 +539,53 @@ def make_description(
     quant_dtype: str = "int",
     weight_bits: int = 8,
     activation_bits: int = 8,
+    module_schemes=None,
+    *,
     module_quant_specs=None,
 ) -> dict:
-    """Describe exactly the tensors written by the shared shard exporter."""
-    default_key = QuantSchemeKey(quant_dtype, weight_bits, activation_bits)
-    default_scheme = get_quant_scheme(default_key)
-    if module_quant_specs is None:
-        module_quant_specs = {module: default_key for module in selected_modules}
-    missing_specs = set(selected_modules) - set(module_quant_specs)
-    if missing_specs:
+    """Describe standalone outputs, preserving the caller's global defaults."""
+    default_scheme = get_quant_scheme(
+        QuantSpec(quant_dtype, weight_bits, activation_bits)
+    )
+    if module_schemes is None:
+        if module_quant_specs is not None:
+            module_schemes = {
+                module: (
+                    spec
+                    if isinstance(spec, QuantScheme)
+                    else get_quant_scheme(
+                        QuantSpec(
+                            spec.quant_dtype, spec.weight_bits, spec.activation_bits
+                        )
+                    )
+                )
+                for module, spec in module_quant_specs.items()
+            }
+        else:
+            module_schemes = dict.fromkeys(selected_modules, default_scheme)
+    return _describe_modules(
+        output_tensor_names, selected_modules, module_schemes, default_scheme
+    )
+
+
+def _describe_modules(
+    output_tensor_names, selected_modules, module_schemes, default_scheme
+):
+    missing = set(selected_modules).difference(module_schemes)
+    if missing:
         raise ValueError(
             "Deployment description is missing quantization specs for modules: "
-            f"{sorted(missing_specs)}"
+            f"{sorted(missing)}"
         )
 
-    schemes = {}
+    schemes = effective_schemes(module_schemes[name] for name in selected_modules)
+    if len(schemes) > 1:
+        description = {"group_size": max(scheme.group_size for scheme in schemes)}
+    else:
+        description = default_scheme.globals_dict()
+    description.update(dict.fromkeys(sorted(output_tensor_names), "FLOAT"))
     for module in selected_modules:
-        spec = module_quant_specs[module]
-        key = (
-            spec
-            if isinstance(spec, QuantSchemeKey)
-            else QuantSchemeKey(
-                spec.quant_dtype, spec.weight_bits, spec.activation_bits
-            )
-        )
-        schemes[module] = get_quant_scheme(key)
-
-    # Description-level fields are shared by the existing contract. Preserve
-    # the caller-selected scheme for these legacy fields; tensor entries below
-    # carry the actual per-module schemes.
-    description = default_scheme.globals_dict()
-    if len({scheme.key for scheme in schemes.values()}) > 1:
-        description["group_size"] = max(
-            scheme.group_size for scheme in schemes.values()
-        )
-    for module, scheme in schemes.items():
+        scheme = module_schemes[module]
         unexpected_auxiliary = {module + ".weight_offset"} - {
             module + suffix for suffix in scheme.tensor_suffixes
         }
@@ -570,8 +601,6 @@ def make_description(
             raise ValueError(
                 f"Deployment output is missing quantized tensors: {sorted(missing)}"
             )
-    description.update({name: "FLOAT" for name in sorted(output_tensor_names)})
-    for module, scheme in schemes.items():
         for suffix in scheme.tensor_suffixes:
             description[module + suffix] = scheme.model_quant_type
     return description
@@ -579,15 +608,12 @@ def make_description(
 
 def make_description_from_plan(output_tensor_names: set[str], plan) -> dict:
     """Generate deployment metadata from the resolved per-module quantization plan."""
-    specs = tuple(plan.module_quant_specs.values())
-    if not specs:
+    module_schemes = _plan_module_schemes(plan)
+    if not module_schemes:
         raise ValueError("Deployment description requires a nonempty deployment plan")
-    spec = specs[0]
-    return make_description(
+    return _describe_modules(
         output_tensor_names,
         plan.selected_modules,
-        quant_dtype=spec.quant_dtype,
-        weight_bits=spec.weight_bits,
-        activation_bits=spec.activation_bits,
-        module_quant_specs=plan.module_quant_specs,
+        module_schemes,
+        next(iter(module_schemes.values())),
     )

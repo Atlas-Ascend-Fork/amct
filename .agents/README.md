@@ -5,6 +5,7 @@ amct 仓的 Agent Skills 基础设施（`.agents/`），以 skill 为单元封�
 当前内置：
 - **quant-workflow**：LLM 量化全流程编排主入口（方案推荐 → PTQ → 部署导出，见下文）
 - **quant-benchmark-eval**：量化模型生成式下游 benchmark 评测（mmlu_pro / math500 / livecodebench 等，与 bf16 基线对比），按需触发、不在默认达标路径上
+- **source-layout-adapter**：源 checkpoint Layout 适配、无 `Model-Adapter` 全新模型源结构勘探与 `--source_config` / `ConfigSourceLayout` 复用判定、逐权重离线转换验收及 Deploy-Only 衔接（按需触发）
 - **amct-ops-dev**：NPU 算子开发（编排外独立工具）
 - **gitcode-pr / gitcode-issue**：GitCode 仓库协作操作
 
@@ -41,6 +42,8 @@ clone 本仓即可直接使用，Agent Skills 自动加载（机制见 [docs/arc
 | 「量化后 PPL 比 BF16 还低，正常吗」 | `quant-workflow` 先查链路再判定 |
 | 「在 amct_ops 里加一个 mxfp4 cast 算子」/「照 hifloat8_cast 模板写个新 NPU 算子」 | `amct-ops-dev` 算子开发 |
 | 「ops_build.sh 怎么按 A2/A3/A5 切 NPU_ARCH」/「torch.compile 报 no Meta kernel 怎么补」 | `amct-ops-dev` 构建/调试 |
+| 「新模型是原生 FP8 / MXFP4 `.weight_packed` 权重，适配源 Layout 并做离线转换验收」 | `source-layout-adapter` 源布局适配与离线验收 |
+| 「新模型仓内还没 Model-Adapter，先看能不能复用仓内已验证 source_config 或走 Deploy-Only 最小接入」 | `source-layout-adapter` 源勘探、复用判定与衔接 |
 
 整句覆盖全流程 → 走完整编排；只说其中一段 → 直接分流到对应叶子，不强行走完整流程。`amct-ops-dev` 属编排外的独立 NPU 算子开发工具，按需直接点名，不进 `quant-workflow`。
 
@@ -75,7 +78,7 @@ clone 本仓即可直接使用，Agent Skills 自动加载（机制见 [docs/arc
 ├── skills/
 │   │  # LLM 量化编排链路
 │   ├── quant-workflow/    # LLM 量化流程入口（调度）
-│   ├── quant-tools/       # 被调度的量化叶子技能（含 model-adapter + references 共享）
+│   ├── quant-tools/       # 被调度的量化叶子技能（含 model-adapter / source-layout-adapter + references 共享）
 │   │  # 编排外的独立 skill（用户直接点名调用）
 │   ├── amct-ops-dev/      # NPU 算子开发
 │   ├── gitcode-pr/        # PR 创建 / 评论

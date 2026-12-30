@@ -9,7 +9,8 @@
 | 配置 | 格式 | 使用命令 | 作用 |
 |---|---|---|---|
 | bit_config | YAML | `eval` / `ptq` | 按角色描述量化位宽（`--bit_config`），决定哪些层量化、量化到几位；`extract_ptq_data` 不消费位宽，`deploy` 由部署 JSON 决定 |
-| quant_layers_config | JSON | `deploy`（tensorwise） | 部署层选择与量化规则（`--quant_layers_config`），决定哪些模块转成什么格式的部署权重 |
+| source_config | JSON | `deploy`（tensorwise） | 源权重物理布局与数值格式声明（`--source_config`），描述物理键、源格式、辅助 scale 与 3-D 专家切片规则，**tensorwise deploy 必填** |
+| quant_layers_config | JSON | `deploy`（tensorwise） | 部署层选择与量化规则（`--quant_layers_config`），决定哪些逻辑模块转成什么目标格式（或纯 BF16 反量化） |
 | 部署平台选择 | CLI 参数 | `deploy` | `--deploy_platform`（A3 / ascend950），限定部署产物支持的量化数据类型 |
 
 样例文件在仓内 `amct_pytorch/configs/` 目录：
@@ -19,7 +20,8 @@
 | `amct_pytorch/configs/bf16.yaml` | 空配置（全 16bit，BF16 基线评估用） |
 | `amct_pytorch/configs/w4a4.yaml`、`w4a8.yaml`、`w8a8.yaml` | 常用均匀位宽配置 |
 | `amct_pytorch/configs/example_w4a8.yaml` | 带 schema 注释的完整示例（分组覆盖演示） |
-| `amct_pytorch/configs/deploy/` | 按模型族分目录的 tensorwise 部署规则；qwen 下为 qwen3 / qwen3_5 / qwen3_6（dense 与 MoE）的 int / mxfp8 W8A8 规则，deepseek 另有 int / hifp 规则，glm / hyv3 / kimi 也有各自规则 |
+| `amct_pytorch/configs/deploy/common/` | 跨模型通用部署配置：含通用 BF16 源配置 `source_standard_bf16.json`、`source_standard_bf16_packed_moe.json` 及通用策略 `dequant_only.json`、`hifp_w4a4_all_linear.json` |
+| `amct_pytorch/configs/deploy/<family>/<model>/` | 按模型族分目录的 tensorwise 量化规则（`*_int.json` / `*_mxfp*.json` / `*_hifp.json`），原生低精度或特殊布局模型同时存放各自的 `source_config.json`（deepseek / glm / inkling / kimi） |
 
 ## 2. bit_config
 
@@ -81,6 +83,20 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 - bit_config 与 `--quant_dtype` 是正交维度：dtype 决定量化实现类（int / mxfp / hifp / fp），位宽决定该实现内部的 bits。
 
 ## 3. 部署配置
+
+### source_config（JSON）
+
+`deploy --granularity tensor` 必须通过 `--source_config` 显式指定源布局 JSON（v1 Schema），由 `ConfigSourceLayout` 在规划期零权重加载解析源 checkpoint 结构，与 `--quant_layers_config` 职责正交。
+
+- **顶层字段**：
+  - `version`（必填）：固定整数 `1`。
+  - `weights`（必填）：非空规则数组，每条规则含 `pattern`（物理键 glob，字符串或数组）、`role`（模块角色；`mtp` / `mtp.*` / `dspark.*` 纳入 MTP 集合）、`format`（`bf16` / `fp32` / `mxfp4` / `mxfp8` / `nvfp4` / `{"type": "block_fp8", "block_shape": [bh, bw], "scale_encoding": "UE8M0" | "float"}`），可选 `name`（逻辑键模板）、`layout`（3-D 堆叠专家切片 `expert_axis: 0` 与 `contiguous`/`interleaved` 分段）、`shape`（可选 2-D 形状断言）和 `aux`（`block_scale` / `amax` / `outer_scale_denominator` 辅助张量绑定）。
+  - `exclude`（可选）：精确非 Linear 高精度键列表（如 `embed_tokens.weight`），豁免为透传。
+  - `supplemental_shards`（可选）：主索引外的补充分片文件名列表（如 `["mtp.safetensors"]`）。
+- **直接复用原则**：
+  - 全部 2-D `.weight` 为 BF16（含 Dense 与 `Hy3` 等独立专家 MoE）：直接复用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`；
+  - 2-D BF16 + 3-D 连续打包 MoE（`gate_up_proj` / `down_proj`）：直接复用 `amct_pytorch/configs/deploy/common/source_standard_bf16_packed_moe.json`；
+  - 原生低精度或交错切片模型：使用对应模型目录下的 `source_config.json`（完整协议、7 份模板对照与排障见 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md)）。
 
 ### quant_layers_config（JSON）
 
@@ -146,9 +162,10 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 
 | 维度 | tensorwise（CLI deploy） | blockwise（仅 Python workflow 类可达） |
 |---|---|---|
+| 源权重解析 | `--source_config` + `ConfigSourceLayout`（支持 BF16、3-D 打包 MoE 及官方低精度源格式） | 标准 BF16 block 加载 |
 | 层选择 | `quant_layers_config` JSON | `quant_target` + `bit_config` |
-| 权重来源 | 原始 BF16 checkpoint 直转（不依赖 PTQ 参数） | 量化模块 + PTQ 参数导出 |
-| 量化格式 | `int`（W8A8_DYNAMIC：I8 + BF16 scale + 零 offset）/ `mxfp`（W8A8_MXFP8 / W4A8_MXFP：块大小 32） | 由 `quant_dtype` + bit_config 决定的伪量化模块导出 |
+| 权重来源 | 原始或官方低精度 checkpoint 经通用格式转换直转（不依赖 PTQ 参数） | 量化模块 + PTQ 参数导出 |
+| 量化格式 | `int`（W8A8_DYNAMIC）/ `mxfp`（W8A8_MXFP8 / W4A8_MXFP / W4A4_MXFP4）/ `hifp`（W8A8_HIFP8）/ 纯 BF16 反量化 | 由 `quant_dtype` + bit_config 决定的伪量化模块导出 |
 | 附加参数 | 拒绝 `--algos` / PTQ 参数目录 | 可使用 PTQ 参数目录（缺失时回退直接量化） |
 
 ## 4. 配置检查
