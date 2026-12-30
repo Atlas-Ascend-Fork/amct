@@ -79,7 +79,7 @@ bash ops_build.sh [--soc <soc>] [<算子>]
 bash ops_build.sh                                # 全部算子，默认平台
 bash ops_build.sh --soc ascend910_93             # 全部算子，指定平台
 bash ops_build.sh hifloat8_cast                  # 指定算子，默认平台
-bash ops_build.sh --soc ascend950 hifloat8_cast  # 指定算子，指定平台
+bash ops_build.sh --soc ascend950 svd_quant        # 指定算子，指定平台（hifloat4/8 不支持 ascend950）
 ```
 
 ### 构建产物

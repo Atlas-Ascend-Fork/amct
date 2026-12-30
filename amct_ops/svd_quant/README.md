@@ -45,7 +45,7 @@ stateDiagram-v2
 - SVDQuant运算符设计用于 Ascend950
 - <1% 精度损失
 - 目标 batch_num >= 1,  seq-len = [1, 32K]; Rank = 32, 64, 128
-- K维度应为32的倍数。
+- K维度应为64的倍数。
 - 形状种类繁多，但以下形状表现更佳 (Seq-len = 1, 32K; Rank = 32)。
 
 |   N   |   K   |
@@ -58,7 +58,7 @@ stateDiagram-v2
 
 ## 接口说明
 
-### svd_quant (x: Tensor, w: Tensor, s: Tensor, d: Tensor, u: Tensor) -> Tensor
+### svd_quant (x: Tensor, w: Tensor, s: Tensor, d: Tensor, u: Tensor, roundingMode: int = 1) -> Tensor
 
 混合 MxFp4/Bf16 精度的矩阵乘法。
 
@@ -70,6 +70,7 @@ stateDiagram-v2
 `K`: 激活列大小  
 `ScaleK`: 源自K维度  
 `R`: SVD 排名大小  
+`roundingMode`: 可选整数，激活量化的舍入模式：1 = floor（默认），2 = even；取其他值将报错  
 
 **输入参数**
 
@@ -94,8 +95,12 @@ NPU 设备
 `RuntimeError`: Input is not on NPU  
 `RuntimeError`: Data Type is wrong  
 `RuntimeError`: Invalid input shapes  
-`RuntimeError`: K dimension should be a multiple of 32  
+`RuntimeError`: K dimension should be a multiple of 64  
 `RuntimeError`: Input shapes are incompatible  
+`RuntimeError`: R dimension should be one of {32, 64, 128}  
+`RuntimeError`: dimensions should be positive  
+`RuntimeError`: batch dimensions should be positive  
+`RuntimeError`: invalid roundingMode, expected 1 (floor) or 2 (even)  
 
 ---
 

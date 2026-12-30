@@ -18,7 +18,8 @@
 #include <torch/library.h>
 
 TORCH_LIBRARY(amct, m) {
-    m.def("svd_quant(Tensor activation, Tensor weights, Tensor scales, Tensor down, Tensor up) -> Tensor");
+    m.def("svd_quant(Tensor activation, Tensor weights, Tensor scales, Tensor down, Tensor up, int roundingMode=1) -> "
+          "Tensor");
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

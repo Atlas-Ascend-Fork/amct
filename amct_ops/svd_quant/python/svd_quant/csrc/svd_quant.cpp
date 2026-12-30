@@ -22,21 +22,23 @@ using namespace at_npu::native;
 
 static constexpr int64_t MIN_SHAPE_SIZE = 2;
 at::Tensor svd_quant_npu(const at::Tensor &activation, const at::Tensor &weights, const at::Tensor &scales,
-    const at::Tensor &down, const at::Tensor &up) {
+    const at::Tensor &down, const at::Tensor &up, int64_t roundingMode) {
     auto aShape = activation.sizes();
     int64_t nd = aShape.size();
     TORCH_CHECK(nd >= MIN_SHAPE_SIZE, "svd_quant: expected activation with shape (*, m, n), got ndim=", nd);
+    TORCH_CHECK(roundingMode == 1 || roundingMode == 2, "svd_quant: invalid roundingMode=", roundingMode,
+        ", expected 1 (floor) or 2 (even)");
 
     // construct the output tensor
     at::SmallVector<int64_t, SIZE> oShape(aShape.begin(), aShape.end());
     oShape[aShape.size() - 1] = up.sizes()[up.sizes().size() - 1];
     at::Tensor output = at::empty(oShape, torch::TensorOptions().dtype(activation.dtype()).device(activation.device()));
-    EXEC_NPU_CMD_V1(aclnnSvdQuant, activation, weights, scales, down, up, output);
+    EXEC_NPU_CMD_V1(aclnnSvdQuant, activation, weights, scales, down, up, roundingMode, output);
     return output;
 }
 
 at::Tensor svd_quant_meta(const at::Tensor &activation, const at::Tensor &weights, const at::Tensor &scales,
-    const at::Tensor &down, const at::Tensor &up) {
+    const at::Tensor &down, const at::Tensor &up, int64_t roundingMode) {
     at::SmallVector<int64_t, SIZE> oShape(activation.sizes().begin(), activation.sizes().end());
     oShape[activation.sizes().size() - 1] = up.sizes()[up.sizes().size() - 1];
     return at::empty(oShape, torch::TensorOptions().dtype(activation.dtype()).device(activation.device()));

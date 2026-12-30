@@ -30,7 +30,7 @@
 #   bash ops_build.sh                            # 构建全部，默认 A2
 #   bash ops_build.sh --soc ascend910_93         # 构建全部，A3
 #   bash ops_build.sh hifloat8_cast              # 仅构建 hifloat8_cast，A2
-#   bash ops_build.sh --soc ascend950 hifloat8_cast  # 仅构建 hifloat8_cast，A5
+#   bash ops_build.sh --soc ascend950 svd_quant  # 仅构建 svd_quant，A5（hifloat4/8 不支持 A5）
 #
 # 产物：dist/amct_ops-1.0.0-cp*-cp*-linux_<arch>.whl
 #
@@ -115,13 +115,23 @@ source "$ASCEND_HOME_PATH/set_env.sh"
 # ── 编译各算子 ────────────────────────────────────────────────────────────────
 echo "[2/4] 编译算子 (HOST=${HOST_MACHINE}, CANN_ARCH_DIR=${CANN_ARCH_DIR}, SOC=${SOC}, NPU_ARCH=${NPU_ARCH})..."
 SKIP_OP_LIST=()
+
+# 判断算子在当前 SOC 下是否可构建，build_op 与收集循环共用同一份判据
+is_op_supported_on_soc() {
+    if [ "$1" = "svd_quant" ]; then
+        [ "${SOC}" = "ascend950" ]
+    else
+        [ "${SOC}" != "ascend950" ]
+    fi
+}
+
 build_op() {
     local op_name="$1"
     local op_dir="$SCRIPT_DIR/$op_name"
 
     echo "  编译 $op_name ..."
     if [ "$op_name" = "svd_quant" ]; then
-        if [ "${SOC}" != "ascend950" ]; then
+        if ! is_op_supported_on_soc "$op_name"; then
             echo "'svd_quant' operator builds for ascend950 socket only"
             SKIP_OP_LIST+=("$op_name")
             return
@@ -143,6 +153,11 @@ build_op() {
         find "$op_dir/build" -maxdepth 2 -name "*.so" -exec mv {} "$op_dir/build/libsvd_quant.so" \;
         cd "-"
     else
+        if ! is_op_supported_on_soc "$op_name"; then
+            echo "'hifloat4/8' operators are not built for the ascend950 socket (supported on ascend910b / ascend910_93)"
+            SKIP_OP_LIST+=("$op_name")
+            return
+        fi
         rm -rf "$op_dir/build" && mkdir "$op_dir/build"
         cmake -S "$op_dir" -B "$op_dir/build" \
             -DCMAKE_BUILD_TYPE=Release \
@@ -196,11 +211,14 @@ collect_op() {
 if [ -n "$OP_NAME" ]; then
     # 仅重新收集指定 op，保留其他已有包
     collect_op "$OP_NAME"
-    # 补回其余已编译的包
+    # 补回其余已编译的包（与当前 SOC 不兼容的算子除外：
+    # 未构建的算子没有 .so，打进 wheel 会导致 amct_ops 导入失败）
     for op in */; do
         op="${op%/}"
         [ "$op" = "$OP_NAME" ] && continue
-        [ -d "$op/python" ] && collect_op "$op"
+        [ -d "$op/python" ] || continue
+        is_op_supported_on_soc "$op" || continue
+        collect_op "$op"
     done
 else
     for op in */; do

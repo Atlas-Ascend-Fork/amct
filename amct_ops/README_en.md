@@ -79,7 +79,7 @@ bash ops_build.sh [--soc <soc>] [<operator>]
 bash ops_build.sh                                # All operators, default platform
 bash ops_build.sh --soc ascend910_93             # All operators, specified platform
 bash ops_build.sh hifloat8_cast                  # Specified operator, default platform
-bash ops_build.sh --soc ascend950 hifloat8_cast  # Specified operator, specified platform
+bash ops_build.sh --soc ascend950 svd_quant        # Specified operator, specified platform (hifloat4/8 not supported on ascend950)
 ```
 
 ### Build Artifacts

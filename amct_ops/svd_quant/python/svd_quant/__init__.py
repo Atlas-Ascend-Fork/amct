@@ -21,12 +21,21 @@ import importlib.util
 import os
 import torch
 
-_lib_spec = importlib.util.find_spec("libsvd_quant")
-_lib_path = (
-    _lib_spec.origin
-    if _lib_spec is not None and _lib_spec.origin is not None
-    else os.path.join(os.path.dirname(os.path.abspath(__file__)), "libsvd_quant.so")
+# Prefer the package-local extension over anything importable from sys.path:
+# a stale top-level libsvd_quant.so in site-packages (e.g. from an old amct
+# install with a different op schema) must not shadow the freshly built op.
+_local_lib_path = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "libsvd_quant.so"
 )
+if os.path.isfile(_local_lib_path):
+    _lib_path = _local_lib_path
+else:
+    _lib_spec = importlib.util.find_spec("libsvd_quant")
+    _lib_path = (
+        _lib_spec.origin
+        if _lib_spec is not None and _lib_spec.origin is not None
+        else _local_lib_path
+    )
 if not os.path.isfile(_lib_path):
     raise ImportError("Unable to locate the libsvd_quant extension")
 torch.ops.load_library(_lib_path)

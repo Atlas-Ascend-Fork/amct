@@ -45,7 +45,7 @@ stateDiagram-v2
 - An SVDQuant operator designed for Ascend950
 - <1% accuracy drop
 - Target batch_num >= 1,  seq-len = [1, 32K]; Rank = 32, 64, 128
-- K dimension should be a multiple of 32
+- K dimension should be a multiple of 64
 - Wide range of shapes, but the following shapes perform better (Seq-len = 1, 32K; Rank = 32)
 
 |   N   |   K   |
@@ -58,7 +58,7 @@ stateDiagram-v2
 
 ## Interface Description
 
-### svd_quant (x: Tensor, w: Tensor, s: Tensor, d: Tensor, u: Tensor) -> Tensor
+### svd_quant (x: Tensor, w: Tensor, s: Tensor, d: Tensor, u: Tensor, roundingMode: int = 1) -> Tensor
 
 Matrix multiplication of mixed MxFp4/Bf16 precision.
 
@@ -70,6 +70,7 @@ Matrix multiplication of mixed MxFp4/Bf16 precision.
 `K`: activation column size  
 `ScaleK`: derived from K-dimension  
 `R`: SVD rank size  
+`roundingMode`: optional int, activation quantization rounding mode: 1 = floor (default), 2 = even; any other value raises an error  
 
 **Input Parameters**
 
@@ -94,8 +95,12 @@ NPU device
 `RuntimeError`: Input is not on NPU  
 `RuntimeError`: Data Type is wrong  
 `RuntimeError`: Invalid input shapes  
-`RuntimeError`: K dimension should be a multiple of 32  
+`RuntimeError`: K dimension should be a multiple of 64  
 `RuntimeError`: Input shapes are incompatible  
+`RuntimeError`: R dimension should be one of {32, 64, 128}  
+`RuntimeError`: dimensions should be positive  
+`RuntimeError`: batch dimensions should be positive  
+`RuntimeError`: invalid roundingMode, expected 1 (floor) or 2 (even)  
 
 ---
 

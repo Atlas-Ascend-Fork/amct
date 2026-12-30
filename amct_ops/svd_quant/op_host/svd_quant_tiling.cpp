@@ -17,8 +17,7 @@
 #include <cmath>
 #include <utility>
 #include "svd_quant_tiling.h"
-
-using namespace ge;
+#include "op_common/log/log.h"
 
 #define RETURN_IF_FAILED(X)        \
     if ((X) == ge::GRAPH_FAILED) { \
@@ -40,20 +39,16 @@ constexpr uint64_t INPUT_W_IDX = 1;
 constexpr uint64_t INPUT_S_IDX = 2;
 constexpr uint64_t INPUT_DP_IDX = 3;
 constexpr uint64_t INPUT_UP_IDX = 4;
+
 } // namespace svd_quant
 
 namespace optiling {
 
 static constexpr uint32_t SCALE_CEIL_NUMBER = 64;
 static constexpr uint32_t SCALE_NUMBER = 2;
+
 static constexpr int32_t MAX_BASE_MN = 256;
 static constexpr int32_t MIN_BASE_MN = 16;
-static constexpr int32_t B16_DEFAULT_BASE_K = 64;
-static constexpr int32_t B16_BLOCK_LEN = 16;
-static constexpr int32_t DIGIT_TWO = 2;
-static constexpr uint32_t SHIFT_8_BITS = 8;
-static constexpr uint32_t SHIFT_16_BITS = 16;
-static constexpr uint32_t SHIFT_24_BITS = 24;
 
 // mxTypePara bit layout (MatmulApiStaticTiling/TCubeTiling):
 // [0:6]   scaleFactorKa
@@ -67,8 +62,8 @@ struct ScaleFactors {
     uint32_t n;
 };
 uint32_t BuildMxTypePara(ScaleFactors &scale) {
-    return (scale.ka & 0x7FU) | ((scale.kb & 0x7FU) << SHIFT_8_BITS) | ((scale.m & 0x7FU) << SHIFT_16_BITS) |
-           ((scale.n & 0x7FU) << SHIFT_24_BITS);
+    return ((scale.ka & 0x7FU) << 0) | ((scale.kb & 0x7FU) << 8) | ((scale.m & 0x7FU) << 16) |
+           ((scale.n & 0x7FU) << 24);
 }
 
 ge::graphStatus SvdQuantTiling::ValidateShapes() {
@@ -90,11 +85,7 @@ ge::graphStatus SvdQuantTiling::ValidateShapes() {
     auto dtypeUP = inputDescUPPtr->GetDataType();
     RETURN_ON_ERROR(dtypeA != ge::DT_BF16 || dtypeW != ge::DT_UINT8 || dtypeS != ge::DT_UINT8 ||
                         dtypeDP != ge::DT_BF16 || dtypeUP != ge::DT_BF16,
-        "SvdQuantTiling::ValidateShapes: invalid data types, actual A=%d W=%d S=%d DP=%d UP=%d, expected A=%d "
-        "W=%d S=%d DP=%d UP=%d",
-        static_cast<int>(dtypeA), static_cast<int>(dtypeW), static_cast<int>(dtypeS), static_cast<int>(dtypeDP),
-        static_cast<int>(dtypeUP), static_cast<int>(ge::DT_BF16), static_cast<int>(ge::DT_UINT8),
-        static_cast<int>(ge::DT_UINT8), static_cast<int>(ge::DT_BF16), static_cast<int>(ge::DT_BF16));
+        "SvdQuantTiling::ValidateShapes: Data Type is wrong");
     return ge::GRAPH_SUCCESS;
 }
 
@@ -114,41 +105,42 @@ ge::graphStatus SvdQuantTiling::ReadShapes() {
     int32_t dimIdxDP = static_cast<int32_t>(inputShapeDP->GetOriginShape().GetDimNum());
     int32_t dimIdxUP = static_cast<int32_t>(inputShapeUP->GetOriginShape().GetDimNum());
     RETURN_ON_ERROR(dimIdxA < 2 || dimIdxW != 2 || dimIdxS != 3 || dimIdxDP != 2 || dimIdxUP != 2,
-        "SvdQuantTiling::ReadShapes: invalid input rank, actual A=%d W=%d S=%d DP=%d UP=%d, expected A>=2 W=2 S=3 "
-        "DP=2 UP=2",
-        dimIdxA, dimIdxW, dimIdxS, dimIdxDP, dimIdxUP);
+        "SvdQuantTiling::ReadShapes: invalid input shapes");
 
     const int32_t K = static_cast<int32_t>(inputShapeActivation->GetStorageShape().GetDim(--dimIdxA));
-    RETURN_ON_ERROR(K % 32, "SvdQuantTiling::ReadShapes: K dimension %d is not a multiple of 32", K);
+    RETURN_ON_ERROR((K % 64) != 0, "SvdQuantTiling::ReadShapes: K dimension should be a multiple of 64");
 
     int32_t M = static_cast<int32_t>(inputShapeActivation->GetStorageShape().GetDim(--dimIdxA));
     int32_t batchSize = 1;
     while (dimIdxA > 0) {
         int32_t dim = static_cast<int32_t>(inputShapeActivation->GetStorageShape().GetDim(--dimIdxA));
-        batchSize *= (dim > 0 ? dim : 1);
+        RETURN_ON_ERROR(dim <= 0, "SvdQuantTiling::ReadShapes: batch dimensions should be positive, got %d", dim);
+        batchSize *= dim;
     }
 
     const int32_t N = static_cast<int32_t>(inputShapeUP->GetStorageShape().GetDim(1));
     const int32_t R = static_cast<int32_t>(inputShapeDP->GetStorageShape().GetDim(1));
     int32_t ScaleK = (K + SCALE_CEIL_NUMBER - 1) / SCALE_CEIL_NUMBER;
-    const int32_t upDim0 = static_cast<int32_t>(inputShapeUP->GetStorageShape().GetDim(0));
-    const int32_t dpDim0 = static_cast<int32_t>(inputShapeDP->GetStorageShape().GetDim(0));
-    const int32_t weightDim1 = static_cast<int32_t>(inputShapeW->GetStorageShape().GetDim(1));
-    const int32_t weightDim0 = static_cast<int32_t>(inputShapeW->GetStorageShape().GetDim(0));
-    const int32_t scaleDim2 = static_cast<int32_t>(inputShapeS->GetStorageShape().GetDim(2));
-    const int32_t scaleDim1 = static_cast<int32_t>(inputShapeS->GetStorageShape().GetDim(1));
-    const int32_t scaleDim0 = static_cast<int32_t>(inputShapeS->GetStorageShape().GetDim(0));
-    RETURN_ON_ERROR(upDim0 != R || dpDim0 != K || weightDim1 != K / 2 || weightDim0 != N || scaleDim2 != SCALE_NUMBER ||
-                        scaleDim1 != ScaleK || scaleDim0 != N,
-        "SvdQuantTiling::ReadShapes: incompatible input shapes, actual UP[0]=%d DP[0]=%d W=[%d,%d] S=[%d,%d,%d], "
-        "expected UP[0]=R(%d) DP[0]=K(%d) W[0]=N(%d) W[1]=K/2(%d) S[0]=N(%d) S[1]=ceil(K/64)(%d) S[2]=2",
-        upDim0, dpDim0, weightDim0, weightDim1, scaleDim0, scaleDim1, scaleDim2, R, K, N, K / 2, N, ScaleK);
+    RETURN_ON_ERROR(static_cast<int32_t>(inputShapeUP->GetStorageShape().GetDim(0)) != R ||
+                        static_cast<int32_t>(inputShapeDP->GetStorageShape().GetDim(0)) != K ||
+                        static_cast<int32_t>(inputShapeW->GetStorageShape().GetDim(1)) != K / 2 ||
+                        static_cast<int32_t>(inputShapeW->GetStorageShape().GetDim(0)) != N ||
+                        static_cast<int32_t>(inputShapeS->GetStorageShape().GetDim(2)) != SCALE_NUMBER ||
+                        static_cast<int32_t>(inputShapeS->GetStorageShape().GetDim(1)) != ScaleK ||
+                        static_cast<int32_t>(inputShapeS->GetStorageShape().GetDim(0)) != N,
+        "SvdQuantTiling::ReadShapes: Input shapes are incompatible");
+
+    RETURN_ON_ERROR((R != 32) && (R != 64) && (R != 128),
+        "SvdQuantTiling::ReadShapes: R dimension should be one of {32, 64, 128}, got %d", R);
+
+    RETURN_ON_ERROR((M <= 0) || (K <= 0) || (N <= 0),
+        "SvdQuantTiling::ReadShapes: dimensions should be positive, got M=%d K=%d N=%d", M, K, N);
 
     if (M == 1) {
-        // Decode mode optimization
         M *= batchSize;
         batchSize = 1;
     }
+
     tilingData.set_batchSize(batchSize);
     tilingData.set_M(M);
     tilingData.set_K(K);
@@ -159,7 +151,7 @@ ge::graphStatus SvdQuantTiling::ReadShapes() {
 
 bool SvdQuantTiling::CalcB16MatmulTiling(matmul_tiling::MultiCoreMatmulTiling &mmTiling, TCubeTiling &cubeTiling,
     int32_t M, int32_t N, int32_t K, int32_t coreNum) {
-    int32_t baseM, baseN, baseK = B16_DEFAULT_BASE_K < K ? B16_DEFAULT_BASE_K : ALIGN_UP(K, B16_BLOCK_LEN);
+    int32_t baseM, baseN, baseK = 64 < K ? 64 : ALIGN_UP(K, 16);
 
     CommonMatmulTiling(mmTiling, M, N, K, coreNum, baseM, baseN);
 
@@ -184,20 +176,20 @@ bool SvdQuantTiling::CalcB16MatmulTiling(matmul_tiling::MultiCoreMatmulTiling &m
 void SvdQuantTiling::SetMatmulCubeTiling(
     TCubeTiling &cubeTiling, int32_t K, uint64_t l0cSize, int32_t baseMN, int32_t baseK, int32_t maxDepthVal) {
     int32_t depthVal = 1;
-    while (depthVal * DIGIT_TWO <= maxDepthVal) {
-        depthVal *= DIGIT_TWO;
+    while (depthVal * 2 <= maxDepthVal) {
+        depthVal *= 2;
     }
     int32_t dbFactor = 2;
     int32_t stepK = depthVal / dbFactor;
-    baseK = baseK == 0 ? B16_DEFAULT_BASE_K : baseK;
+    baseK = baseK == 0 ? 16 : baseK;
     while ((stepK > CEIL_DIV(K, baseK))) {
-        stepK /= DIGIT_TWO;
+        stepK /= 2;
     }
     int32_t stepMN = (depthVal / dbFactor) / stepK;
 
     int32_t dbL0C = 1;
-    if ((l0cSize / (baseMN * sizeof(float))) >= dbFactor) {
-        dbL0C = dbFactor;
+    if ((l0cSize / (baseMN * sizeof(float))) >= 2) {
+        dbL0C = 2;
     }
 
     cubeTiling.set_baseK(baseK);
@@ -207,8 +199,8 @@ void SvdQuantTiling::SetMatmulCubeTiling(
     cubeTiling.set_stepKb(stepK);
     cubeTiling.set_depthA1(depthVal);
     cubeTiling.set_depthB1(depthVal);
-    cubeTiling.set_dbL0A(dbFactor);
-    cubeTiling.set_dbL0B(dbFactor);
+    cubeTiling.set_dbL0A(2);
+    cubeTiling.set_dbL0B(2);
     cubeTiling.set_dbL0C(dbL0C);
 }
 
@@ -259,6 +251,7 @@ bool SvdQuantTiling::CalcMxMatmulTiling(matmul_tiling::MultiCoreMatmulTiling &mm
         OP_LOGE("SvdQuant", "Failed to generate MX matmul tiling.");
         return false;
     }
+
     SetMatmulCubeTiling(cubeTiling, K, l0cSize, baseM * baseN, baseK, maxDepthVal);
     ScaleFactors scaleCase = {4U, 4U, 1U, 1U};
     cubeTiling.set_mxTypePara(BuildMxTypePara(scaleCase));
@@ -282,6 +275,56 @@ bool SvdQuantTiling::GetFp4MMTiling(matmul_tiling::MultiCoreMatmulTiling &fp4MMT
     fp4MMTiling.SetBufferSpace(-1, -1, -1);
     fp4MMTiling.SetMadType(matmul_tiling::MatrixMadType::MXMODE);
     return CalcMxMatmulTiling(fp4MMTiling, tilingData.fp4MMTilingData, M, N, K, coreNum);
+}
+
+bool SvdQuantTiling::GetMx4UpMMTiling(MX4UpMatmulTilingData &mx4UpTiliginData, int coreNum) {
+    int32_t M = tilingData.get_M();
+    int32_t N = tilingData.get_N();
+    int32_t K = tilingData.get_K() / 2;
+    int32_t R = tilingData.get_R();
+    Mx4UpShapeContext aCtx, bCtx, cCtx, upACtx, upBCtx;
+    aCtx.shape = {M, K};
+    bCtx.shape = {N, K};
+    upACtx.shape = {M, R};
+    upBCtx.shape = {N, R};
+    cCtx.shape = {M, N};
+    MX4UpTilingStruct mx4UpTilingBuilder(context_, &mx4UpTiliginData);
+    mx4UpTilingBuilder.SetMode(0, 0, 0);
+    mx4UpTilingBuilder.SetAMx4UpShapeContext(aCtx);
+    mx4UpTilingBuilder.SetBMx4UpShapeContext(bCtx);
+    mx4UpTilingBuilder.SetUpAMx4UpShapeContext(upACtx);
+    mx4UpTilingBuilder.SetUpBMx4UpShapeContext(upBCtx);
+    mx4UpTilingBuilder.SetCMx4UpShapeContext(cCtx);
+    auto tilingStatus = mx4UpTilingBuilder.DoTiling(coreNum);
+    return (tilingStatus == ge::GRAPH_SUCCESS);
+}
+
+bool SvdQuantTiling::GetDPQMMTiling(DPMatmulTilingData &dpqTiling, int coreNum) {
+    int32_t M = tilingData.get_M();
+    int32_t K = tilingData.get_K();
+    int32_t R = tilingData.get_R();
+    DPQShapeContext aShapeCtx, bShapeCtx, cShapeCtx, qShapeCtx;
+    aShapeCtx.shape = {M, K};
+    bShapeCtx.shape = {K, R};
+    cShapeCtx.shape = {M, R};
+    qShapeCtx.shape = {M, K / 2};
+    DPMTilingStruct dpmTiling(context_, &dpqTiling);
+    if (dpmTiling.SetAttributes(0, 0) != ge::GRAPH_SUCCESS) {
+        return false;
+    }
+    if (dpmTiling.SetADPQShapeContext(aShapeCtx) != ge::GRAPH_SUCCESS) {
+        return false;
+    }
+    if (dpmTiling.SetBDPQShapeContext(bShapeCtx) != ge::GRAPH_SUCCESS) {
+        return false;
+    }
+    if (dpmTiling.SetCDPQShapeContext(cShapeCtx) != ge::GRAPH_SUCCESS) {
+        return false;
+    }
+    if (dpmTiling.SetAQDPQShapeContext(qShapeCtx) != ge::GRAPH_SUCCESS) {
+        return false;
+    }
+    return dpmTiling.DoTiling(coreNum) == ge::GRAPH_SUCCESS;
 }
 
 bool SvdQuantTiling::GetDownProjectionTiling(matmul_tiling::MultiCoreMatmulTiling &downProjectionTiling, int coreNum) {
@@ -318,6 +361,33 @@ bool SvdQuantTiling::GetUpProjectionTiling(matmul_tiling::MultiCoreMatmulTiling 
     return CalcB16MatmulTiling(upProjectionTiling, tilingData.upProjectionTilingData, M, N, K, coreNum);
 }
 
+uint8_t SvdQuantTiling::GenMx4UpTilingKey() {
+    constexpr uint8_t MASK_USE_MX4_UP_KERNEL_VAL = (1 << 2);
+    constexpr uint8_t MASK_IS_SMALL_K = 1;
+    constexpr uint8_t MASK_IS_DECODE = 1 << 1;
+    int32_t M = tilingData.get_M();
+    int32_t N = tilingData.get_N();
+    int32_t K = tilingData.get_K();
+    int32_t totalRows = M * tilingData.get_batchSize();
+    bool isSmallKValue = K <= 2048;
+    bool isDecode = (totalRows <= MAX_M_FOR_DECODE);
+    uint8_t result = MASK_USE_MX4_UP_KERNEL_VAL | (static_cast<uint8_t>(isSmallKValue) * MASK_IS_SMALL_K) |
+                     (static_cast<uint8_t>(isDecode) * MASK_IS_DECODE);
+    return result;
+}
+
+uint8_t SvdQuantTiling::GenDPQTilingKey() {
+    constexpr uint8_t MASK_USE_DPQ_KERNEL_VAL = 1 << 1;
+    constexpr uint8_t MASK_IS_DECODE = 1;
+
+    int32_t M = tilingData.get_M();
+    int32_t N = tilingData.get_N();
+    int32_t totalRows = M * tilingData.get_batchSize();
+    bool isDecode = totalRows <= MAX_M_FOR_DECODE;
+    uint8_t result = MASK_USE_DPQ_KERNEL_VAL | (static_cast<uint8_t>(isDecode) * MASK_IS_DECODE);
+    return result;
+}
+
 ge::graphStatus SvdQuantTiling::GetTiling() {
     RETURN_ON_ERROR(context_ == nullptr, "SvdQuantTiling::RunBigKernelTiling: context_ is null");
 
@@ -325,8 +395,28 @@ ge::graphStatus SvdQuantTiling::GetTiling() {
     RETURN_IF_FAILED(ReadShapes());
     auto platformInfo = platform_ascendc::PlatformAscendC(context_->GetPlatformInfo());
     int32_t coreNum = platformInfo.GetCoreNumAic();
+    uint16_t fp4MatmulFactor = 0U;
+    uint16_t dPQMatmulFactor = 0U;
+
+    int32_t M = tilingData.get_M();
+    int32_t K = tilingData.get_K();
+    int32_t R = tilingData.get_R();
+    int32_t batchSize = tilingData.get_batchSize();
+
+    if (GetMx4UpMMTiling(tilingData.mx4UpMatmulTilingData, coreNum)) {
+        fp4MatmulFactor = 1U;
+    }
+
+    // DPQ subkernel is only valid together with the MX4Up subkernel (see kernel tiling key table)
+    const bool dpqTilingOk = GetDPQMMTiling(tilingData.dpqMatmulTilingData, coreNum);
+    if (dpqTilingOk && (fp4MatmulFactor == 1U)) {
+        dPQMatmulFactor = 1U;
+    }
+    const uint8_t mx4UpTilingKey = (fp4MatmulFactor == 1) ? GenMx4UpTilingKey() : 0;
+    const uint8_t dpqTilingKey = (dPQMatmulFactor == 1) ? GenDPQTilingKey() : 0;
     matmul_tiling::MultiCoreMatmulTiling fp4MMTiling(platformInfo), downProjectionTiling(platformInfo),
         upProjectionTiling(platformInfo);
+
     RETURN_ON_ERROR(!GetFp4MMTiling(fp4MMTiling, coreNum), "The MxFp4 Matmul tiling data is None");
 
     RETURN_ON_ERROR(
@@ -335,16 +425,31 @@ ge::graphStatus SvdQuantTiling::GetTiling() {
     RETURN_ON_ERROR(
         !GetUpProjectionTiling(upProjectionTiling, coreNum), "The Up Projection Matmul tiling data is None");
 
+    auto attr_ptr = context_->GetAttrs();
+    const int32_t roundingMode = *attr_ptr->GetAttrPointer<int32_t>(0);
+    RETURN_ON_ERROR((roundingMode != 1) && (roundingMode != 2),
+        "SvdQuantTiling::GetTiling: invalid roundingMode %d, expected 1 (floor) or 2 (even)", roundingMode);
+    const uint8_t generalTilingKey = static_cast<uint8_t>(roundingMode - 1);
+    tilingData.set_roundingMode(roundingMode);
+
+    constexpr uint64_t MX4_UP_MATMUL_TILING_KEY_OFFSET = 2;
+    constexpr uint64_t DPQ_TILING_KEY_OFFSET = 0;
+    constexpr uint64_t GENERAL_TILING_KEY_OFFSET = 5;
+
+    uint64_t tilingKey = (generalTilingKey << GENERAL_TILING_KEY_OFFSET) | (dpqTilingKey << DPQ_TILING_KEY_OFFSET) |
+                         (mx4UpTilingKey << MX4_UP_MATMUL_TILING_KEY_OFFSET);
     context_->SetBlockDim(coreNum);
-    context_->SetTilingKey(0);
-
-    int32_t M = tilingData.get_M();
-    int32_t K = tilingData.get_K();
-    int32_t R = tilingData.get_R();
-    int32_t batchSize = tilingData.get_batchSize();
-
-    const size_t downProjectionWorkspaceElem =
-        static_cast<size_t>(batchSize) * static_cast<size_t>(M) * static_cast<size_t>(R) * sizeof(float) / 2;
+    context_->SetTilingKey(tilingKey);
+    size_t downProjectionWorkspaceElem = 0;
+    if ((tilingKey & 0b11) == 0b11) {
+        // dpq decode branch
+        downProjectionWorkspaceElem = static_cast<size_t>(tilingData.dpqMatmulTilingData.get_kCoresNum()) *
+                                      static_cast<size_t>(batchSize) * static_cast<size_t>(M) * static_cast<size_t>(R) *
+                                      sizeof(float);
+    } else {
+        downProjectionWorkspaceElem =
+            static_cast<size_t>(batchSize) * static_cast<size_t>(M) * static_cast<size_t>(R) * sizeof(float) / 2;
+    }
     const size_t activationQuantWorkspaceElem =
         static_cast<size_t>(batchSize) *
         (static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float) / 8 +

@@ -53,7 +53,32 @@ Quick start
 >>> z = decode_from_hifloat8(y)         # → bfloat16, same shape
 """
 
-__all__ = ['hifloat8_cast', 'hifloat4_cast']
+import glob
+import os
 
-from . import hifloat8_cast
-from . import hifloat4_cast
+_SUBMODULES = ('svd_quant', 'hifloat8_cast', 'hifloat4_cast')
+
+# Kernels are optional per-SOC (ops_build.sh skips svd_quant unless Ascend950,
+# hifloat8_cast / hifloat4_cast are not built for Ascend950), and a staged
+# subpackage without its extension .so (e.g. python-only leftovers of a
+# single-op build) cannot be imported, so __all__ lists only submodules that
+# actually ship the built .so next to their python wrapper.
+__all__ = [
+    name
+    for name in _SUBMODULES
+    if glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), name, '*.so'))
+]
+
+
+def __getattr__(name):
+    # Lazy submodule loading (PEP 562).
+    if name in _SUBMODULES:
+        import importlib
+
+        try:
+            return importlib.import_module(f'.{name}', __name__)
+        except ImportError as exc:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r}: {exc}"
+            ) from exc
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

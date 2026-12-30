@@ -27,11 +27,13 @@ public:
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("W")
             .ParamType(REQUIRED)
+            // TODO           .DataType({ge::DT_FLOAT4_E2M1})
             .DataType({ge::DT_UINT8})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->Input("SC")
             .ParamType(REQUIRED)
+            // TODO            .DataType({ge::DT_FLOAT8_E8M0})
             .DataType({ge::DT_UINT8})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
@@ -51,6 +53,7 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
         this->AICore().AddConfig("ascend950");
+        this->Attr("roundingMode").AttrType(OPTIONAL).Int(1);
     }
 };
 OP_ADD(SvdQuant);

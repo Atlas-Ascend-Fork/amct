@@ -28,11 +28,15 @@ target_sources(op_host_aclnn PRIVATE
 
 target_sources(optiling PRIVATE
         op_host/svd_quant_tiling.cpp
+        op_host/mx4_up_tiling_builder.cpp
+        op_host/dp_matmul_tiling_builder.cpp
 )
 
 if (NOT BUILD_OPEN_PROJECT)
 target_sources(opmaster_ct PRIVATE
         op_host/svd_quant_tiling.cpp
+        op_host/mx4_up_tiling_builder.cpp
+        op_host/dp_matmul_tiling_builder.cpp
 )
 endif ()
 
