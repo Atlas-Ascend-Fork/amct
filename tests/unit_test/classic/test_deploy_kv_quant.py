@@ -25,13 +25,23 @@ import torch.nn as nn
 
 
 def _install_fake_torch_npu():
-    """Register a fake torch_npu whose quant ops are identity-ish stubs."""
+    """Register a fake torch_npu whose quant ops follow the documented op semantics.
+
+    npu_quantize multiplies when div_mode is False and divides when it is True;
+    npu_anti_quant multiplies. With unit scales both ops keep the values unchanged,
+    so every stub installed by setUpClass/setUp behaves the same way.
+    """
     mod = types.ModuleType("torch_npu")
     mod.hifloat8 = "hifloat8_enum"
-    mod.npu_quantize = lambda t, s, z, dtype=None, div_mode=None: t
-    mod.npu_anti_quant = lambda t, s, src_dtype=None, dst_dtype=None: t.to(
-        dst_dtype if dst_dtype is not None else t.dtype
-    )
+
+    def npu_quantize(t, s, z, dtype=None, div_mode=False):
+        return t * s if not div_mode else t / s
+
+    def npu_anti_quant(t, s, src_dtype=None, dst_dtype=None):
+        return (t * s).to(dst_dtype if dst_dtype is not None else t.dtype)
+
+    mod.npu_quantize = npu_quantize
+    mod.npu_anti_quant = npu_anti_quant
     sys.modules["torch_npu"] = mod
     return mod
 
@@ -122,8 +132,29 @@ class _KvDeployTestMixin(unittest.TestCase):
         dq_k, dq_v = cache.update(key, val, 0)
         self.assertEqual(dq_k.shape, key.shape)
         self.assertEqual(dq_v.shape, val.shape)
-        # base_update saw the quantized states (identity stub keeps shape)
+        # base_update saw the quantized states (unit scales keep the values unchanged)
         self.assertIn("k", captured)
+
+    def test_hook_kv_states_round_trip_preserves_magnitude(self):
+        # Non-unit scales expose a quantize/anti-quant scale mismatch (round trip scales by s^2)
+        qm = _make_quant_module()
+        qm.scale_k = torch.full((1,), 0.5)
+        qm.scale_v = torch.full((1,), 0.25)
+        mod = self.module_cls(qm)
+
+        def base_update(k, v, layer_idx, **kwargs):
+            return k, v
+
+        cache = MagicMock()
+        cache.update = base_update
+        cache.is_hooked = False
+        mod._hook_kv_states(cache)
+
+        key = torch.randn(1, 2, 4)
+        val = torch.randn(1, 2, 4)
+        dq_k, dq_v = cache.update(key, val, 0)
+        torch.testing.assert_close(dq_k, key.to(dq_k.dtype))
+        torch.testing.assert_close(dq_v, val.to(dq_v.dtype))
 
     def test_hook_kv_states_noop_when_already_hooked(self):
         qm = _make_quant_module()

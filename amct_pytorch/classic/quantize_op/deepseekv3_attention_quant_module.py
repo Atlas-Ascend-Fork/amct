@@ -16,7 +16,10 @@
 # ----------------------------------------------------------------------------
 import torch
 from amct_pytorch.quantize_op.base_quant_module import BaseQuantizeModule
-from amct_pytorch.classic.quantize_op.utils import calculate_quantile_ema_scale
+from amct_pytorch.classic.quantize_op.utils import (
+    calculate_kvcache_scale,
+    calculate_quantile_ema_scale,
+)
 from amct_pytorch.common.utils.log import LOGGER
 
 
@@ -95,8 +98,8 @@ class DeepseekV3AttentionQuant(BaseQuantizeModule):
             else calculate_quantile_ema_scale(self.previous_max_v, batch_max_v)
         )
         if self.cur_batch == self.batch_num:
-            self.scale_k = (self.previous_max_k / 16.0).to(torch.float32)
-            self.scale_v = (self.previous_max_v / 16.0).to(torch.float32)
+            self.scale_k = calculate_kvcache_scale(self.previous_max_k)
+            self.scale_v = calculate_kvcache_scale(self.previous_max_v)
             LOGGER.logd(
                 "Calculate quantile activation quant params of layer '{}' success!".format(
                     self.layer_name

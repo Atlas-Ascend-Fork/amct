@@ -34,6 +34,9 @@ QUANT_SCOPE = {
     FLOAT8_E4M3FN: 448.0,  # 256 * 1.75
     HIFLOAT8: 16.0,
 }
+# 1 / KVCACHE_SCALE_MIN = 1e4 stays below the fp16 max (65504), so the reciprocal used by the
+# deploy op is finite even when the calibrated max abs of k/v is 0 or extremely small
+KVCACHE_SCALE_MIN = 1e-4
 
 
 def process_scale(scale, offset, symmetric, numbit=8):
@@ -333,6 +336,20 @@ def calculate_quantile_ema_scale(
         ema_scale: exponential moving average scale
     """
     return alpha * previous_scale + beta * current_scale
+
+
+def calculate_kvcache_scale(max_abs):
+    """
+    Function: calculate the kvcache dequant scale (max_abs / hifloat8 quant scope) with a
+              lower bound, so that 1 / scale stays finite on the deploy side
+    Args:
+        max_abs: max abs of the calibrated k or v states, a tensor
+    Returns:
+        kvcache dequant scale, float32 tensor
+    """
+    return (
+        (max_abs / QUANT_SCOPE[HIFLOAT8]).clamp_min(KVCACHE_SCALE_MIN).to(torch.float32)
+    )
 
 
 def apply_progressive_quant_dequant(weight, scale_w1, scale_w2, group_size=32):

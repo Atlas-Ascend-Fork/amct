@@ -27,7 +27,11 @@ from amct_pytorch.classic.quantize_op.linear_awq_module import LinearAWQuant
 from amct_pytorch.classic.quantize_op.minmax_module import MinMaxQuant
 from amct_pytorch.classic.quantize_op.smooth_quant_module import SmoothQuant
 from amct_pytorch.classic.quantize_op.quantile_module import QuantileQuant
-from amct_pytorch.classic.quantize_op.utils import calculate_hifloat8_weight_scale
+from amct_pytorch.classic.quantize_op.utils import (
+    KVCACHE_SCALE_MIN,
+    calculate_hifloat8_weight_scale,
+    calculate_kvcache_scale,
+)
 from amct_pytorch.common.utils.quant_util import quant_dequant_tensor
 from amct_pytorch.common.utils.vars import HIFLOAT8, INT8
 from amct_pytorch.quantize_op import BaseQuantizeModule
@@ -751,6 +755,22 @@ class TestMinMaxQuantParamRoundTrip(unittest.TestCase):
         target.load_quant_params(tensors, metadata)
         self.assertIsNone(target.scale_d)
         self.assertTrue(torch.allclose(target(inputs), expected))
+
+
+class TestCalculateKvcacheScale(unittest.TestCase):
+    """Test kvcache dequant scale calculation and its lower bound."""
+
+    def test_scale_is_max_abs_divided_by_hifloat8_scope(self):
+        scale = calculate_kvcache_scale(torch.tensor([32.0]))
+        self.assertEqual(scale.dtype, torch.float32)
+        self.assertEqual(scale.item(), 2.0)
+
+    def test_scale_is_floored_when_max_abs_is_zero_or_tiny(self):
+        for max_abs in (0.0, 1e-6):
+            scale = calculate_kvcache_scale(torch.tensor([max_abs]))
+            torch.testing.assert_close(scale, torch.full_like(scale, KVCACHE_SCALE_MIN))
+            # the reciprocal cast to fp16 must stay finite on the deploy side
+            self.assertTrue(torch.isfinite((1.0 / scale).to(torch.float16)))
 
 
 if __name__ == "__main__":

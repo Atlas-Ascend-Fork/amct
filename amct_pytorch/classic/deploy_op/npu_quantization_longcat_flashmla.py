@@ -38,6 +38,9 @@ class NpuLongcatFlashMLA(torch.nn.Module):
         self.ori_module = quant_module.ori_module
         self.scale_k = quant_module.scale_k.to(self.device).to(self.output_dtype)
         self.scale_v = quant_module.scale_v.to(self.device).to(self.output_dtype)
+        # npu_quantize(div_mode=False) multiplies, so it needs the reciprocal of the dequant scale
+        self.inv_scale_k = (1 / self.scale_k.to(torch.float32)).to(self.output_dtype)
+        self.inv_scale_v = (1 / self.scale_v.to(torch.float32)).to(self.output_dtype)
 
     @torch.no_grad()
     def forward(
@@ -77,14 +80,14 @@ class NpuLongcatFlashMLA(torch.nn.Module):
             device = key_states.device
             quantized_key_states = torch_npu.npu_quantize(
                 key_states.npu(),
-                self.scale_k.npu(),
+                self.inv_scale_k.npu(),
                 None,
                 dtype=torch_npu.hifloat8,
                 div_mode=False,
             )
             quantized_value_states = torch_npu.npu_quantize(
                 value_states.npu(),
-                self.scale_v.npu(),
+                self.inv_scale_v.npu(),
                 None,
                 dtype=torch_npu.hifloat8,
                 div_mode=False,
