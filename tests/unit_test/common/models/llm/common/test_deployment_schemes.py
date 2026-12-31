@@ -18,6 +18,7 @@ import pytest
 
 from amct_pytorch.common.models.llm.common.deployment.deploy_selection import (
     DeploySelection,
+    prepare_deploy_args,
     validate_deploy_cli_args,
 )
 from amct_pytorch.common.models.llm.common.deployment.schemes import (
@@ -86,7 +87,7 @@ def test_unsupported_ascend_scheme_is_rejected(key):
         get_quant_scheme(key)
 
 
-def test_cli_validator_requires_tensor_json_file(tmp_path):
+def test_prepare_deploy_args_requires_existing_tensor_json_file(tmp_path):
     args = SimpleNamespace(
         deploy_format="ascend",
         granularity="tensor",
@@ -94,7 +95,7 @@ def test_cli_validator_requires_tensor_json_file(tmp_path):
     )
 
     with pytest.raises(ValueError, match="existing file"):
-        validate_deploy_cli_args(args)
+        prepare_deploy_args(args)
 
 
 def test_cli_validator_does_not_require_global_quant_dtype(tmp_path):
@@ -117,3 +118,38 @@ def test_empty_selection_scheme_helpers_return_none():
     empty = DeploySelection((), ())
     assert validate_selection_quant_scheme(empty) is None
     assert validate_platform_quant_scheme(empty, "ascend950") is None
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"quant_target": None}, "Block deployment requires --quant_target"),
+        ({"quant_dtype": None}, "Block deployment requires --quant_dtype"),
+        ({"granularity": "model"}, "block or tensor"),
+    ],
+)
+def test_prepare_deploy_args_rejects_invalid_recipe(overrides, match):
+    args = SimpleNamespace(
+        granularity="block",
+        quant_target=["attn-linear"],
+        quant_dtype="int",
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    with pytest.raises(ValueError, match=match):
+        prepare_deploy_args(args)
+
+
+def test_prepare_deploy_args_block_ignores_quant_layers_config(tmp_path):
+    missing = str(tmp_path / "missing.json")
+    args = SimpleNamespace(
+        granularity="block",
+        quant_target=["attn-linear"],
+        quant_dtype="int",
+        quant_layers_config=missing,
+    )
+
+    prepare_deploy_args(args)
+
+    assert args.quant_layers_config == missing
+    assert args._deploy_args_prepared is True

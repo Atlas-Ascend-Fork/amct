@@ -103,6 +103,15 @@ def test_base_common_parameter_interfaces_round_trip():
     assert target.weight.item() == pytest.approx(2.5)
 
 
+def test_base_export_deploy_params_requires_override():
+    algo = _make_test_algorithm()
+
+    with pytest.raises(
+        NotImplementedError, match="_TestAlgorithm.*export_deploy_params"
+    ):
+        algo.export_deploy_params()
+
+
 def test_base_requires_subclass_to_implement_forward():
     base_module = importlib.import_module("amct_pytorch.algorithms.quant.base")
 

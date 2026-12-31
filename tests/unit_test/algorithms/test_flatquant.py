@@ -202,6 +202,48 @@ def test_export_load_round_trip_for_decomposed_transform():
         assert torch.equal(dict(other.named_parameters())[name].data, value.data)
 
 
+def test_export_deploy_params_returns_transform_parameters():
+    flat = _make(dim_size=4, matrix_size=2)
+    with torch.no_grad():
+        flat.transform.linear_left.weight.copy_(torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+        flat.transform.linear_right.weight.copy_(
+            torch.tensor([[1.0, 0.0], [0.0, -1.0]])
+        )
+        flat.transform.diag_scale.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]))
+
+    params = flat.export_deploy_params()
+    expected = {
+        "left_trans": flat.transform.linear_left.weight,
+        "right_trans": flat.transform.linear_right.weight,
+        "diag_scale": flat.transform.diag_scale,
+        "clip_ratio": torch.ones(1, dtype=torch.float32),
+    }
+    assert params.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert params[name].shape == tensor.shape
+        assert params[name].dtype == torch.float32
+        assert params[name].device.type == "cpu"
+        torch.testing.assert_close(params[name], tensor.detach().float().cpu())
+
+    no_diag = FlatQuant(
+        args=SimpleNamespace(flat_add_diag=False),
+        ctx=SimpleNamespace(dim_size=4, matrix_size=2),
+    ).export_deploy_params()
+    assert set(no_diag) == {"left_trans", "right_trans", "clip_ratio"}
+
+
+def test_export_deploy_params_rejects_single_transform():
+    with pytest.raises(ValueError, match="decompose form"):
+        _make(dim_size=5, matrix_size=3).export_deploy_params()
+
+
+def test_export_deploy_params_rejects_observe_mode():
+    flat = _make(dim_size=4, matrix_size=2)
+    flat.is_observe = True
+    with pytest.raises(RuntimeError, match="observing"):
+        flat.export_deploy_params()
+
+
 def test_load_ptq_params_ignores_unknown_parameter_names():
     flat = _make(dim_size=4, matrix_size=2)
     original = {name: param.detach().clone() for name, param in flat.named_parameters()}

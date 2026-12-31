@@ -172,7 +172,7 @@ Qwen3 的 `QuantQwen3MLP` 复用 `QuantGatedMLP`。gate／up 各自通过 `Quant
 
 ### 4.3 DeepSeek-V4 特化适配
 
-DeepSeek-V4 的 `wo_a` 复用 `WeightQuantizer` 处理二维权重 `[g*r, d]`，随后由模型 wrapper 将权重重排为 `[g, r, d]`，和形状为 `[b, s, g, d]` 的激活一起执行 `einsum("bsgd,grd->bsgr")`。量化粒度和格式沿用通用权重路径，分组重排与后续运算由模型决定。源码见 `amct_pytorch/common/models/llm/deepseek/deepseek_v4/quant_module.py` 的 `_wo_a_apply()`。
+DeepSeek-V4 的 `wo_a` 在启用 `attn-linear` 时包装为 `QuantLinear`（`a_bits=16`，无 structure / activation），权重仍由其中的 `WeightQuantizer` 处理；未启用 `attn-linear` 时保持原始 `nn.Linear`。前向不调用 `QuantLinear.forward()`，而由 `_wo_a_apply()` 取出二维权重 `[g*r, d]` 量化后重排为 `[g, r, d]`，和形状为 `[b, s, g, d]` 的激活一起执行 `einsum("bsgd,grd->bsgr")`。量化粒度和格式沿用通用权重路径，分组重排与后续运算由模型决定。源码见 `amct_pytorch/common/models/llm/deepseek/deepseek_v4/quant_module.py` 的 `_wo_a_apply()`。
 
 ## 5. 验证方法
 

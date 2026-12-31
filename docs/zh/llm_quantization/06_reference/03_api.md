@@ -22,7 +22,7 @@ LLM 量化主流程以 CLI 为推荐入口；需要在脚本中编排时，用 4
 | `LlmEvalWorkflow` | `amct_pytorch.workflows.llm_eval` | BF16 / 量化模型 PPL 评估（block 或 model 粒度） |
 | `LlmExtractPtqDataWorkflow` | `amct_pytorch.workflows.llm_extract_ptq_data` | 提取 PTQ 校准数据（仅 block 粒度） |
 | `LlmPtqWorkflow` | `amct_pytorch.workflows.llm_ptq` | 训练并保存 PTQ 量化参数（仅 block 粒度） |
-| `LlmDeployWorkflow` | `amct_pytorch.workflows.llm_deploy` | 部署导出（CLI 仅 tensor 粒度） |
+| `LlmDeployWorkflow` | `amct_pytorch.workflows.llm_deploy` | 部署导出（支持 block 和 tensor 粒度） |
 
 ### LlmEvalWorkflow
 
@@ -90,11 +90,15 @@ LlmEvalWorkflow(args).run()
 
 - 模块路径：`amct_pytorch.workflows.llm_deploy.LlmDeployWorkflow`
 - 签名：`__init__(self, args)`，`run(self)`
-- 参数：`granularity="tensor"` + `quant_layers_config`（JSON 路径）；`deploy_platform` 默认解析为 `A3`，但 DeepSeek V4.1 的 tensor 部署必须显式指定
-- 返回：`run()` 写出部署产物五件套并执行内置校验（见[输出产物参考](05_artifacts.md)第 3、4 节）
-- 最小调用示例：同上模式，`granularity="tensor"`、`quant_layers_config="./quant_layers.json"`
-- 版本和设备限制：源模型必须是未量化、未旋转的 BF16 checkpoint（DeepSeek V4/V4.1 的 FP8 官方源例外）；输出目录必须为空或不存在
-- 常见异常：CLI 路径下 `granularity != "tensor"` 或缺 `quant_layers_config` → `ValueError`；JSON 规则不合法 → 加载阶段报错；校验失败 → `Deployment artifact validation failed; see {validation_path}`
+- 参数：`granularity="block"`（默认）时使用 `quant_target`、`quant_dtype` 和位宽配置；`granularity="tensor"` 时使用 `source_config`（源布局 JSON 路径；legacy MXFP4→BF16 / HiF4 兼容调用可省略）和 `quant_layers_config`（JSON 路径）；`deploy_platform` 默认解析为 `A3`，但 DeepSeek V4.1 的 tensor 部署必须显式指定
+- 返回：`run()` 写出部署产物。Tensorwise 执行内置校验，Blockwise 需按[部署导出与验证](../03_workflow/04_deploy.md)检查产物。
+- 最小调用示例：Blockwise 使用 `granularity="block"`、`quant_target`、`quant_dtype` 和位宽配置；Tensorwise 使用 `granularity="tensor"`、`source_config="./source_config.json"`、`quant_layers_config="./quant_layers.json"`（标准 BF16 模型可将 `source_config` 指向 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`）
+- 版本和设备限制：
+  - 旋转标记始终禁止（`is_rot_used` 或 `rot.safetensors`）。
+  - Blockwise：源模型必须是未量化、未旋转的 BF16 checkpoint；官方低精度源默认会在源校验阶段被拒绝（`--allow_quantized_source` 仅跳过源校验，blockwise 无法反量化，后续仍会失败）。
+  - Tensorwise：默认使用 BF16 checkpoint，或通过 `source_config` 使用匹配的官方低精度源；默认不能使用之前 deploy 导出的目录（`--allow_quantized_source` 可跳过该检查，用于消费两段式转换的中间产物）。
+  - 两种模式的输出目录都必须为空或不存在。
+- 常见异常：Blockwise 缺少 `quant_target` 或 `quant_dtype`、Tensorwise 缺少 `source_config`（legacy MXFP4→BF16 / HiF4 兼容调用除外）或 `quant_layers_config`、`source_config` 路径不存在 → `ValueError`；JSON 规则不合法 → 加载阶段报错；校验失败 → `Deployment artifact validation failed; see {validation_path}`
 
 ### 模块入口
 
@@ -110,10 +114,10 @@ amct_pytorch.eval / amct_pytorch.extract_ptq_data / amct_pytorch.ptq / amct_pyto
 
 **公共 API 与内部模块的边界**：第 2 节的 4 个 workflow 类、模块入口和 CLI 属于公共 API，升级时保持「构造 args → run()」的调用形态稳定。`args` 的字段集合随功能演进可能增加，建议用 CLI 参数名构造 namespace 并显式设置全部用到的字段（如示例所示），不要依赖默认注入；`bit_config` 只在 CLI 和 deploy 的参数准备阶段被解析，直接构造 namespace 时要自己转成 `bit_policy`。
 
-**内部实现无兼容承诺**：模型适配器（`MODEL_REGISTRY` 注册的各 adapter 类）、`BaseModel`、`PtqUnit`、`PtqParamStore`、量化模块（`QuantLinear` 等）和算法实现的内部结构会随版本重构。一个现成例子：`LlmDeployWorkflow` 曾经历 tensorwise 重构——CLI 的 blockwise 部署入口被移除，仅 workflow 类的程序化调用可达；直接依赖旧 CLI 行为的脚本随即失效。凡 import 进 `common/`、`quantization/modules/`、`algorithms/` 内部路径的用法都可能遇到同类变化。
+**内部实现无兼容承诺**：模型适配器（`MODEL_REGISTRY` 注册的各 adapter 类）、`BaseModel`、`PtqUnit`、`PtqParamStore`、量化模块（`QuantLinear` 等）和算法实现的内部结构会随版本重构。
 
 **懒加载机制**：`amct_pytorch` 顶层部分导出名使用 PEP 562 懒加载，访问时才触发加载。环境探测代码不要遍历顶层 `__all__`，那会意外拉起重依赖（如 onnx/protobuf）。
 
-**程序化 deploy 的现状**：`LlmDeployWorkflow` 支持通过预先设置私有属性 `args._deploy_args_prepared` 跳过 CLI 参数校验以到达 blockwise 路径；这是内部机制，随重构演进，不构成稳定接口。blockwise 路径不生成 `deployment_validation.json` 自检报告，产物需自行校验（说明见[输出产物参考](05_artifacts.md)第 3 节）。
+**部署导出**：使用 `LlmDeployWorkflow` 时，通过 `args.granularity` 选择 `block` 或 `tensor`。Blockwise 不生成自动校验报告，检查方法见[部署导出与验证](../03_workflow/04_deploy.md)。
 
 **版本升级建议**：升级 AMCT 后，PTQ 参数文件与部署产物建议重新生成（产物结构随版本演进，跨版本不承诺兼容）；工作流脚本先跑 `--help` 与最小评估确认参数面无变化。

@@ -104,7 +104,7 @@ LlmPtqWorkflow._run_blockwise()
 | 参数集合 | 现有递归 `trainable_params()` 是否已覆盖全部目标；为何需要或不需要新 solver |
 | GT/loss | 联合输出的比较边界和 loss；分开校准的公平对照是否最终量化同一组模块 |
 | finalize | 单一结果还是按子 unit 拆分；当前 `BaseSolver.finalize()` 能否真实导出全部状态 |
-| 回载 | 文件名、target 目录、unit 枚举、strict load 和 deploy binding 如何重建相同结构 |
+| 回载 | 文件名、target 目录、unit 枚举、strict load 和 deploy 导出节点如何重建相同结构 |
 
 任一项未确定时，只能把完整 block 或新 solver 列为候选，不能声称通过复用递归 helper 已完成保存闭环。
 

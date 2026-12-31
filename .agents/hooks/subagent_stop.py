@@ -33,13 +33,18 @@ logger = logging.getLogger(__name__)
 SELF_VERIFY_KEYWORDS = ["参考 skill", "命令", "指标", "产物"]
 MAX_RETRY_COUNT = 10  # implementer + reviewer 各 5 轮
 
-SELF_VERIFY_TEMPLATE = """自验证不完整：progress.md 的「### 自验证结果」缺少：{missing}。
+SELF_VERIFY_TEMPLATE = (
+    """自验证不完整：progress.md 的「### 自验证结果」缺少：{missing}。
 请真正完成对应验证（而非仅补文字记录），结果写入 progress.md 再结束。格式参考：
 ### 自验证结果
 - 参考 skill：<编排指定的 skill>
 - 命令：通过 / crash（错误信息）
 - 指标：ppl_bf16 / ppl_quant / delta
-- 产物：index 0 missing？config.json num_bits/strategy 是否符合方案？"""
+- 产物：index 0 missing？"""
+    "blockwise：quant_model_description.json 的 model_quant_type / 逐 tensor quant_type 是否符合方案、"
+    "config.json 是否原样复制？tensorwise：quant_model_description.json 的逐 tensor quant_type 是否符合方案"
+    "、config.json 是否按 adapter 实际行为处理？"
+)
 
 RETRY_LIMIT_MSG = (
     "重试上限：当前阶段已执行 {n} 轮 implementer/reviewer 循环，超过 5 轮上限。"

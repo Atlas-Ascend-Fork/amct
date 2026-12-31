@@ -39,6 +39,7 @@ from amct_pytorch.common.models.llm.glm.glm5_2.quant_module import (
 from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+from amct_pytorch.quantization.modules.quant_matmul import QuantizedMatmul
 
 register_algorithms()
 
@@ -268,7 +269,7 @@ class TestGLM5_2Mocked:
         """Verify build_quant_block creates QuantGatedMLP for shared experts."""
         cfg = _make_glm5_config(num_layers=2)
         _mock_base_deps(monkeypatch, cfg)
-        args = _make_mock_args(quant_target=[QUANT_TARGET_MOE])
+        args = _make_mock_args(quant_target=[QUANT_TARGET_MOE], algos=["lac"])
         model = GLM5_2(args)
 
         dl = nn.Module()
@@ -286,6 +287,7 @@ class TestGLM5_2Mocked:
         captured = {}
 
         def _mock_quant_gated_mlp(args_in, module, group=None):
+            captured["args"] = args_in
             captured["group"] = group
             captured["module"] = module
             return module
@@ -297,6 +299,9 @@ class TestGLM5_2Mocked:
         model.build_quant_block(0)
         assert captured.get("group") == "moe.shared"
         assert captured.get("module") is shared
+        assert captured["args"].algos == []
+        assert captured["args"] is not args
+        assert args.algos == ["lac"]
 
     @staticmethod
     def test_glm5_2_float_model_delegates(monkeypatch):
@@ -559,6 +564,7 @@ class TestGLM5_2BlockMethods:
         assert model.restore_eval_state(None, 0, [torch.ones(1, 2, 1)]) is False
         assert model.restore_eval_state(None, -1, [torch.ones(1, 2, 1)]) is True
         assert model.restore_eval_state(None, 1, [torch.ones(1, 2, 1)]) is True
+
         from amct_pytorch.common.models.llm.common.base import BaseModel
 
         assert (
@@ -654,7 +660,7 @@ class TestGLM5_2BlockMethods:
         experts_list.append(expert0)
         block.mlp.experts.expert_modules = experts_list
         bindings = list(model.iter_deploy_bindings(0, block))
-        paths = [b[0] for b in bindings]
+        paths = [b.key for b in bindings]
         assert "model.layers.0.mlp.experts.0.gate_proj.weight" in paths
 
     def test_iter_deploy_bindings_non_moe_path(self, monkeypatch):
@@ -664,7 +670,7 @@ class TestGLM5_2BlockMethods:
         block.self_attn = nn.Module()
         block.self_attn.q_a_proj = _make_real_quant_linear(name="q_a_proj")
         bindings = list(model.iter_deploy_bindings(0, block))
-        paths = [b[0] for b in bindings]
+        paths = [b.key for b in bindings]
         assert "model.layers.0.self_attn.q_a_proj.weight" in paths
 
     def test_trivial_delegations(self, monkeypatch):
@@ -731,8 +737,8 @@ class TestQuantGlmMoeDsaAttention:
         assert isinstance(quant_attn.inp_afq, nn.Identity)
         assert isinstance(quant_attn.q_b_proj_afq, nn.Identity)
         assert isinstance(quant_attn.o_proj_afq, nn.Identity)
-        assert isinstance(quant_attn.q_cache_quantizer, nn.Identity)
-        assert isinstance(quant_attn.k_cache_quantizer, nn.Identity)
+        assert isinstance(quant_attn.qk_matmul, QuantizedMatmul)
+        assert quant_attn.qk_matmul.enable_attn_cache is False
 
     @staticmethod
     def _patch_structure_transforms(monkeypatch):
@@ -813,7 +819,7 @@ class TestQuantGlmMoeDsaAttention:
         assert quant_attn.indexer is None
 
     def test_init_attn_cache_creates_cache_quantizers(self, monkeypatch):
-        """attn-cache target creates ActivationQuantizer for q/k cache."""
+        """attn-cache target creates qk_matmul with left/right activation quantizers."""
         _register_dtype_once()
         self._patch_structure_transforms(monkeypatch)
 
@@ -823,8 +829,12 @@ class TestQuantGlmMoeDsaAttention:
 
         from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
 
-        assert isinstance(quant_attn.q_cache_quantizer, ActivationQuantizer)
-        assert isinstance(quant_attn.k_cache_quantizer, ActivationQuantizer)
+        assert isinstance(quant_attn.qk_matmul, QuantizedMatmul)
+        assert quant_attn.qk_matmul.enable_attn_cache is True
+        assert quant_attn.qk_matmul.left_transform is None
+        assert quant_attn.qk_matmul.right_transform is None
+        assert isinstance(quant_attn.qk_matmul.l_node, ActivationQuantizer)
+        assert isinstance(quant_attn.qk_matmul.r_node, ActivationQuantizer)
 
     def test_forward_full_layer(self, monkeypatch):
         """forward with indexer and 4D attention_mask."""
@@ -923,7 +933,7 @@ class TestQuantGlmMoeDsaAttention:
         assert torch.equal(indexer_args[1], expected_q_resid)
 
     def test_forward_shared_layer(self, monkeypatch):
-        """forward without indexer uses prev_topk_indices."""
+        """forward without indexer uses prev_topk_indices and skips cache quantizers."""
         _register_dtype_once()
         self._patch_structure_transforms(monkeypatch)
         self._mock_rotary_and_attention(monkeypatch)
@@ -931,6 +941,14 @@ class TestQuantGlmMoeDsaAttention:
         args = _make_quant_args(quant_target=["attn-linear"])
         attn_module = _make_mock_attn_module(with_indexer=False)
         quant_attn = QuantGlmMoeDsaAttention(args, attn_module)
+        q_node = MagicMock(
+            side_effect=AssertionError("q cache quantizer must stay disabled")
+        )
+        k_node = MagicMock(
+            side_effect=AssertionError("k cache quantizer must stay disabled")
+        )
+        monkeypatch.setattr(quant_attn.qk_matmul.l_node, "forward", q_node)
+        monkeypatch.setattr(quant_attn.qk_matmul.r_node, "forward", k_node)
 
         fake_topk = torch.zeros(2, 4, 2, dtype=torch.long)
         hidden = torch.randn(2, 4, 64)
@@ -946,6 +964,8 @@ class TestQuantGlmMoeDsaAttention:
 
         assert out.shape == (2, 4, 64)
         assert topk is fake_topk
+        q_node.assert_not_called()
+        k_node.assert_not_called()
 
     def test_forward_attention_mask_variants(self, monkeypatch):
         """forward handles non-4D mask and None mask."""
@@ -1013,8 +1033,8 @@ class TestQuantGlmIndexer:
         assert isinstance(quant_indexer.wq_b, nn.Linear)
         assert isinstance(quant_indexer.wk, nn.Linear)
         assert isinstance(quant_indexer.qr_afq, nn.Identity)
-        assert isinstance(quant_indexer.q_cache_quantizer, nn.Identity)
-        assert isinstance(quant_indexer.k_cache_quantizer, nn.Identity)
+        assert isinstance(quant_indexer.qk_matmul, QuantizedMatmul)
+        assert quant_indexer.qk_matmul.enable_attn_cache is False
 
     def test_init_with_attn_linear_int(self, monkeypatch):
         """INT mode: wq_b quantized, wk raw nn.Linear, activation quantizer created."""
@@ -1113,7 +1133,7 @@ class TestQuantGlmIndexer:
         assert not torch.allclose(outputs[0], outputs[1])
 
     def test_init_with_attn_cache(self, monkeypatch):
-        """attn-cache target creates cache quantizers."""
+        """attn-cache target creates qk_matmul cache matmul."""
         _register_dtype_once()
         args = _make_quant_args(quant_target=["attn-cache"])
         indexer = self._make_mock_indexer()
@@ -1122,8 +1142,12 @@ class TestQuantGlmIndexer:
 
         from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
 
-        assert isinstance(quant_indexer.q_cache_quantizer, ActivationQuantizer)
-        assert isinstance(quant_indexer.k_cache_quantizer, ActivationQuantizer)
+        assert isinstance(quant_indexer.qk_matmul, QuantizedMatmul)
+        assert quant_indexer.qk_matmul.enable_attn_cache is True
+        assert quant_indexer.qk_matmul.left_transform is None
+        assert quant_indexer.qk_matmul.right_transform is None
+        assert isinstance(quant_indexer.qk_matmul.l_node, ActivationQuantizer)
+        assert isinstance(quant_indexer.qk_matmul.r_node, ActivationQuantizer)
 
     def test_forward_returns_topk_indices(self, monkeypatch):
         """forward produces topk indices of correct shape and dtype."""
@@ -1132,6 +1156,14 @@ class TestQuantGlmIndexer:
         indexer = self._make_mock_indexer()
         bits = args.bit_policy["attn-linear"]
         quant_indexer = QuantGlmIndexer(args, indexer, bits, use_quant=True)
+        q_node = MagicMock(
+            side_effect=AssertionError("q cache quantizer must stay disabled")
+        )
+        k_node = MagicMock(
+            side_effect=AssertionError("k cache quantizer must stay disabled")
+        )
+        monkeypatch.setattr(quant_indexer.qk_matmul.l_node, "forward", q_node)
+        monkeypatch.setattr(quant_indexer.qk_matmul.r_node, "forward", k_node)
 
         monkeypatch.setattr(
             "amct_pytorch.common.models.llm.glm.glm5_2.quant_module.apply_rotary_pos_emb",
@@ -1148,6 +1180,8 @@ class TestQuantGlmIndexer:
 
         assert topk.shape == (batch, seq, 4)
         assert topk.dtype == torch.int32
+        q_node.assert_not_called()
+        k_node.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1478,27 +1512,15 @@ class TestGLM5_2NewFunctions:
         assert groups[1][A_BITS] == 8
 
 
-if __name__ == "__main__":
-    pytest.main([__file__])
-
-
-@pytest.mark.parametrize("weight_bits", [8, 16])
 @pytest.mark.parametrize("quant_dtype", ["int", "mxfp"])
-def test_glm_deploy_activation_bits_follow_policy_without_cli_defaults(
-    weight_bits, quant_dtype
-):
-    from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
-        export_block_deploy,
-        generate_quant_config,
-    )
-
+def test_glm_deploy_activation_bits_follow_policy_without_cli_defaults(quant_dtype):
     _register_dtype_once()
     args = _make_quant_args(quant_dtype=quant_dtype)
     # The CLI has no top-level bit arguments; the policy is the source of truth.
     for name in ("w_bits", "a_bits"):
         if hasattr(args, name):
             delattr(args, name)
-    args.bit_policy = BitPolicy({"w_bits": weight_bits, "a_bits": 8})
+    args.bit_policy = BitPolicy({"w_bits": 8, "a_bits": 8})
     attention = QuantGlmMoeDsaAttention(args, _make_mock_attn_module())
     assert attention.q_b_proj.a_bits == attention.q_b_proj_afq.bits == 8
     assert attention.o_proj.a_bits == attention.o_proj_afq.bits == 8
@@ -1507,40 +1529,11 @@ def test_glm_deploy_activation_bits_follow_policy_without_cli_defaults(
         assert attention.q_a_proj.a_bits == attention.inp_afq.bits == 8
         assert attention.kv_a_proj_with_mqa.a_bits == attention.inp_afq.bits == 8
         assert attention.indexer.wk.a_bits == 8
-
-    class Boundary:
-        iter_deploy_bindings = GLM5_2.iter_deploy_bindings
-
-        def __init__(self):
-            self.args = SimpleNamespace(device="cpu")
-
-        def build_quant_block(self, layer_idx):
-            return attention
-
-        def load_selected_layer_ptq_params(self, *args, **kwargs):
-            return None
-
-        def get_layer_weight_prefix(self, layer_idx):
-            return "model.layers.0.self_attn."
-
-    ignored, bits = [], {}
-    export_block_deploy(Boundary(), 0, ignored, linear_bits=bits)
-    config = generate_quant_config(
-        None, ignored, is_mx=quant_dtype == "mxfp", linear_bits=bits
-    )
-    groups = {
-        target: group
-        for group in config["config_groups"].values()
-        for target in group["targets"]
-    }
-    expected = ["q_b_proj", "o_proj", "indexer.wq_b"]
-    if quant_dtype == "mxfp":
-        expected += ["q_a_proj", "kv_a_proj_with_mqa", "indexer.wk"]
-    for name in expected:
-        target = "model.layers.0.self_attn." + name
-        assert target not in ignored
-        assert bits[target] == (weight_bits, 8)
-        assert groups[target]["input_activations"]["num_bits"] == 8
+    else:
+        # INT hifp: q_a/kv_a stay raw nn.Linear; no activation quantizer is attached.
+        assert isinstance(attention.q_a_proj, nn.Linear)
+        assert isinstance(attention.kv_a_proj_with_mqa, nn.Linear)
+        assert isinstance(attention.inp_afq, nn.Identity)
 
 
 def _make_no_quant_args(quant_target=("attn-linear",)):

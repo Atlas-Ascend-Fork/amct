@@ -22,7 +22,6 @@ from pathlib import Path
 import torch
 from loguru import logger
 from safetensors.torch import load_file
-from torch import nn
 
 from amct_pytorch.common.models.llm.common.weight_path_validation import (
     collect_safetensors_files,
@@ -34,8 +33,8 @@ from amct_pytorch.quantization.dtypes.hifp_impl import (
     HIF4_SCALE_FORMAT_E6M2,
     scale_mbits_from_format,
 )
-from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
+from .blockwise.executor import export_layer
 from .schemes import QuantScheme, QuantSpec, effective_schemes, get_quant_scheme
 
 
@@ -225,68 +224,11 @@ def generate_tensor_quant_config(plan, cache_scheme=None, hif4_scale_format=None
     )
 
 
-def get_quant_ignore_linear_names(block, weight_prefix, *, linear_targets=None):
-    """Return weight names of non-quantized Linear modules in a block.
-
-    QuantLinear modules using the floating bypass are collected. Quantized
-    QuantLinear modules are skipped. Raw nn.Linear modules are collected as
-    ignore entries.
-    """
-    quant_linear_prefixes = tuple(
-        f"{name}."
-        for name, module in block.named_modules()
-        if isinstance(module, QuantLinear)
-    )
-
-    names = []
-    for name, module in block.named_modules():
-        if isinstance(module, QuantLinear):
-            if module.w_bits == 16 and module.a_bits == 16:
-                names.append(
-                    (linear_targets or {}).get(id(module), f"{weight_prefix}{name}")
-                )
-            continue
-        if not isinstance(module, nn.Linear):
-            continue
-        if any(name.startswith(prefix) for prefix in quant_linear_prefixes):
-            continue
-        names.append(f"{weight_prefix}{name}")
-
-    return names
-
-
-def export_block_deploy(
-    pipeline, layer_idx: int, quant_ignore_layers: list, *, linear_bits=None
-):
+def export_block_deploy(pipeline, layer_idx: int):
     block = pipeline.build_quant_block(layer_idx).to(pipeline.args.device).eval()
+    nodes = list(pipeline.iter_deploy_bindings(layer_idx, block))
     pipeline.load_selected_layer_ptq_params(layer_idx, block, strict=False)
-    deploy_tensors = {}
-    tensor_routes = {}
-    weight_prefix = pipeline.get_layer_weight_prefix(layer_idx)
-    bindings = list(pipeline.iter_deploy_bindings(layer_idx, block))
-    linear_targets = {
-        id(module): weight_key.removesuffix(".weight")
-        for weight_key, module in bindings
-        if isinstance(module, QuantLinear)
-    }
-    quant_ignore_layers.extend(
-        get_quant_ignore_linear_names(
-            block, weight_prefix, linear_targets=linear_targets
-        )
-    )
-    for weight_key, module in bindings:
-        if linear_bits is not None and isinstance(module, QuantLinear):
-            linear_bits[linear_targets[id(module)]] = (module.w_bits, module.a_bits)
-        payload = module.export_deploy()
-        deploy_tensors[weight_key] = payload["qweight"]
-        tensor_routes[weight_key] = weight_key
-        for extra_name, extra_tensor in payload.items():
-            if extra_name == "qweight" or extra_tensor is None:
-                continue
-            extra_key = weight_key.replace(".weight", f".{extra_name}")
-            deploy_tensors[extra_key] = extra_tensor
-            tensor_routes[extra_key] = weight_key
-    return deploy_tensors, tensor_routes
+    return export_layer(nodes)
 
 
 def _load_scales(
@@ -617,3 +559,36 @@ def make_description_from_plan(output_tensor_names: set[str], plan) -> dict:
         module_schemes,
         next(iter(module_schemes.values())),
     )
+
+
+def make_blockwise_description(
+    output_tensor_names: set[str], tensor_name_to_quant_type_map: dict[str, str]
+) -> dict:
+    actual_types = {
+        name: quant_type
+        for name, quant_type in tensor_name_to_quant_type_map.items()
+        if name in output_tensor_names
+    }
+    model_quant_type = next(
+        (
+            quant_type
+            for name, quant_type in actual_types.items()
+            if name.endswith(".weight") and quant_type != "FLOAT"
+        ),
+        "FLOAT",
+    )
+    quant_types = actual_types.values()
+    if any("HIFP4" in quant_type for quant_type in quant_types):
+        group_size = 64
+    elif any("MXFP" in quant_type for quant_type in quant_types):
+        group_size = 32
+    else:
+        group_size = 0
+    description = {
+        "model_quant_type": model_quant_type,
+        "group_size": group_size,
+    }
+    # Default every output tensor to FLOAT; actual quant types overwrite below.
+    description.update({name: "FLOAT" for name in sorted(output_tensor_names)})
+    description.update(actual_types)
+    return description

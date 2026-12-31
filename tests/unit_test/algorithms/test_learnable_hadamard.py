@@ -190,13 +190,34 @@ def test_export_load_round_trip():
     other = LearnableHadamard(SimpleNamespace(), SimpleNamespace(matrix_size=4))
     other.load_ptq_params(params)
     assert torch.allclose(other(torch.eye(4)), algorithm(torch.eye(4)), atol=1e-5)
+    torch.testing.assert_close(
+        other.export_deploy_params()["transform_weight"],
+        params["transform_weight"].float(),
+    )
 
 
 def test_export_contains_effective_orthogonal_matrix():
+    torch.manual_seed(0)
     algorithm = LearnableHadamard(SimpleNamespace(), SimpleNamespace(matrix_size=4))
     exported = algorithm.export_ptq_params()["transform_weight"]
     assert torch.allclose(exported @ exported.T, torch.eye(4), atol=1e-4)
     torch.testing.assert_close(exported, algorithm.transform.linear.weight)
+
+    deploy_weight = algorithm.export_deploy_params()["transform_weight"]
+    assert deploy_weight.shape == (4, 4)
+    assert deploy_weight.dtype == torch.float32
+    assert deploy_weight.device.type == "cpu"
+    torch.testing.assert_close(deploy_weight, exported.float())
+    deploy_weight.zero_()
+    assert not torch.allclose(algorithm.transform.linear.weight, torch.zeros(4, 4))
+
+
+def test_export_deploy_params_rejects_observe_mode():
+    algorithm = LearnableHadamard(SimpleNamespace(), SimpleNamespace(matrix_size=4))
+    algorithm.is_observe = True
+
+    with pytest.raises(RuntimeError, match="observing"):
+        algorithm.export_deploy_params()
 
 
 def test_load_rejects_wrong_shape():

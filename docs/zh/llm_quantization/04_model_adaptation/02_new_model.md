@@ -91,7 +91,7 @@ amct_pytorch/common/models/llm/common/quant_apply.py
 amct_pytorch/common/models/llm/<family>/
 ```
 
-比较 `build_quant_block()`、`iter_ptq_units()`、输入准备、Attention/MLP/MoE wrapper、PTQ 参数保存回载和 deploy binding。结构、unit 边界和导出语义一致时优先复用；只有真实不同才新增 wrapper。
+比较 `build_quant_block()`、`iter_ptq_units()`、输入准备、Attention/MLP/MoE wrapper、PTQ 参数保存回载和 deploy 导出节点。结构、unit 边界和导出语义一致时优先复用；只有真实不同才新增 wrapper。
 
 ## 3. 确定改动范围
 
@@ -262,7 +262,7 @@ python3 -m pip check
 | PTQ loss 为 0 或 NaN | 输入、GT、可训练参数、梯度、unit 边界 |
 | PTQ 参数不能回载 | 保存名称、参数结构、导出接口和加载入口 |
 | MoE 专家结果异常 | 专家顺序、packed/展开布局、router、shared expert 和聚合 |
-| 部署导出失败 | 粒度、量化配置、deploy binding、索引和目标框架 |
+| 部署导出失败 | 粒度、量化配置、deploy 导出节点、索引和目标框架 |
 | 只在生成路径失败 | cache、decode 或额外 kwargs 是否未被当前路径验证 |
 
 ## 8. 接入完成记录

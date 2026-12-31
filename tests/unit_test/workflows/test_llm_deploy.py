@@ -30,8 +30,12 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
+from amct_pytorch.algorithms.quant import register_algorithms
+from amct_pytorch.common.models.llm.common.deploy_contracts import DeployNode
+from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+from amct_pytorch.quantization.modules.quant_matmul import QuantizedMatmul
 from amct_pytorch.workflows.llm_deploy import LlmDeployWorkflow
 
 CONFIG_JSON = "config.json"
@@ -302,34 +306,6 @@ def test_write_block_file_uses_zero_padded_filename_and_returns_routing(tmp_path
     assert (tmp_path / "layer_004.safetensors").exists()
 
 
-# ---- _collect_replaced_original_weights ---------------------------------
-
-
-def test_collect_replaced_original_weights_uses_routing_to_resolve_base():
-    wf = _make_workflow()
-    layer_tensors = {
-        "model.layers.0.mlp.up_proj.qweight": "irrelevant",
-        "model.layers.0.mlp.up_proj.weight_scale": "irrelevant",
-    }
-    tensor_routes = {
-        "model.layers.0.mlp.up_proj.qweight": MODEL_LAYERS_0_MLP_UP_PROJ_WEIGHT,
-        "model.layers.0.mlp.up_proj.weight_scale": MODEL_LAYERS_0_MLP_UP_PROJ_WEIGHT,
-    }
-    original = {MODEL_LAYERS_0_MLP_UP_PROJ_WEIGHT: KEY_SHARD1_SAFETENSORS}
-    out = wf._collect_replaced_original_weights(layer_tensors, tensor_routes, original)
-    assert out == {MODEL_LAYERS_0_MLP_UP_PROJ_WEIGHT}
-
-
-def test_collect_replaced_original_weights_returns_empty_when_unrelated():
-    wf = _make_workflow()
-    layer_tensors = {KEY_UNKNOWN_WEIGHT: "x"}
-    routes = {KEY_UNKNOWN_WEIGHT: KEY_UNKNOWN_WEIGHT}
-    original = {"different.weight": "shard.safetensors"}
-    assert (
-        wf._collect_replaced_original_weights(layer_tensors, routes, original) == set()
-    )
-
-
 def test_refresh_weight_index_writes_metadata_and_total_size(tmp_path):
     wf = _make_workflow(output_dir=str(tmp_path))
     # Create two shard files so total_size sums them.
@@ -346,33 +322,6 @@ def test_refresh_weight_index_writes_metadata_and_total_size(tmp_path):
     assert saved[METADATA_KEY]["foo"] == "bar"
     assert saved[METADATA_KEY]["total_size"] == 150
     assert saved["weight_map"] == weight_map
-
-
-# ---- _refresh_config -----------------------------------------------------
-
-
-def test_refresh_config_attaches_quantization_block(tmp_path):
-    wf = _make_workflow(output_dir=str(tmp_path))
-    wf.pipeline = SimpleNamespace(cache_scheme=dict, bits_scheme=lambda: None)
-    # Original config that the workflow reads in.
-    (tmp_path / CONFIG_JSON).write_text(json.dumps({"hidden_size": 4096}))
-
-    wf._refresh_config(quant_ignore_layers=["lm_head"])
-    refreshed = json.loads((tmp_path / CONFIG_JSON).read_text())
-    assert refreshed["hidden_size"] == 4096
-    assert QUANTIZATION_CONFIG in refreshed
-    assert refreshed[QUANTIZATION_CONFIG]["ignore"] == ["lm_head"]
-    # int dtype path -> int-quantized format.
-    assert refreshed[QUANTIZATION_CONFIG]["format"] == "int-quantized"
-
-
-def test_refresh_config_uses_float_format_for_mx_dtype(tmp_path):
-    wf = _make_workflow(output_dir=str(tmp_path), quant_dtype="mxfp8")
-    wf.pipeline = SimpleNamespace(cache_scheme=dict, bits_scheme=lambda: None)
-    (tmp_path / CONFIG_JSON).write_text("{}")
-    wf._refresh_config(quant_ignore_layers=[])
-    refreshed = json.loads((tmp_path / CONFIG_JSON).read_text())
-    assert refreshed[QUANTIZATION_CONFIG]["format"] == "float-quantized"
 
 
 # ---- _write_remaining_original_weights ----------------------------------
@@ -442,25 +391,34 @@ def test_convert_tensorwise_shard_rejects_source_outside_model_directory(tmp_pat
 
 
 def test_llm_deploy_run_blockwise(monkeypatch):
+    calls = []
     wf = _make_workflow()
     wf.granularity = GRANULARITY_BLOCK
     wf.args._deploy_args_prepared = True
+    wf.args.attn_linear_param_dir = "ptq"
 
     def setup():
+        calls.append("setup")
         return "sink"
 
     wf.setup = setup
 
     def _run_blockwise():
+        calls.append("block")
         return {"index_path": "/out", "num_output_files": 1}
 
     wf._run_blockwise = _run_blockwise
     monkeypatch.setattr(
         "amct_pytorch.workflows.llm_deploy.logger",
-        importlib.import_module("types").SimpleNamespace(remove=lambda h: None),
+        importlib.import_module("types").SimpleNamespace(
+            remove=lambda h: None, info=lambda *a, **k: None
+        ),
     )
+    wf._validate_deploy_output = lambda: calls.append("output")
+    wf._validate_deploy_source = lambda: None
     result = wf.run()
     assert result["index_path"] == "/out"
+    assert calls == ["output", "setup", "block"]
 
 
 def test_deploy_setup_creates_output_dir_and_registers(tmp_path, monkeypatch):
@@ -486,6 +444,7 @@ def test_deploy_setup_creates_output_dir_and_registers(tmp_path, monkeypatch):
     )
     out = tmp_path / "deploy_out"
     wf = _make_workflow(output_dir=str(out))
+    wf._validate_deploy_source = lambda: None
     wf.setup()
     assert out.exists()
     assert wf.pipeline is not None
@@ -551,6 +510,7 @@ def test_deploy_run_unsupported_granularity(monkeypatch):
         return "fake_sink"
 
     wf.setup = setup
+    wf._validate_deploy_output = lambda: None
     with pytest.raises(ValueError, match="Unsupported granularity"):
         wf.run()
 
@@ -558,64 +518,123 @@ def test_deploy_run_unsupported_granularity(monkeypatch):
 # ---- _run_blockwise (mocked helpers) -------------------------------------
 
 
-def test_deploy_run_blockwise_mocked_loop(monkeypatch, tmp_path):
-    def _mock_export_block_deploy(
-        pipeline, layer_idx, quant_ignore_layers, *, linear_bits=None
-    ):
-        linear_bits[f"model.layers.{layer_idx}.mlp.up_proj"] = (8, 8)
-        return (
-            {LAYER_WEIGHT: torch.zeros(2, 3)},
-            {LAYER_WEIGHT: LAYER_WEIGHT},
-        )
+def _make_blockwise_export_workflow(tmp_path, with_q_proj=True):
+    from types import SimpleNamespace
 
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.export_block_deploy",
-        _mock_export_block_deploy,
+    from amct_pytorch.quantization.dtypes import register_dtype
+    from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+
+    register_dtype()
+    args = SimpleNamespace(
+        device="cpu",
+        quant_dtype="int",
+        attn_linear_param_dir=str(tmp_path / "ptq"),
+        output_dir=str(tmp_path / "out"),
     )
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.logger",
-        MagicMock(),
+    args.w_bits = 8
+    args.a_bits = 8
+    args.algos = []
+    args.block_size_col = 128
+    args.scale_dtype = "fp32"
+    args.is_per_tensor = False
+    args.quant_target = ["attn-linear"]
+    args.k_size = 4
+    quant_linear = QuantLinear(
+        args, torch.nn.Linear(4, 4), w_bits=8, a_bits=8, name="q_proj"
     )
+
+    def build_quant_block(layer_idx):
+        block = torch.nn.Module()
+        if with_q_proj:
+            block.q_proj = quant_linear
+        return block
+
+    pipeline = SimpleNamespace(
+        num_layers=1,
+        quant_target=["attn-linear"],
+        args=args,
+        build_quant_block=build_quant_block,
+        iter_deploy_bindings=lambda layer_idx, block: [],
+        iter_ptq_units=lambda layer_idx, block, for_load=False: iter(()),
+        load_selected_layer_ptq_params=lambda layer_idx, block, strict=False: {},
+    )
+    (tmp_path / "out").mkdir()
+    wf = _make_workflow(
+        model_path=str(tmp_path / "src"), output_dir=str(tmp_path / "out")
+    )
+    wf.pipeline = pipeline
+    wf.args = args
+    return wf
+
+
+def _prepare_blockwise_case(monkeypatch, tmp_path, tensors=None, *, with_q_proj=False):
     monkeypatch.setattr(
         "amct_pytorch.workflows.llm_deploy.tqdm",
         lambda iterable, desc="": iterable,
     )
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / CONFIG_JSON).write_text('{"model_type": "qwen3"}')
+    if tensors:
+        save_file(tensors, str(src / MODEL_SAFETENSORS))
+    return _make_blockwise_export_workflow(tmp_path, with_q_proj=with_q_proj)
 
-    wf = _make_workflow(output_dir=str(tmp_path))
-    wf.pipeline = _make_pipeline_mock(num_layers=2)
-    wf._copy_support_files = MagicMock()
-    wf._load_weight_index = MagicMock(
-        return_value={
-            "weight_map": {
-                LAYER_WEIGHT: KEY_SHARD1_SAFETENSORS,
-            }
-        }
+
+def _read_blockwise_outputs(tmp_path):
+    out = tmp_path / "out"
+    description = json.loads((out / "quant_model_description.json").read_text())
+    index = json.loads((out / SAFETENSORS_INDEX_JSON).read_text())
+    layer_path = out / "layer_000.safetensors"
+    layer = load_file(str(layer_path)) if layer_path.exists() else {}
+    return description, index, layer
+
+
+def _blockwise_node(key, module, *, source=None):
+    return DeployNode(
+        key=key,
+        module=module,
+        quant_dtype="int",
+        source_checkpoint_name=source or key,
     )
-    wf._write_block_file = MagicMock(
-        return_value={LAYER_WEIGHT: "layer_000.safetensors"}
+
+
+def test_deploy_run_blockwise_writes_outputs(monkeypatch, tmp_path):
+    wf = _prepare_blockwise_case(
+        monkeypatch, tmp_path, {"other.weight": torch.ones(1)}, with_q_proj=True
     )
-    wf._collect_replaced_original_weights = MagicMock(return_value={LAYER_WEIGHT})
-    wf._write_remaining_original_weights = MagicMock(
-        return_value={
-            "other.weight": REST_00000,
-        }
+    linear = wf.pipeline.build_quant_block(0).q_proj
+    node = _blockwise_node("model.layers.0.q_proj.weight", linear)
+    wf.args.algos = ["lac"]
+    wf.args.quant_target = ["attn-cache"]
+    register_algorithms()
+    matmul = QuantizedMatmul(wf.args, l_bits=8, r_bits=8)
+    matmul.l_node.algorithms["lac"].maxval.fill_(1.0)
+    matmul.l_node.algorithms["lac"].minval.fill_(-1.0)
+    cache_node = DeployNode(
+        key="model.layers.0.self_attn.q_cache",
+        module=matmul,
+        quant_dtype="int",
+        side="left",
     )
-    wf._refresh_weight_index = MagicMock(
-        return_value=str(tmp_path / SAFETENSORS_INDEX_JSON)
-    )
-    wf._refresh_config = MagicMock()
+    wf.pipeline.iter_deploy_bindings = lambda layer_idx, block: [node, cache_node]
 
     result = wf._run_blockwise()
+    description, index, _ = _read_blockwise_outputs(tmp_path)
     assert "index_path" in result
-    assert "num_output_files" in result
-    assert wf._write_block_file.call_count == 2
-    wf._refresh_config.assert_called_once_with(
-        [],
-        linear_bits={
-            "model.layers.0.mlp.up_proj": (8, 8),
-            "model.layers.1.mlp.up_proj": (8, 8),
-        },
-    )
+    assert (tmp_path / "out" / "layer_000.safetensors").exists()
+    assert (tmp_path / "out" / REST_00000).exists()
+    assert description["model_quant_type"] == "W8A8_DYNAMIC"
+    assert description["other.weight"] == "FLOAT"
+    cache_key = "model.layers.0.self_attn.q_cache.lac_maxval"
+    assert description[cache_key] == "CACHE_A8_INT_LAC"
+    config_text = (tmp_path / "out" / CONFIG_JSON).read_text()
+    assert "quantization_config" not in config_text
+    assert "kv_cache_type" not in config_text
+    assert "k_proj.kv_cache_scale" not in config_text
+    assert json.loads(config_text) == {"model_type": "qwen3"}
+    assert index["weight_map"]["other.weight"] == REST_00000
+    description_keys = set(description) - {"model_quant_type", "group_size"}
+    assert description_keys <= set(index["weight_map"])
 
 
 # ---- __init__ via actual constructor -------------------------------------
@@ -718,33 +737,55 @@ def test_write_remaining_weights_empty_input_returns_empty():
 # ---- _run_blockwise: empty layer tensors ----------------------------------
 
 
-def test_deploy_run_blockwise_empty_layer_tensors(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.export_block_deploy",
-        lambda pipeline, layer_idx, quant_ignore_layers, *, linear_bits=None: ({}, {}),
+def test_deploy_run_blockwise_packed_nodes(monkeypatch, tmp_path):
+    packed = "model.layers.0.mlp.experts.gate_up_proj"
+    wf = _prepare_blockwise_case(
+        monkeypatch, tmp_path, {packed: torch.ones(4, 4)}, with_q_proj=False
     )
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.logger",
-        MagicMock(),
-    )
-    monkeypatch.setattr(
-        "amct_pytorch.workflows.llm_deploy.tqdm",
-        lambda iterable, desc="": iterable,
-    )
-
-    wf = _make_workflow(output_dir=str(tmp_path))
-    wf.pipeline = _make_pipeline_mock(num_layers=2)
-    wf._copy_support_files = MagicMock()
-    wf._load_weight_index = MagicMock(return_value={"weight_map": {}})
-    wf._write_block_file = MagicMock()
-    wf._write_remaining_original_weights = MagicMock(return_value={})
-    wf._refresh_weight_index = MagicMock(return_value=str(tmp_path / "index.json"))
-    wf._refresh_config = MagicMock()
+    gate = QuantLinear(wf.args, torch.nn.Linear(4, 4), w_bits=8, a_bits=8, name="gate")
+    up = QuantLinear(wf.args, torch.nn.Linear(4, 4), w_bits=16, a_bits=16, name="up")
+    gate_key = "model.layers.0.mlp.experts.0.gate_proj.weight"
+    up_key = "model.layers.0.mlp.experts.0.up_proj.weight"
+    nodes = [
+        _blockwise_node(gate_key, gate, source=packed),
+        _blockwise_node(up_key, up, source=packed),
+    ]
+    wf.pipeline.iter_deploy_bindings = lambda layer_idx, block: nodes
 
     result = wf._run_blockwise()
-    assert wf._write_block_file.call_count == 0
-    assert "index_path" in result
-    wf._refresh_config.assert_called_once_with([], linear_bits={})
+
+    description, index, layer = _read_blockwise_outputs(tmp_path)
+    assert result["index_path"]
+    assert packed not in index["weight_map"]
+    assert packed not in description
+    assert description[gate_key] == "W8A8_DYNAMIC"
+    assert description[up_key] == "FLOAT"
+    assert torch.equal(layer[up_key], up.linear.weight)
+    assert gate_key in index["weight_map"] and up_key in index["weight_map"]
+
+
+def test_deploy_run_blockwise_rejects_description_tensor_without_output(
+    monkeypatch, tmp_path
+):
+    from amct_pytorch.common.models.llm.common.deployment.blockwise import (
+        LayerDeployResult,
+    )
+
+    wf = _prepare_blockwise_case(
+        monkeypatch, tmp_path, {"other.weight": torch.ones(1)}, with_q_proj=False
+    )
+    missing_key = "model.layers.0.q_proj.weight"
+    monkeypatch.setattr(
+        "amct_pytorch.workflows.llm_deploy.export_block_deploy",
+        lambda pipeline, layer_idx: LayerDeployResult(
+            tensors={},
+            tensor_name_to_quant_type_map={missing_key: "FLOAT"},
+            replaced_source_tensor_names=frozenset(),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="description references tensors"):
+        wf._run_blockwise()
 
 
 def test_run_tensorwise_copies_and_rewrites_weight_index(monkeypatch, tmp_path):
@@ -788,15 +829,11 @@ def test_run_tensorwise_copies_and_rewrites_weight_index(monkeypatch, tmp_path):
     wf.pipeline = MagicMock(
         spec=[
             "config",
-            "cache_scheme",
-            "bits_scheme",
             "get_deploy_candidates",
             "validate_deploy_selection",
         ]
     )
     wf.pipeline.config = SimpleNamespace()
-    wf.pipeline.cache_scheme.return_value = {}
-    wf.pipeline.bits_scheme.return_value = None
     wf.pipeline.get_deploy_candidates.side_effect = lambda names: names
     wf.pipeline.validate_deploy_selection.return_value = None
 
@@ -844,17 +881,6 @@ def test_convert_tensor_unsupported_raises():
     t = torch.zeros(2, 3)
     with pytest.raises(NotImplementedError, match="tensor granularity"):
         wf._convert_tensor("test.weight", t)
-
-
-def test_refresh_config_bf16_uses_pipeline_quant_config(tmp_path):
-    wf = _make_workflow(output_dir=str(tmp_path), quant_dtype="bf16")
-    wf.pipeline = SimpleNamespace(cache_scheme=dict, bits_scheme=lambda: None)
-    config = {"torch_dtype": "float32", "quantization_config": {"old": True}}
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    wf._refresh_config(quant_ignore_layers=[])
-    refreshed = json.loads((tmp_path / "config.json").read_text())
-    assert refreshed["torch_dtype"] == "float32"
-    assert refreshed["quantization_config"]["format"] == "int-quantized"
 
 
 # ---- _run_tensorwise int/mxfp quant branch (diff coverage) ---------------
@@ -906,8 +932,6 @@ def test_run_tensorwise_int_quant_path(monkeypatch, tmp_path):
             "config",
             "get_scale_name",
             "block_size",
-            "cache_scheme",
-            "bits_scheme",
             "get_deploy_candidates",
             "validate_deploy_selection",
         ]
@@ -916,8 +940,6 @@ def test_run_tensorwise_int_quant_path(monkeypatch, tmp_path):
         return_value=("_scale_inv", "missing_scale_inv")
     )
     wf.pipeline.config = SimpleNamespace()
-    wf.pipeline.cache_scheme = MagicMock(return_value={})
-    wf.pipeline.bits_scheme = MagicMock(return_value=None)
     wf.pipeline.block_size = MagicMock(return_value=32)
     wf.pipeline.get_deploy_candidates.side_effect = lambda names: names
     wf.pipeline.validate_deploy_selection.return_value = None

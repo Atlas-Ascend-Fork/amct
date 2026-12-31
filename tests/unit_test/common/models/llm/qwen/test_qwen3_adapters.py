@@ -54,6 +54,7 @@ def _stub_adapter(adapter_cls, quant_target):
     obj = adapter_cls.__new__(adapter_cls)
     obj.args = SimpleNamespace(quant_target=list(quant_target))
     obj.quant_target = list(quant_target)
+    obj.quant_dtype = "int"
     return obj
 
 
@@ -451,8 +452,7 @@ def test_qwen3_6_dense_accepts_supported_platform_dtype_pairs(platform, quant_dt
 
 
 def _build_moe_block_with_quant_linears():
-    """Build a fake decoder layer matching Qwen3Moe's iter_deploy_bindings name
-    scheme (`mlp.experts.expert_modules.<idx>.<proj>`)."""
+    """Build a fake decoder layer with Qwen3Moe's iter_deploy_bindings name scheme."""
     block = nn.Module()
     block.self_attn = nn.Module()
     block.self_attn.q_proj = QuantLinear(
@@ -484,7 +484,7 @@ def test_qwen3_moe_iter_deploy_bindings_rewrites_expert_path():
     obj = _stub_adapter(Qwen3Moe, [MOE])
     block = _build_moe_block_with_quant_linears()
     bindings = list(obj.iter_deploy_bindings(layer_idx=3, block=block))
-    names = [b[0] for b in bindings]
+    names = [b.key for b in bindings]
     # Self-attn QuantLinear stays untouched (just gets the prefix prepended).
     assert "model.layers.3.self_attn.q_proj.weight" in names
     # Each expert is rewritten to model.layers.3.mlp.experts.<idx>.up_proj.weight.
@@ -539,7 +539,7 @@ def test_qwen3_moe_iter_deploy_bindings_raises_on_malformed_expert_name():
         name="bad",
         a_bits=16,
     )
-    with pytest.raises(ValueError, match="Unexpected Qwen3 MoE expert module name"):
+    with pytest.raises(ValueError, match="Unexpected packed expert module name"):
         list(obj.iter_deploy_bindings(layer_idx=0, block=block))
 
 
@@ -550,7 +550,7 @@ def test_qwen3_5_moe_iter_deploy_bindings_rewrites_expert_path():
     obj = _stub_adapter(Qwen3_5Moe, [MOE])
     block = _build_moe_block_with_quant_linears()
     bindings = list(obj.iter_deploy_bindings(layer_idx=4, block=block))
-    names = [b[0] for b in bindings]
+    names = [b.key for b in bindings]
 
     assert "model.language_model.layers.4.self_attn.q_proj.weight" in names
     assert "model.language_model.layers.4.mlp.experts.0.up_proj.weight" in names
@@ -575,7 +575,7 @@ def test_qwen3_5_moe_iter_deploy_bindings_keeps_non_expert_path():
 
     assert len(bindings) == 1
     assert (
-        bindings[0][0]
+        bindings[0].key
         == "model.language_model.layers.1.mlp.shared_expert.down_proj.weight"
     )
 
@@ -594,5 +594,5 @@ def test_qwen3_5_moe_iter_deploy_bindings_raises_on_malformed_expert_name():
         a_bits=16,
     )
 
-    with pytest.raises(ValueError, match="Unexpected Qwen3.5 MoE expert module name"):
+    with pytest.raises(ValueError, match="Unexpected packed expert module name"):
         list(obj.iter_deploy_bindings(layer_idx=0, block=block))

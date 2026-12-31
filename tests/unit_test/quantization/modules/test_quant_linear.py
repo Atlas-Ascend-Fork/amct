@@ -234,17 +234,41 @@ def test_quant_linear_export_deploy_returns_quant_dtype_payload():
     assert "weight_scale" in out
 
 
-def test_quant_linear_export_deploy_applies_structure_transform():
-    linear, q = _make_linear_and_quant(4, 8)
+def test_quant_linear_export_deploy_applies_own_structure_and_activation_refs():
+    linear = nn.Linear(4, 8)
     seen = {}
 
-    def transform(weight, inv_t=False, name=None):
-        seen["inv_t"] = inv_t
-        seen["name"] = name
-        return weight
+    class _Structure(nn.Module):
+        algo_name = "LET"
 
-    q.export_deploy(structure_transform=transform)
+        def forward(self, weight, inv_t=False, name=None):
+            seen["inv_t"] = inv_t
+            seen["name"] = name
+            return weight
+
+        def export_deploy_params(self):
+            return {"let_scale": torch.ones(1)}
+
+    class _Activation(nn.Module):
+        algo_names = ("LAC",)
+
+        def export_deploy_params(self):
+            return {}
+
+    q = QuantLinear(
+        _args(),
+        linear,
+        w_bits=8,
+        name="proj",
+        a_bits=4,
+        structure=_Structure(),
+        activation=_Activation(),
+    )
+    out = q.export_deploy()
     assert seen == {"inv_t": True, "name": "proj"}
+    assert torch.equal(out["let_scale"], torch.ones(1))
+    assert q.deploy_a_bits() == 4
+    assert q.algo_names() == ("LET", "LAC")
 
 
 def test_quant_linear_records_refs_without_registering_modules():

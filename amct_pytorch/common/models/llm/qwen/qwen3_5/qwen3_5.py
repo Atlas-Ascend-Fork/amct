@@ -245,9 +245,6 @@ class Qwen3_5(BaseModel):
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         yield from super().iter_ptq_units(layer_idx, block, for_load=for_load)
 
-    def iter_deploy_bindings(self, layer_idx, block):
-        yield from super().iter_deploy_bindings(layer_idx, block)
-
     def load_unit_inputs(self, data_dir, unit: PtqUnit):
         return super().load_unit_inputs(data_dir, unit)
 

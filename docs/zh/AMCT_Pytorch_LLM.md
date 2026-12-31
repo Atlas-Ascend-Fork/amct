@@ -212,30 +212,27 @@ python -m amct_pytorch.ptq \
 
 **入口**：`amct_pytorch/cli/llm/deploy.py`
 
-**功能特性**：该入口用来导出部署权重，支持 blockwise 量化导出和 tensorwise 权重转换，流程如下：
+**功能特性**：该入口用来导出部署权重，支持 blockwise 量化导出和 tensorwise 权重转换，Blockwise 流程如下：
 
 - 加载基础safetensors文件：系统将从源文件中加载原始的 safetensors 权重索引，以作为后续操作的基础。
 - 构建量化模块：基于指定的 PTQ参数，系统会构建用于量化处理的 block 模块。
 - 导出部署张量：系统将生成并导出量化的权重张量，以及相关的 scale 参数等用于部署的张量数据。
 - 管理未替换权重：在量化过程中未被处理的原始权重将被重新分片，并存储在 `rest_*.safetensors` 文件中以供恢复或进一步使用。
-- 更新配置文件：完成操作后，系统将更新核心配置文件 `model.safetensors.index.json` 和 `config.json`，以确保文件的完整性以及一致性。
+- 更新配置文件：更新 `model.safetensors.index.json`，生成 `quant_model_description.json`，原样复制 `config.json`。
 
-**输出**：部署模型目录。blockwise 导出包括 `layer_*.safetensors`、`rest_*.safetensors`、更新后的 `model.safetensors.index.json` 和 `config.json`；tensorwise 导出保留源权重分片布局并刷新权重索引。tensorwise 量化导出会生成 `quant_model_description.json` 和 `deployment_validation.json`；BF16 纯反量化不生成 `quant_model_description.json`，但会生成 BF16 专用的 `deployment_validation.json`。
+**输出**：部署模型目录。blockwise 导出包括 `layer_*.safetensors`、`rest_*.safetensors`、`quant_model_description.json`、更新后的 `model.safetensors.index.json` 和原样复制的 `config.json`；tensorwise 导出保留源权重分片布局并刷新权重索引。tensorwise 量化导出会生成 `quant_model_description.json` 和 `deployment_validation.json`；BF16 纯反量化不生成 `quant_model_description.json`，但会生成 BF16 专用的 `deployment_validation.json`。
 
 **约束**：
 
 - 模块粒度：blockwise 量化导出仅支持 `granularity=block`；`granularity=tensor` 为按张粒度转换权重（如 FP8/FP4 → BF16 权重转换，见 DeepSeek-V4-Flash 样例），两种路径互斥。
 - 自定义 hook 限制：若使用了自定义的 `quantize()` hook（用于权重量化算法），则当前版本不支持通过 `export_deploy()` 功能进行部署。
-- 结构类算法限制（如 `learnable_had`、`flatquant`）：blockwise 导出当前**不会**应用结构变换矩阵（变换矩阵不随部署件落盘/应用），因此标准 `deploy` 产物与含结构变换的 `eval` 结果**不等价**；如需部署结果与 eval 一致，需借助自定义加载器处理变换矩阵。该贯通为框架级待补项。
 
 `ptq`单卡相关启动指令也可参考[ptq_single_npu.sh](../../examples/ptq_single_npu.sh)
 `ptq`多卡相关启动指令也可参考[ptq_multi_npu.sh](../../examples/ptq_multi_npu.sh)
 
 #### 导出部署权重
 
-`deploy` 当前支持 block 粒度导出，该过程会复制模型的非权重辅助文件，逐层导出量化权重，重写 `model.safetensors.index.json`，并在 `config.json` 中写入 `quantization_config`。
-
-block 导出按每个 Linear 实际采用的权重和输入激活位宽写入精确模块配置。16 bit 表示对应张量保持浮点：W16A8 的权重配置为 `null`、输入激活仍为 8 bit；W8A16 的输入激活配置为 `null`。只有权重和激活均为 16 bit 时才将整个模块加入 `ignore`。共享同一激活量化器的投影使用其实际输入位宽。
+Blockwise 是默认导出方式。请沿用 PTQ 的位宽和算法配置。启用结构变换时，W16A16 按 `FLOAT` 导出，不保存结构变换参数。详见[部署导出与验证](llm_quantization/03_workflow/04_deploy.md)。
 
 ```bash
 python -m amct_pytorch.deploy \
@@ -244,8 +241,9 @@ python -m amct_pytorch.deploy \
   --model_name qwen3 \
   --granularity block \
   --quant_target mlp \
-  --quant_dtype mxfp \
+  --quant_dtype int \
   --bit_config amct_pytorch/configs/example_w4a8.yaml \
+  --algos lwc lac \
   --moe_mlp_param_dir ./outputs/qwen3_ptq/ptq_params/qwen3/mlp \
   --output_dir ./outputs/qwen3_deploy
 ```
@@ -286,7 +284,7 @@ python -m amct_pytorch.deploy --granularity tensor --model /path/bf16_e8m0 \
 }
 ```
 
-`deploy_format=legacy` 输出 AMCT 既有部署格式；tensorwise 量化导出输出 vLLM-Ascend ModelSlim 兼容的量化权重和描述文件。适配器 `mode=dequantize` 的 BF16 纯反量化输出解码后的浮点权重和 BF16 专用校验报告，不生成 `quant_model_description.json`；空 `quant_layers` 的 MXFP4 通用反量化仍会写出 `model_quant_type=FLOAT` 的描述文件（供后续 HiF4-E6M0 识别中间态）。DeepSeek V4.1 的 A3/Ascend 950 输入要求、完整命令及产物说明请参见 [DeepSeek V4.1 部署说明](../../examples/models/deepseekv4.1/README.md)。
+tensorwise 量化导出输出 vLLM-Ascend ModelSlim 兼容的量化权重和描述文件。适配器 `mode=dequantize` 的 BF16 纯反量化输出解码后的浮点权重和 BF16 专用校验报告，不生成 `quant_model_description.json`；空 `quant_layers` 的 MXFP4 通用反量化仍会写出 `model_quant_type=FLOAT` 的描述文件（供后续 HiF4-E6M0 识别中间态）。DeepSeek V4.1 的 A3/Ascend 950 输入要求、完整命令及产物说明请参见 [DeepSeek V4.1 部署说明](../../examples/models/deepseekv4.1/README.md)。
 
 ## 参数说明
 
@@ -300,7 +298,7 @@ python -m amct_pytorch.deploy --granularity tensor --model /path/bf16_e8m0 \
 | `--device` | `npu:0` | 指定运行设备。建议选择NPU/GPU，以加速计算。 |
 | `--granularity` | `block` | 工作粒度，即量化或处理的单位，按子命令校验合法值：<br> `block`：按模块块处理（更细粒度，可能效果更好但耗时），所有子命令的默认值。<br> `model`：整个模型统一处理（整模型加载后前向，粗粒度，速度快），仅 `eval` 支持，`ptq` 中为预留接口。<br> `tensor`：按张（tensor）粒度转换权重（用于反量化或直转量化），仅 `deploy` 支持。 |
 | `--seed` | `42` | 随机种子，用于控制实验中随机行为的一致性（如数据采样、初始化等），设置为固定值可保证结果可复现。 |
-| `--quant_target` | `[]`（`ptq` / `extract_ptq_data` **必填**；`deploy` 的 blockwise 导出**必填**） | 量化目标，取值：mlp（多层感知机）/ moe（混合专家）/ attn-linear（注意力线性层）/ attn-cache（注意力缓存）。各命令用法不同：`eval` 与 `deploy` 可同时指定多个（如 `--quant_target mlp attn-linear`）；`ptq` / `extract_ptq_data` 一次仅允许一个，多目标请分目标依次执行。`deploy` blockwise 中该参数决定构建并导出哪些量化模块，缺失时会静默导出未量化权重；`granularity=tensor` 时纯反量化（如 FP8/FP4 → BF16 权重转换）不使用该参数，tensorwise 直转量化（部分模型族，如 hy_v3 / glm5_2）仍需指定。 |
+| `--quant_target` | `[]`（`ptq` / `extract_ptq_data` **必填**；`deploy` 的 blockwise 导出**必填**） | 量化目标，取值：mlp（多层感知机）/ moe（混合专家）/ attn-linear（注意力线性层）/ attn-cache（注意力缓存）。各命令用法不同：`eval` 与 `deploy` 可同时指定多个（如 `--quant_target mlp attn-linear`）；`ptq` / `extract_ptq_data` 一次仅允许一个，多目标请分目标依次执行。`deploy` blockwise 中该参数决定构建并导出哪些量化模块，缺失时会抛出 `ValueError`（`--quant_dtype` 同样必填）；`granularity=tensor` 时模块选择、位宽和 dtype 由 `--quant_layers_config` 决定，不使用该参数（量化转换传入时告警，BF16 纯反量化传入时抛 `ValueError`）。 |
 | `--seq_len` | `4096` | 校准和评估时使用的输入序列长度。用于确定模型在处理多长文本时的表现（尤其在量化校准阶段很重要）。 可选值：`1024`、`2048`、`4096` |
 | `--data_dir` | 空字符串（`ptq` / `extract_ptq_data` **必填**） | PTQ 中间数据保存/读取目录：`extract_ptq_data` 的输出目录，`ptq` 从中读取。 |
 | `--output_dir` | `./outputs` | 输出目录，存放日志文件、PTQ 参数配置、最终部署模型等所有生成内容。 |
@@ -316,7 +314,6 @@ python -m amct_pytorch.deploy --granularity tensor --model /path/bf16_e8m0 \
 | `--hif4_scale_format` | `e6m2` | HiF4（`hifp` W4）L1 scale 格式：`e6m2` 从 BF16 推导；`e6m0` 使用原始 MXFP4 E8M0 scale（写入 `quantization_config.hif4_scale_format`）。 |
 | `--allow_quantized_source` | 默认关闭 | 允许从已量化 checkpoint（如 MXFP4/FP8，或上一步带 `quant_model_description.json` 的 BF16 中间态）做 tensorwise 反量化或转码。两步 MXFP4→BF16→HiF4-E6M0 时**两步都需要**。 |
 | `--keep_mxfp_scales` | 默认关闭 | MXFP4→BF16 时保留原始 E8M0 `weight_scale`，供后续 HiF4-E6M0 使用。 |
-
 
 ### PPL 评估参数
 
@@ -341,7 +338,7 @@ python -m amct_pytorch.deploy --granularity tensor --model /path/bf16_e8m0 \
 
 | 参数 | 默认值 | 含义 |
 | ------ | ------ | ------ |
-| `--quant_dtype` | 空字符串（`deploy` 的 blockwise 导出**必填**；`eval_mode=quant` 时需显式指定） | 量化后数据的类型，取值 `int` / `mxfp` / `hifp`。`deploy` blockwise 导出时必须显式指定，以保证 `config.json` 中的量化声明与 PTQ 产物一致；`eval_mode=quant` 时构建量化模块需按该参数选择量化数据类型实现，缺失会在运行期报错；`granularity=tensor` 时纯反量化不使用该参数，tensorwise 直转量化（部分模型族）仍需指定（当前支持 `int` / `mxfp` / `hifp`）。 |
+| `--quant_dtype` | 空字符串（`deploy` 的 blockwise 导出**必填**；`eval_mode=quant` 时需显式指定） | 量化后数据的类型，取值 `int` / `mxfp` / `hifp`。`deploy` blockwise 导出时必须显式指定；`eval_mode=quant` 时构建量化模块需按该参数选择量化数据类型实现，缺失会在运行期报错；`granularity=tensor` 时纯反量化不使用该参数，直转量化的类型由 JSON 规则指定。 |
 | `--bit_config` | `None` | YAML 格式的配置文件路径，该文件定义了具体的位宽策略。如果不提供此参数，则使用默认的 `W16A16` 配置。 |
 | `--algos` | `[]` | 启用的量化算法列表，算法会根据其注册的 `target` 自动应用到模型的权重（weight）、激活值（activation）或结构（structure）上。 |
 | `--is_per_tensor` | `False` | 对于LAC（Learned Activation Clipping，学习式激活裁剪）算法，是否使用 per-tensor统计信息来确定裁剪范围。 |

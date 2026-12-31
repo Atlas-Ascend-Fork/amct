@@ -1227,7 +1227,7 @@ class TestQwen35MoeMocked:
         bindings = list(model.iter_deploy_bindings(0, block))
         assert len(bindings) == 1
         assert (
-            bindings[0][0]
+            bindings[0].key
             == "model.language_model.layers.0.mlp.experts.1.gate_proj.weight"
         )
 

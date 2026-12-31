@@ -80,6 +80,8 @@ class _LearnableTransform(nn.Module):
 class LearnableHadamard(QuantAlgorithmBase):
     """Learnable Hadamard Transform (LHT)."""
 
+    algo_name = "LHT"
+
     def __init__(self, args, ctx):
         super().__init__()
         if not isinstance(ctx.matrix_size, int) or ctx.matrix_size <= 0:
@@ -115,6 +117,13 @@ class LearnableHadamard(QuantAlgorithmBase):
 
     def export_ptq_params(self):
         return {"transform_weight": self.transform.linear.weight.detach().cpu()}
+
+    def export_deploy_params(self):
+        if self.is_observe:
+            raise RuntimeError("LearnableHadamard is still observing")
+        transform_weight = self.transform.linear.weight.detach().float().cpu().clone()
+        self._check_orthogonal(transform_weight)
+        return {"transform_weight": transform_weight}
 
     def load_ptq_params(self, params):
         """Load an exported orthogonal matrix for inference reproduction.

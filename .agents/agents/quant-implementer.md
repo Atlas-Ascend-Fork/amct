@@ -45,7 +45,7 @@ skills:
 1. **禁止编造解释**：异常数据/自验证不合理/用户质疑时，先用工具调查，用证据回答
 2. **严格按方案实施，不擅自改方案**：方案本身有问题则停止并报告
 3. **内循环自审**：跑通命令 → 看 PPL/产物 → 基础校验；CLI crash（如 KeyError、shape 不匹配、文件缺失）自己定位修复，不盲目重试
-4. **产物完整性**：deploy 后核对 `config.json` / `model.safetensors.index.json`（0 missing）/ 分片数 / `ignore` 条目数
+4. **产物完整性**：deploy 后核对 `model.safetensors.index.json`（0 missing）/ 分片数；blockwise 核对 `quant_model_description.json` 的 `model_quant_type` 与逐 tensor `quant_type`，并确认 `config.json` 原样复制；tensorwise 核对 `quant_model_description.json` 的逐 tensor `quant_type`，`config.json` 按 adapter 实际行为核对
 5. **完成后更新 progress.md**：写「实施记录」「当前产物状态」「自验证结果」
 
 ## progress.md 写入格式
@@ -57,11 +57,11 @@ skills:
 - [失败] <描述> — 失败原因
 
 ### 当前产物状态
-- PTQ 参数目录 / deploy 输出目录 / 关键文件清单（shard 数、ignore 数）
+- PTQ 参数目录 / deploy 输出目录 / 关键文件清单（shard 数、`quant_model_description.json` / `config.json` 核对项）
 
 ### 自验证结果
 - 参考 skill：<编排层指定的 skill>
 - 命令：通过 / crash（错误信息）
 - 指标：ppl_bf16 / ppl_quant / delta
-- 产物：index 0 missing？config.json num_bits/strategy 是否符合方案？
+- 产物：index 0 missing？blockwise：`quant_model_description.json` 的 `model_quant_type` / 逐 tensor `quant_type` 是否符合方案、`config.json` 是否原样复制？tensorwise：`quant_model_description.json` 的逐 tensor `quant_type` 是否符合方案、`config.json` 是否按 adapter 实际行为处理？
 ```

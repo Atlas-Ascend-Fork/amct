@@ -165,9 +165,6 @@ class Qwen3(BaseModel):
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         yield from super().iter_ptq_units(layer_idx, block, for_load=for_load)
 
-    def iter_deploy_bindings(self, layer_idx, block):
-        yield from super().iter_deploy_bindings(layer_idx, block)
-
     def bits_scheme(self):
         """Return the dense Linear bit widths written to deploy metadata."""
         bit_policy = ensure_bit_policy(self.args)

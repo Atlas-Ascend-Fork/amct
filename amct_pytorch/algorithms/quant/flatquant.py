@@ -114,6 +114,8 @@ class FlatQuant(QuantAlgorithmBase):
     but does not port their full wrapper/model-tool/training stack.
     """
 
+    algo_name = "FLATQUANT"
+
     def __init__(self, args, ctx):
         super().__init__()
         self.args = args
@@ -152,3 +154,25 @@ class FlatQuant(QuantAlgorithmBase):
         if self.is_observe:
             return self.calib_forward(x, inv_t=inv_t, name=name)
         return self.transform(x, inv_t=inv_t)
+
+    def export_deploy_params(self):
+        if self.is_observe:
+            raise RuntimeError("FlatQuant is still observing")
+        if not isinstance(self.transform, _InvFlatDecomposeTransform):
+            raise ValueError("FlatQuant deploy requires the decompose form")
+        params = {
+            "left_trans": self.transform.linear_left.weight.detach()
+            .float()
+            .cpu()
+            .clone(),
+            "right_trans": self.transform.linear_right.weight.detach()
+            .float()
+            .cpu()
+            .clone(),
+            "clip_ratio": torch.ones(1, dtype=torch.float32),
+        }
+        if self.transform.add_diag:
+            params["diag_scale"] = (
+                self.transform.diag_scale.detach().float().cpu().clone()
+            )
+        return params

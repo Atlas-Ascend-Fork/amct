@@ -16,18 +16,19 @@
 
 | 交付物 | 是否齐备 | 路径 / 位置 | 备注 |
 | --- | --- | --- | --- |
-| `config.json` |  |  |  |
+| `config.json` |  |  | blockwise 原样复制；tensorwise 按 adapter 实际行为处理 |
+| `quant_model_description.json` |  |  | 逐 tensor 量化类型描述（blockwise / tensorwise 量化导出生成；`mode=dequantize` 的 BF16 纯反量化除外） |
 | `model.safetensors.index.json` |  |  |  |
 | 量化权重 `*.safetensors` |  |  |  |
 | `deploy_quantization.md` |  |  |  |
 
-### `config.json` 中的量化配置
+### 量化描述
 
-- `quant_method`：
-- `format`：
-- `config_groups`：
-- `ignore`：
-- `kv_cache_scheme`：
+量化描述以 `quant_model_description.json` 为准（`mode=dequantize` 的 BF16 纯反量化除外）；`config.json` 按 adapter 实际行为核对，仅在写入 `quantization_config` 时参考。
+
+- blockwise `model_quant_type` / `group_size` / 逐 tensor `quant_type`：
+- tensorwise `group_size` / 逐 tensor `quant_type`（如输出含顶层 `model_quant_type` 一并填写）：
+- 若 `config.json` 含 `quantization_config`：`quant_method` / `format` / `config_groups` / `ignore` / `kv_cache_scheme`：
 - 下游是否可直接复用：
 - 若不能直接复用，原因：
 
@@ -176,7 +177,8 @@
 
 | 文件名 | 作用 |
 | --- | --- |
-| `config.json` | 模型配置与量化配置 |
+| `config.json` | 模型配置（blockwise 原样复制；tensorwise 按 adapter 实际行为处理） |
+| `quant_model_description.json` | 逐 tensor 量化类型描述（blockwise / tensorwise 量化导出生成；`mode=dequantize` 的 BF16 纯反量化除外） |
 | model.safetensors.index.json | 权重索引 |
 | layer_*.safetensors / rest_*.safetensors | 导出后的权重文件 |
 | deploy_quantization.md | 主说明文档 |

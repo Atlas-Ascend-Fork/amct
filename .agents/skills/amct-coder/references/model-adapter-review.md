@@ -25,7 +25,7 @@
 | `PtqUnit.kind`、`save_name` | adapter、extract 文件名、PTQ 参数文件和回载逻辑 |
 | hook 与 kwargs | adapter 的 embedding/block forward、`llm-cli-dataflow` 的保存与加载 |
 | quant block 参数 | adapter、solver 的参数收集/finalize、`PtqParamStore` |
-| deploy binding | adapter、deploy 导出的权重映射、ignore layers 和 dtype/algo 配置 |
+| deploy 导出节点 | adapter 的导出声明、deploy 导出的权重映射、ignore layers 和 dtype/algo 配置 |
 
 ## 实现规则
 
@@ -41,7 +41,7 @@
 
 - 局部修复引入新的 wrapper 类、模型名分支或注册链改动。
 - workflow/solver/通用 quant module 中出现模型专属逻辑。
-- unit 约定（`PtqUnit.kind`/`save_name`、hook、deploy binding）单侧改动，未同步另一端。
+- unit 约定（`PtqUnit.kind`/`save_name`、hook、deploy 导出节点）单侧改动，未同步另一端。
 
 ## 自验
 
@@ -57,6 +57,6 @@
 | forward、mask/position 或量化开关 | 目标 forward 路径正确；已按「实现规则」取证浮点等价 |
 | 输入捕获、kwargs 或 unit 约定 | 对应捕获、保存、加载、unit 枚举及 GT 路径一致；补相关 workflow mocked 测试 |
 | PTQ 参数导出或回载 | 受影响状态经实际保存与加载入口恢复，eval/deploy 中受影响的消费者能使用该状态 |
-| deploy binding | binding 对应正确权重和模块，导出 payload、tensor route 与 index 一致；仅改 binding 不要求额外验证 GT 路径 |
+| deploy 导出节点 | 节点指向正确权重和模块，导出 payload 的 tensor 命名、量化描述和 index 一致；仅改节点声明不要求额外验证 GT 路径 |
 
 完成说明列出已验证的跨端约定和仍缺失的证据。缺少真实模型或硬件时明确说明验证范围，不把 mocked 测试通过写成完整模型适配通过。

@@ -59,7 +59,7 @@ BF16 基线确认后，先使用目标 bit 配置运行一次不加载 PTQ 参�
 
 ### 2.6 部署导出与验证
 
-部署导出阶段是把原始未量化、未旋转的 BF16 checkpoint 转换为下游部署框架可以读取的权重和配置。PTQ 输出是算法参数或统计状态，不是完整部署权重，部署导出能否消费这些状态需要结合具体模型和导出路径确认。当前版本部署导出仅支持 tensorwise 路径，必须使用 `granularity=tensor`，通过 `--quant_layers_config` JSON 选择需要量化或忽略的模块，不消费 PTQ 参数目录。产物包括权重分片、索引、配置和验证 JSON。导出后先检查文件和索引一致，再交给下游框架做最小加载或推理；部署验证通过后才算完成整个工作流。
+部署导出阶段是把原始未量化、未旋转的 BF16 checkpoint 转换为下游部署框架可以读取的权重和配置。PTQ 输出是算法参数或统计状态，不是完整部署权重，部署导出能否消费这些状态需要结合具体模型和导出路径确认。默认的 blockwise 路径可加载 PTQ 参数。tensorwise 路径使用 `granularity=tensor`，通过 `--quant_layers_config` JSON 选择需要量化或忽略的模块，不消费 PTQ 参数目录。导出后先检查文件和索引一致，再交给下游框架做最小加载或推理；部署验证通过后才算完成整个工作流。
 
 ## 3. 命令对应关系
 
@@ -121,13 +121,13 @@ outputs/<run>/
 └── deploy/                       # deploy 生成的权重、索引和配置
 ```
 
-其中 `output_dir` 指向 `outputs/<run>` 或其子目录，日志默认写入 `output_dir/logs`。部署导出应使用原始 BF16 checkpoint 和匹配的 tensorwise 配置，不应覆盖原始校准数据和 PTQ 参数。
+其中 `output_dir` 指向 `outputs/<run>` 或其子目录，日志默认写入 `output_dir/logs`。blockwise 部署默认使用原始未量化、未旋转的 BF16 checkpoint，配合 `--quant_target`、`--quant_dtype` 和 `--bit_config`，可通过 `*_param_dir` 按需加载 PTQ 参数；tensorwise 部署使用 `--granularity tensor` 和 `--quant_layers_config`，不消费 PTQ 参数目录。部署导出不应覆盖原始校准数据和 PTQ 参数。
 
 | 目录或参数 | 由哪个阶段产生 | 后续由哪个阶段使用 |
 |---|---|---|
 | `model_dir` / `--model` | 用户准备 | eval、extract、ptq、deploy |
 | `data_dir` / `ptq_data/` | `extract_ptq_data` | `ptq` |
-| `ptq_params/` | `ptq` | 量化模型评估 |
+| `ptq_params/` | `ptq` | 量化模型评估、deploy（blockwise 可选） |
 | `logs/` | 各命令 | 人工检查和问题排查 |
 | `deploy/` | `deploy` | 下游部署框架 |
 
@@ -135,8 +135,8 @@ outputs/<run>/
 
 - `extract_ptq_data` 和 `ptq` 的 `quant_target` 必须一致；该参数用于选择参与量化的模型模块，当前支持 `mlp`、`moe`、`attn-linear`、`attn-cache`。
 - 模型可完整放入单卡显存时选择`granularity=model`，否则选择`granularity=block`。
-- 当前版本部署导出使用 `granularity=tensor` 的 tensorwise 路径，具体配置以 Deploy 文档和代码为准。
-- 部署导出必须使用原始未量化、未旋转的 BF16 模型和 `quant_layers_config`；位宽和 dtype 由 JSON 规则决定，不要混用其他实验目录。
+- 部署导出默认使用 `granularity=block` 的 Blockwise 路径；按 checkpoint tensor 直接转换时使用 `granularity=tensor`。具体配置以 Deploy 文档和代码为准。
+- tensorwise 部署导出必须使用原始未量化、未旋转的 BF16 模型和 `quant_layers_config`；位宽和 dtype 由 JSON 规则决定，不要混用其他实验目录。
 - `extract_ptq_data` 和 `ptq` 每次只能指定一个 `quant_target`。需要处理多个目标时，分别执行两个命令，为每个目标使用独立的 `data_dir` 和对应的 `*_param_dir`；只有 `eval` 支持同时指定多个目标。
 - BF16 结果应作为量化结果的对照基线，并记录模型版本、提交号、设备、`seq_len` 和命令。
 - `eval_mode=bf16` 的 bit 配置不能包含低于 16 bit 的条目；量化评估使用 `eval_mode=quant`。

@@ -48,7 +48,9 @@ from amct_pytorch.common.models.llm.common.weight_path_validation import (
     collect_safetensors_files,
     resolve_safetensors_path,
 )
+from amct_pytorch.common.models.llm.common.deploy_contracts import DeployNode
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+from amct_pytorch.quantization.modules.quant_matmul import QuantizedMatmul
 
 
 class BaseModel(metaclass=ABCMeta):
@@ -56,6 +58,21 @@ class BaseModel(metaclass=ABCMeta):
     # HuggingFace convention; adapters with different naming override these.
     attn_norm_name = "input_layernorm"
     ffn_norm_name = "post_attention_layernorm"
+
+    # Packed-expert path prefixes in the model and exported checkpoint; override for other layouts.
+    packed_expert_runtime_root = "mlp.experts.expert_modules"
+    packed_expert_checkpoint_root = "mlp.experts"
+    # Mapping from output projection name to packed checkpoint projection name.
+    packed_expert_output_to_source = {
+        "gate_proj": "gate_up_proj",
+        "up_proj": "gate_up_proj",
+        "down_proj": "down_proj",
+    }
+    # Mapping from matmul child name to its left/right cache node names.
+    cache_matmul_node_names = {
+        "qk_matmul": ("q_cache", "k_cache"),
+        "pv_matmul": ("p_cache", "v_cache"),
+    }
 
     def __init__(self, args):
         self.args = args
@@ -178,6 +195,17 @@ class BaseModel(metaclass=ABCMeta):
         if self.safetensors_files is None:
             self.safetensors_files = collect_safetensors_files(self.model_path)
         return self.safetensors_files
+
+    def _weight_map_cached(self):
+        """Return the checkpoint tensor map, loading it once when possible."""
+        weight_map = getattr(self, "_weight_map", None)
+        if weight_map is None:
+            model_path = getattr(self, "model_path", None)
+            if not model_path:
+                return {}
+            weight_map = get_weight_mappings(model_path)
+            self._weight_map = weight_map
+        return weight_map
 
     def block(self, layer_idx):
         decoder_layer = self.cls(self.config, layer_idx)
@@ -316,6 +344,47 @@ class BaseModel(metaclass=ABCMeta):
     def get_layer_weight_prefix(self, layer_idx: int) -> str:
         pass
 
+    def deploy_name(self, layer_idx: int, module_path: str) -> str:
+        """Return the module path used in exported tensor keys."""
+        routed_expert_root = f"{self.packed_expert_runtime_root}."
+        if not module_path.startswith(routed_expert_root):
+            return module_path
+        expert_path = module_path[len(routed_expert_root) :]
+        expert_idx, separator, projection = expert_path.partition(".")
+        if not separator or not expert_idx.isdigit() or "." in projection:
+            raise ValueError(
+                f"Unexpected packed expert module name: {module_path}; "
+                f"expected '{self.packed_expert_runtime_root}.<idx>.<projection>'"
+            )
+        return f"{self.packed_expert_checkpoint_root}.{expert_idx}.{projection}"
+
+    def deploy_key(self, layer_idx: int, module_path: str) -> str:
+        """Return the final exported tensor key."""
+        weight_prefix = self.get_layer_weight_prefix(layer_idx)
+        return f"{weight_prefix}{self.deploy_name(layer_idx, module_path)}.weight"
+
+    def source_checkpoint_name(self, output_key):
+        """Return the checkpoint tensor replaced by one output, resolving packed experts."""
+        output_name = output_key.removesuffix(".weight")
+        routed_expert_root = f"{self.packed_expert_checkpoint_root}."
+        layer_prefix, separator, expert_path = output_name.rpartition(
+            routed_expert_root
+        )
+        if not separator:
+            return output_key
+        expert_idx, separator, projection = expert_path.partition(".")
+        packed_projection = (
+            self.packed_expert_output_to_source.get(projection)
+            if separator and expert_idx.isdigit()
+            else None
+        )
+        if packed_projection is None:
+            return output_key
+        packed_source = f"{layer_prefix}{routed_expert_root}{packed_projection}"
+        if packed_source in self._weight_map_cached():
+            return packed_source
+        return output_key
+
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         """Yield training units, or runtime parameter destinations for loading.
 
@@ -354,11 +423,35 @@ class BaseModel(metaclass=ABCMeta):
             return
 
     def iter_deploy_bindings(self, layer_idx, block):
-        weight_prefix = self.get_layer_weight_prefix(layer_idx)
+        """Yield weight and cache deploy nodes for this layer."""
+        layer_prefix = self.get_layer_weight_prefix(layer_idx)
         for name, module in block.named_modules():
-            if not isinstance(module, QuantLinear):
+            if isinstance(module, QuantLinear):
+                key = self.deploy_key(layer_idx, name)
+                yield DeployNode(
+                    key=key,
+                    module=module,
+                    quant_dtype=self.quant_dtype,
+                    source_checkpoint_name=self.source_checkpoint_name(key),
+                )
                 continue
-            yield f"{weight_prefix}{name}.weight", module
+            if not (isinstance(module, QuantizedMatmul) and module.enable_attn_cache):
+                continue
+            parent, _, child_name = name.rpartition(".")
+            cache_names = self.cache_matmul_node_names.get(child_name)
+            if cache_names is None:
+                raise ValueError(
+                    f"{layer_prefix}{name}: no cache node names configured for {child_name!r}"
+                )
+            prefix = f"{layer_prefix}{parent}." if parent else layer_prefix
+            left_name, right_name = cache_names
+            for cache_name, side in ((left_name, "left"), (right_name, "right")):
+                yield DeployNode(
+                    key=f"{prefix}{cache_name}",
+                    module=module,
+                    quant_dtype=self.quant_dtype,
+                    side=side,
+                )
 
     def load_layer_ptq_params(
         self, layer_idx: int, block, param_dir: str, strict: bool = False

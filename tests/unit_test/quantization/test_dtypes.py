@@ -30,6 +30,7 @@ from amct_pytorch.quantization.dtypes.int_impl import (
     int4_assistance_bias,
     pack_4bit,
     scale_fp32_to_u64,
+    scale_u64_to_fp32,
     weight_quant,
 )
 from amct_pytorch.quantization.dtypes.mxfp import (
@@ -329,6 +330,17 @@ class TestIntImpl:
         scale = torch.randn(2, 4, dtype=torch.float32)
         out = scale_fp32_to_u64(scale)
         assert out.dtype == torch.uint64
+
+    def test_scale_u64_to_fp32_roundtrip(self):
+        scale = torch.randn(2, 4, dtype=torch.float32)
+        restored = scale_u64_to_fp32(scale_fp32_to_u64(scale))
+        assert restored.dtype == torch.float32
+        assert restored.shape == scale.shape
+        torch.testing.assert_close(restored, scale, rtol=0, atol=0)
+
+    def test_scale_u64_to_fp32_passthrough(self):
+        scale = torch.randn(2, 1, dtype=torch.float32)
+        assert scale_u64_to_fp32(scale) is scale
 
     def test_pack_4bit_shape(self):
         x = torch.randint(-8, 7, (16, 32), dtype=torch.int8)

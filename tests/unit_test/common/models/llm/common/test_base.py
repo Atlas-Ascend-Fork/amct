@@ -28,6 +28,7 @@ from safetensors.torch import save_file
 
 from amct_pytorch.common.models.llm.common.base import BaseModel
 from amct_pytorch.common.models.llm.common.ptq_units import make_ptq_unit
+from amct_pytorch.common.models.llm.common.quant_apply import QuantGatedMLP
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from tests.unit_test.conftest import SAFETENSORS_TMP_DIR
 
@@ -297,6 +298,14 @@ def test_iter_ptq_units_yields_each_expert_when_target_is_moe():
     assert [u.metadata["expert_idx"] for u in units] == [0, 1, 2]
 
 
+@pytest.mark.parametrize("mlp", [nn.Linear(4, 4), MagicMock(spec=QuantGatedMLP)])
+def test_iter_ptq_units_moe_skips_dense_layer(mlp):
+    stub = _StubModel(quant_target=["moe"])
+    block = nn.Module()
+    block.mlp = mlp
+    assert list(stub.iter_ptq_units(layer_idx=0, block=block)) == []
+
+
 def test_iter_ptq_units_raises_when_target_is_unsupported_and_block_lacks_mlp():
     stub = _StubModel(quant_target=["nonsense"])
     block = nn.Module()  # no mlp attribute
@@ -430,19 +439,6 @@ def test_build_block_for_forward_plain_branch(monkeypatch):
     assert result is block
 
 
-def test_iter_deploy_bindings_returns_empty_on_no_quant_linear():
-    stub = _StubModel()
-
-    def get_layer_weight_prefix(layer_idx):
-        return "p."
-
-    stub.get_layer_weight_prefix = get_layer_weight_prefix
-    block = nn.Module()
-    block.fc = nn.Linear(4, 4)
-    bindings = list(stub.iter_deploy_bindings(0, block))
-    assert not bindings
-
-
 def test_get_block_forward_kwargs_omits_none_values():
     stub = _StubModel(args=SimpleNamespace(device="cpu"))
     stub.position_ids = torch.tensor([[0, 1, 2]])
@@ -558,25 +554,6 @@ def test_load_selected_layer_ptq_params_full_missing_warns():
     results = stub.load_selected_layer_ptq_params(2, block=nn.Module())  # pylint: disable=assignment-from-no-return
     assert results[QUANT_TARGET_MLP]["loaded"] == []
     assert results[QUANT_TARGET_MLP]["missing"] == ["z"]
-
-
-def test_iter_deploy_bindings_yields_quant_linear_weights(monkeypatch):
-    stub = _StubModel()
-
-    def get_layer_weight_prefix(layer_idx):
-        return "model.layers.0."
-
-    stub.get_layer_weight_prefix = get_layer_weight_prefix
-
-    block = nn.Module()
-    block.q_linear = QuantLinear.__new__(QuantLinear)
-    block.q_linear._parameters = {}
-    block.q_linear._buffers = {}
-    block.q_linear._modules = {}
-
-    bindings = list(stub.iter_deploy_bindings(0, block))
-    assert len(bindings) == 1
-    assert bindings[0][0] == "model.layers.0.q_linear.weight"
 
 
 def test_iter_ptq_units_raises_for_moe_without_mlp():
@@ -786,10 +763,10 @@ def test_iter_deploy_bindings_yields_quant_linear_weight_paths():
     ql._buffers = {}
     ql._modules = {}
     block.q_proj = ql
-    bindings = list(stub.iter_deploy_bindings(0, block))
-    assert len(bindings) == 1
-    assert bindings[0][0] == "model.layers.0.q_proj.weight"
-    assert bindings[0][1] is ql
+    weight_nodes = list(stub.iter_deploy_bindings(0, block))
+    assert len(weight_nodes) == 1
+    assert weight_nodes[0].key == "model.layers.0.q_proj.weight"
+    assert weight_nodes[0].module is ql
 
 
 def test_iter_deploy_bindings_skips_non_quant_linear():
@@ -801,8 +778,8 @@ def test_iter_deploy_bindings_skips_non_quant_linear():
     stub.get_layer_weight_prefix = get_layer_weight_prefix
     block = nn.Module()
     block.linear = nn.Linear(4, 4)
-    bindings = list(stub.iter_deploy_bindings(0, block))
-    assert len(bindings) == 0
+    weight_nodes = list(stub.iter_deploy_bindings(0, block))
+    assert len(weight_nodes) == 0
 
 
 # ---- load_unit_inputs -----------------------------------------------------

@@ -13,7 +13,8 @@ AMCT LLM 的工作流通过 4 个 CLI 命令完成评估、校准数据提取、
 | `eval` | 评估 BF16 或量化模型的 PPL | 模型、bit 配置、可选 PTQ 参数 | 评估日志（含 PPL） |
 | `extract_ptq_data` | 提取 PTQ 校准所需的中间数据 | 模型、`quant_target`、`data_dir` | 校准数据目录（pkl 文件） |
 | `ptq` | 训练并保存 PTQ 量化参数 | 模型、校准数据、bit 配置、算法 | PTQ 参数目录（`layer_*.pt`） |
-| `deploy` | 导出部署所需的量化权重和配置 | 模型、`source_config`、`quant_layers_config` | 部署权重 + 索引 + 描述 + 验证报告 |
+| `deploy`（blockwise，默认） | 按 block 导出部署所需量化权重和缓存参数，可加载 PTQ 参数 | 模型、`quant_target`、`quant_dtype`、bit 配置、可选 PTQ 参数 | 分片权重（layer/rest）+ 索引 + `quant_model_description.json` + 原样 `config.json` |
+| `deploy`（tensorwise，`--granularity tensor`） | 按张量转换或反量化部署权重 | 模型、`source_config`、`quant_layers_config` | 分片权重 + 索引 + 量化描述（BF16 纯反量化不生成）+ 按需刷新的 `config.json` + `deployment_validation.json` |
 
 ### 调用方式
 
@@ -84,7 +85,7 @@ deploy（部署导出与验证）
 |---|---|---|---|---|
 | `--quant_target` | list | 空 | `mlp` / `moe` / `attn-linear` / `attn-cache` | 量化目标。`extract_ptq_data` 和 `ptq` 每次必须且只能指定一个；`deploy`（tensorwise）不使用此参数 |
 | `--quant_dtype` | str | 空 | `int` / `mxfp` / `hifp` / `fp` | 量化数据类型，选择量化/反量化实现。`int` 为整数量化（激活逐 token 动态、权重逐 channel）；`mxfp` 为 MX 块浮点（块大小 32）；`hifp` 为华为 HiFloat 浮点格式，PTQ 伪量化支持 HIFP8 / HIFP4（按位宽选择），tensorwise 部署当前仅支持 HIFP8/W8A8；`fp` 为块浮点（行块 128、列块 `--block_size_col`，块内共享 scale） |
-| `--bit_config` | str | 空 | YAML 路径 | 按角色描述位宽的配置文件（全局 `w_bits`/`a_bits` + 分组覆盖）。`eval` / `ptq` 设置位宽的**唯一 CLI 途径**；不传时全 16bit（相当于不量化）。`extract_ptq_data` 不消费位宽；`deploy` 的位宽由 `quant_layers_config` 决定。样例见 `amct_pytorch/configs/`，详见[配置参考](04_config.md) |
+| `--bit_config` | str | 空 | YAML 路径 | 按角色描述位宽的配置文件（全局 `w_bits`/`a_bits` + 分组覆盖）。`eval` / `ptq` 设置位宽的**唯一 CLI 途径**；不传时全 16bit（相当于不量化）。`extract_ptq_data` 不消费位宽；Blockwise 导出使用该 YAML，Tensorwise 直转量化从 `quant_layers_config` 读取位宽。样例见 `amct_pytorch/configs/`，详见[配置参考](04_config.md) |
 | `--block_size_col` | int | 128 | `1` / `128` | 块浮点（`quant_dtype=fp`）的列块大小，其余 dtype 忽略 |
 | `--scale_dtype` | str | `fp32` | `fp32` / `e8m0` | 块浮点（`quant_dtype=fp`）的 scale 数据类型，其余 dtype 忽略 |
 | `--is_per_tensor` | flag | False | — | 激活裁剪使用 per-tensor 统计 |
@@ -143,7 +144,7 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 |---|---|---|---|---|
 | `--deploy_platform` | str | None（解析为 `A3`） | `A3` / `ascend950` | 目标部署硬件。A3 仅支持 `int`；ascend950 支持 `int`、`mxfp` 和 `hifp`（hifp 仅 W8A8）。DeepSeek V4.1 必须显式指定 |
 | `--source_config` | str | None | JSON 路径 | 源 checkpoint 物理键、数值格式、辅助 scale 与 3-D 专家切片声明，**tensorwise deploy 必填**。标准 BF16 复用 `amct_pytorch/configs/deploy/common/source_standard_bf16.json`（或 `common/source_standard_bf16_packed_moe.json`），原生低精度源模型使用各自模型目录下的 `source_config.json`，详见[配置参考](04_config.md)与 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md) |
-| `--quant_layers_config` | str | None | JSON 路径 | tensorwise 部署的层选择与量化规则（module glob + 逐规则 dtype/位宽，或 BF16 纯反量化模式），**deploy 必填**。JSON 规则替代 `quant_target` 和 `bit_config`；dtype 由 JSON 决定，显式传 `--quant_dtype` 时应与规则一致。样例见 `amct_pytorch/configs/deploy/`，详见[配置参考](04_config.md) |
+| `--quant_layers_config` | str | None | JSON 路径 | tensorwise 部署的层选择与量化规则（module glob + 逐规则 dtype/位宽，或 BF16 纯反量化模式），**tensorwise 必填**。JSON 规则替代 `quant_target` 和 `bit_config`；dtype 由 JSON 决定，显式传 `--quant_dtype` 时应与规则一致。样例见 `amct_pytorch/configs/deploy/`，详见[配置参考](04_config.md) |
 
 ### tensorwise 支持的模型
 
@@ -158,7 +159,7 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 
 `inkling2_mini` 仅支持 `deploy --granularity tensor`，通过 `--source_config amct_pytorch/configs/deploy/inkling/inkling2_mini/source_config.json` 解析 NVFP4/MXFP8 交错专家权重（支持 MXFP 混精与整模 BF16 反量化）。
 
-其余注册名（`qwen3_moe`、`qwen3_next`、`deepseek_v3_2`、`glm5`、`longcat_lite`、`longcat_next`）当前不支持 CLI tensorwise deploy；其中部分模型仍可通过 Python workflow 的 blockwise 路径部署。
+其余注册名（`qwen3_moe`、`qwen3_next`、`deepseek_v3_2`、`glm5`、`longcat_lite`、`longcat_next`）当前不支持 CLI tensorwise deploy；这些模型可通过 CLI 默认的 blockwise deploy 路径导出，具体能力以各适配器支持范围为准。
 
 ## 4. 命令约束
 
@@ -169,9 +170,9 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 | `eval` | ✅（逐 block 评估，支持 `--dump`） | ✅（整模型加载评估 PPL） | ❌ |
 | `extract_ptq_data` | ✅（唯一支持） | ❌ | ❌ |
 | `ptq` | ✅（唯一支持） | ❌ | ❌ |
-| `deploy` | ❌ | ❌ | ✅（唯一支持，CLI 强制校验） |
+| `deploy` | ✅（默认） | ❌ | ✅ |
 
-- `deploy` 不支持 `block` 粒度，只支持 `tensor`；传 `block`（或不传，使用默认值）会报 `ValueError: Deployment requires --granularity tensor`。
+- `deploy --granularity block` 必须指定 `--quant_target` 和 `--quant_dtype`，可同时指定多个量化目标。
 - `eval` 的 `--dump` 仅在 `granularity=block` 下有效。
 
 ### `quant_target` 的必填与单目标限制
@@ -218,5 +219,4 @@ PTQ 参数按量化目标分目录存放，三组参数分别对应三个目标�
 
 ### 行为限制
 
-- CLI 的 `deploy` 仅支持 `granularity=tensor`，不支持 `block`。
 - 预留参数（`--min_lr` / `--wikitext_final_out`）保持兼容性存在但不生效。

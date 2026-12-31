@@ -61,6 +61,13 @@ from amct_pytorch.common.models.llm.deepseek.deepseek_v4.quant_module import (
 )
 
 
+_V4_OUTPUT_PROJECTIONS = {
+    "gate_proj": "w1",
+    "up_proj": "w3",
+    "down_proj": "w2",
+}
+
+
 class _NoMoveAlignDevicesHook(AlignDevicesHook):
     def init_hook(self, module):
         return module
@@ -75,6 +82,13 @@ class _NoMoveAlignDevicesHook(AlignDevicesHook):
 class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
     attn_norm_name = "attn_norm"
     ffn_norm_name = "ffn_norm"
+    packed_expert_runtime_root = "ffn.experts"
+    packed_expert_checkpoint_root = "ffn.experts"
+    packed_expert_output_to_source = {
+        "w1": "gate_up_proj",
+        "w3": "gate_up_proj",
+        "w2": "down_proj",
+    }
 
     def __init__(self, args):
         if not getattr(args, "trust_remote_code", False):
@@ -323,8 +337,15 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
         scale_inv_name = weight_name.replace('.weight', '.scale')
         return scale_prefix, scale_inv_name
 
-    def iter_deploy_bindings(self, layer_idx, block):
-        yield from super().iter_deploy_bindings(layer_idx, block)
+    def deploy_name(self, layer_idx, module_path):
+        if "ffn" not in module_path.split("."):
+            return super().deploy_name(layer_idx, module_path)
+        parent_path, separator, projection = module_path.rpartition(".")
+        output_projection = _V4_OUTPUT_PROJECTIONS.get(projection)
+        if not separator or output_projection is None:
+            return super().deploy_name(layer_idx, module_path)
+        parent_path = parent_path.replace("expert_modules.", "")
+        return f"{parent_path}.{output_projection}"
 
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         if "attn-linear" in self.quant_target or "attn-cache" in self.quant_target:
@@ -477,10 +498,3 @@ class DeepseekV4(DeepSeekTensorwiseDeployCommon, BaseModel):
             with safe_open(str(file_path), framework="pt", device="cpu") as f:
                 tensor = f.get_tensor(key)
             setattr(self.model, name, nn.Parameter(tensor.to(torch.float32)))
-
-    def _weight_map_cached(self):
-        wm = getattr(self, "_weight_map", None)
-        if wm is None:
-            wm = get_weight_mappings(self.model_path)
-            self._weight_map = wm
-        return wm

@@ -68,6 +68,8 @@ class LWC(QuantAlgorithmBase):
     targets=("activation",),
 )
 class LAC(QuantAlgorithmBase):
+    algo_name = "LAC"
+
     def __init__(self, args):
         super().__init__()
         self.args = args
@@ -128,6 +130,21 @@ class LAC(QuantAlgorithmBase):
 
     def forward(self, x):
         return self.apply_clip(x)
+
+    def export_deploy_params(self):
+        if self.is_observe:
+            raise RuntimeError("LAC is still observing")
+        if self.is_per_tensor and not (self.maxval.any() or self.minval.any()):
+            raise RuntimeError("LAC maxval/minval are not calibrated")
+        return {
+            "lac_clip_factor_min": self.clip_factor_min.detach().float().cpu().clone(),
+            "lac_clip_factor_max": self.clip_factor_max.detach().float().cpu().clone(),
+            "lac_maxval": self.maxval.detach().float().cpu().clone(),
+            "lac_minval": self.minval.detach().float().cpu().clone(),
+            "lac_is_per_tensor": torch.tensor(
+                int(self.is_per_tensor), dtype=torch.int8
+            ),
+        }
 
     @torch.no_grad()
     def calib_forward(self, x, *args, **kwargs):

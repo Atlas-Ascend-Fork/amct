@@ -180,9 +180,8 @@ class TestQwen3Mocked:
             return None
 
         model.load_selected_layer_ptq_params = load_selected_layer_ptq_params
-        tensors, routes = export_block_deploy(model, 0, [])
-        assert isinstance(tensors, dict)
-        assert isinstance(routes, dict)
+        result = export_block_deploy(model, 0)
+        assert isinstance(result.tensors, dict)
 
     def test_qwen3_init_cls_property(self, mock_hf_model):
         from transformers.models.qwen3.modeling_qwen3 import (
@@ -623,7 +622,7 @@ class TestQwen3MoeMocked:
         block.mlp.experts.expert_modules = nn.ModuleList([expert0, expert1])
         bindings = list(model.iter_deploy_bindings(0, block))
         assert len(bindings) == 1
-        assert bindings[0][0] == "model.layers.0.mlp.experts.1.gate_proj.weight"
+        assert bindings[0].key == "model.layers.0.mlp.experts.1.gate_proj.weight"
 
     def test_qwen3_moe_iter_deploy_bindings_normal(self, monkeypatch):
         from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeConfig
@@ -663,7 +662,7 @@ class TestQwen3MoeMocked:
         block.q_proj = ql
         bindings = list(model.iter_deploy_bindings(0, block))
         assert len(bindings) == 1
-        assert bindings[0][0] == "model.layers.0.q_proj.weight"
+        assert bindings[0].key == "model.layers.0.q_proj.weight"
 
     def test_qwen3_moe_iter_deploy_bindings_invalid_expert_name(self, monkeypatch):
         from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeConfig
@@ -706,7 +705,7 @@ class TestQwen3MoeMocked:
         expert0.extra = nn.Module()
         expert0.extra.proj = ql
         block.mlp.experts.expert_modules = nn.ModuleList([expert0])
-        with pytest.raises(ValueError, match="Unexpected Qwen3 MoE expert module name"):
+        with pytest.raises(ValueError, match="Unexpected packed expert module name"):
             list(model.iter_deploy_bindings(0, block))
 
     def test_qwen3_moe_skips_non_quant_linear(self, monkeypatch):
@@ -1263,7 +1262,9 @@ class TestQwen3NextMocked:
         model = Qwen3Next(args)
 
         def block(layer_idx):
-            return nn.Linear(4, 4)
+            decoder_layer = nn.Module()
+            decoder_layer.mlp = nn.Linear(4, 4)
+            return decoder_layer
 
         model.block = block
 
@@ -1271,8 +1272,8 @@ class TestQwen3NextMocked:
             return None
 
         model.load_selected_layer_ptq_params = load_selected_layer_ptq_params
-        tensors, routes = export_block_deploy(model, 0, [])
-        assert isinstance(tensors, dict)
+        result = export_block_deploy(model, 0)
+        assert isinstance(result.tensors, dict)
 
     def test_qwen3_next_get_layer_weight_prefix(self, monkeypatch):
         from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextConfig
@@ -1633,7 +1634,7 @@ class TestQwen3NextMocked:
         block.mlp.experts.expert_modules = nn.ModuleList([expert0, expert1])
         bindings = list(model.iter_deploy_bindings(0, block))
         assert len(bindings) == 1
-        assert bindings[0][0] == "model.layers.0.mlp.experts.1.up_proj.weight"
+        assert bindings[0].key == "model.layers.0.mlp.experts.1.up_proj.weight"
 
     def test_qwen3_next_iter_deploy_bindings_normal(self, monkeypatch):
         from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextConfig
@@ -1669,7 +1670,7 @@ class TestQwen3NextMocked:
         block.q_proj = ql
         bindings = list(model.iter_deploy_bindings(0, block))
         assert len(bindings) == 1
-        assert bindings[0][0] == "model.layers.0.q_proj.weight"
+        assert bindings[0].key == "model.layers.0.q_proj.weight"
 
     def test_qwen3_next_iter_deploy_bindings_invalid_expert_name(self, monkeypatch):
         from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextConfig
@@ -1708,9 +1709,7 @@ class TestQwen3NextMocked:
         expert0.extra = nn.Module()
         expert0.extra.proj = ql
         block.mlp.experts.expert_modules = nn.ModuleList([expert0])
-        with pytest.raises(
-            ValueError, match="Unexpected Qwen3-Next expert module name"
-        ):
+        with pytest.raises(ValueError, match="Unexpected packed expert module name"):
             list(model.iter_deploy_bindings(0, block))
 
     def test_qwen3_next_skips_non_quant_linear(self, monkeypatch):

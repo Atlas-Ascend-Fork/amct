@@ -11,8 +11,8 @@
 | 评估 | 评估日志（含 PPL） | `eval` | 用户读取 PPL 对比 |
 | 评估（断点） | `{output_dir}/temp/eval/*.pt` | `eval --dump` | `eval --dump` 续跑（仅自身） |
 | PTQ 数据 | 校准数据目录（pkl 文件） | `extract_ptq_data` | `ptq` |
-| PTQ 参数 | `{output_dir}/ptq_params/**/layer_*.pt` | `ptq` | `eval --eval_mode quant`（加载参数对比） |
-| 部署 | 权重分片 + 索引 + 描述 + 验证报告 | `deploy` | 下游推理框架 |
+| PTQ 参数 | `{output_dir}/ptq_params/**/layer_*.pt` | `ptq` | `eval --eval_mode quant`（加载参数对比）、`deploy --granularity block`|
+| 部署 | 权重分片 + 索引 + 量化描述（tensorwise 另含验证报告） | `deploy` | 下游推理框架 |
 | 运行日志 | `{output_dir}/logs/*.log` | 全部命令 | 排障 |
 
 各命令的日志文件名（`{output_dir}/logs/` 下）：
@@ -95,7 +95,7 @@ input_quant.algorithms.lac:
 - 内容因算法而异：GPTQ 存 `{"H": hessian, "nsamples": int}`；AutoClip 存 `clip_factor_min/max` + `maxval/minval`；无 `export_ptq_params` 的模块收集全部可训练参数。
 - **weight scale / offset 不在 PTQ 参数文件里**——PTQ 参数是算法的可学习参数与统计量；部署侧的 scale 由量化器在导出时现场计算。
 
-读取方：`eval --eval_mode quant` 和 blockwise 程序化部署（`--attn_linear_param_dir` / `--attn_cache_param_dir` / `--moe_mlp_param_dir` 指向对应 `{model_name}/{quant_target}/` 目录）。未提供参数目录的层回退直接量化。
+读取方：`eval --eval_mode quant` 和 blockwise 部署（`--attn_linear_param_dir` / `--attn_cache_param_dir` / `--moe_mlp_param_dir` 指向对应 `{model_name}/{quant_target}/` 目录）。未提供参数目录的层回退直接量化。
 
 ## 3. 部署产物
 
@@ -129,24 +129,27 @@ deploy-out/
 
 `quant_model_description.json` 的结构：量化导出使用全局字段（`version` / `model_quant_type` / `metadata` / `group_size`；int 方案另有 `is_rot_used`，mxfp / hifp 方案为 `optional`）和逐张量条目（权重名 → `W8A8_DYNAMIC` / `W8A8_MXFP8` / `W4A8_MXFP` / `W8A8_HIFP8` / `FLOAT`）。BF16 纯反量化不生成该文件。
 
-`config.json`：qwen3_5 / qwen3_6 等 Qwen 路径不改写（源文件复制）；DeepSeek V4 / V4.1、GLM-5.3、Kimi-K3 的 tensorwise 路径会移除源文件中的 `quantization_config`（GLM/Kimi 同时移除 `text_config.quantization_config`，如有），不写入新的量化元数据。blockwise 路径（程序化）会写 compressed-tensors 风格的 `quantization_config`（`config_groups` / `format` / `quant_method` / `ignore` 等）。
+`config.json`：qwen3_5 / qwen3_6 等 Qwen 路径不改写（源文件复制）；DeepSeek V4 / V4.1、GLM-5.3、Kimi-K3 的 tensorwise 路径会移除源文件中的 `quantization_config`（GLM/Kimi 同时移除 `text_config.quantization_config`，如有），不写入新的量化元数据。blockwise 路径原样复制 `config.json`，不写入 `quantization_config`。
 
-### blockwise（仅 Python workflow 类可达，CLI 不可达）
+### Blockwise
 
-CLI 当前强制 tensorwise；通过 `LlmDeployWorkflow` 程序化调用时产物为：
+逐层导出后的目录示例：
 
 ```text
 deploy-block/
 ├── layer_000.safetensors          # 每个 block 一份量化权重分片
 ├── layer_001.safetensors           #   （文件名层数部分宽度 = max(3, 层数位数)，
 ├── …                              #    62 层模型 → layer_000 … layer_061）
-├── rest_00000.safetensors         # 未量化权重合并分片，单分片上限 8GB
+├── rest_00000.safetensors         # 其余源权重，按 8 GiB 分片
 ├── model.safetensors.index.json    # 索引刷新
-├── config.json                    # 含 quantization_config（compressed-tensors 风格）
+├── config.json                    # 原样复制
+├── quant_model_description.json   # 逐张量量化类型
 └── （支持文件复制）
 ```
 
-blockwise 不生成 `quant_model_description.json` / `deployment_validation.json`。
+Blockwise 的 `quant_model_description.json` 只包含顶层 `model_quant_type`、`group_size` 和逐张量条目，不含 tensorwise 的 `version` / `metadata` / `is_rot_used` / `optional`。逐张量条目覆盖实际写出的 tensor，未量化或 16-bit 权重标为 `FLOAT`；`model_quant_type` 按导出顺序取第一个非 `FLOAT` 的 `.weight` 类型，没有则为 `FLOAT`；存在 HIFP4 类型时 `group_size` 为 64，否则存在 MXFP 类型时为 32，否则为 0。
+
+Blockwise 不生成 `deployment_validation.json`。请核对索引中的分片和张量，并在目标环境中验证模型能否加载。
 
 ## 4. 完整性检查
 
@@ -213,7 +216,7 @@ BF16 纯反量化也会生成 `deployment_validation.json`，但不生成 `quant
 | AMCT Git 提交 | 获取并记录当前使用 commit 的 hash |
 | 模型支持 | 支持 PPL/PTQ 的注册名；完整列表见[CLI 参考](02_cli.md)第 2 节 |
 | 量化配置 | bit_config 位宽组合（w/a ∈ 4/8/16，如 W8A8 / W4A8 / W4A4）× `quant_dtype`（int / mxfp / hifp / fp）× 量化算法（`--algos`，取值见[CLI 参考](02_cli.md)第 3 节） |
-| 部署格式 | 不直接部署——CLI tensorwise `deploy` 不消费 PTQ 参数；blockwise 程序化部署会加载可用的 PTQ 参数后导出 |
+| 部署格式 | Blockwise 部署会加载可用的 PTQ 参数后导出；Tensorwise 部署不消费 PTQ 参数 |
 | 目标硬件 | Ascend NPU（校准与训练在 NPU 上执行，参数本身无平台绑定） |
 | 下游推理框架 | 不直接对接——经 `deploy` 转换后由推理框架加载 |
 

@@ -16,13 +16,7 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-"""Tests for deploy_export pure-config functions.
-
-`get_quant_ignore_linear_names` and `export_block_deploy` exercise QuantLinear
-and the full pipeline; they are deferred to the tiny-config integration batch.
-"""
-
-import importlib
+"""Tests for deploy_export per-block node export functions."""
 
 import pytest
 import torch
@@ -30,164 +24,84 @@ import torch.nn as nn
 
 from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
     export_block_deploy,
-    generate_quant_config,
-    generate_quant_group,
-    get_quant_ignore_linear_names,
 )
-from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
-CONFIG_GROUPS_KEY = 'config_groups'
-GROUP_0 = 'group_0'
-GROUP_1 = 'group_1'
-
-# ---- generate_quant_group ------------------------------------------------
-
-INPUT_ACTIVATIONS = 'input_activations'
 INT = 'int'
-KV_CACHE_SCHEME = 'kv_cache_scheme'
-NUM_BITS = 'num_bits'
 P_KEY_WEIGHT = 'p.key.weight'
 
-WEIGHTS = 'weights'
 
+def _make_node_pipeline():
+    from types import SimpleNamespace
 
-def test_generate_quant_group_default_int():
-    group = generate_quant_group()
-    assert group[INPUT_ACTIVATIONS][NUM_BITS] == 8
-    assert group[INPUT_ACTIVATIONS]["strategy"] == "group"
-    assert group[INPUT_ACTIVATIONS]["dynamic"] is True
-    assert group[WEIGHTS][NUM_BITS] == 8
-    assert group[WEIGHTS]["strategy"] == "group"
-    assert group[WEIGHTS]["dynamic"] is False
-    assert group["activation_use_clip"] is False
-    assert group["output_activations"] is None
-    assert group[INPUT_ACTIVATIONS]["type"] == "float"
+    from amct_pytorch.algorithms.quant import register_algorithms
+    from amct_pytorch.common.models.llm.common.deploy_contracts import DeployNode
+    from amct_pytorch.quantization.dtypes import register_dtype
+    from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
-
-def test_generate_quant_group_custom_bits_and_qtype():
-    group = generate_quant_group(
-        a_bits=4, w_bits=4, qtype=INT, activation_use_clip=True
+    register_algorithms()
+    register_dtype()
+    args = SimpleNamespace(
+        w_bits=8,
+        a_bits=8,
+        quant_dtype=INT,
+        algos=[],
+        block_size_col=128,
+        scale_dtype="fp32",
+        is_per_tensor=True,
+        quant_target=["attn-linear"],
+        k_size=4,
+        w_size=(4, 4),
+        device="cpu",
     )
-    assert group[INPUT_ACTIVATIONS][NUM_BITS] == 4
-    assert group[WEIGHTS][NUM_BITS] == 4
-    assert group[INPUT_ACTIVATIONS]["type"] == INT
-    assert group[WEIGHTS]["type"] == INT
-    assert group["activation_use_clip"] is True
-
-
-# ---- generate_quant_config -----------------------------------------------
-
-
-def test_generate_quant_config_int_path_only_has_group_0():
-    cfg = generate_quant_config(cache_scheme={}, ignores=["lm_head"])
-    assert cfg["format"] == "int-quantized"
-    assert cfg["ignore"] == ["lm_head"]
-    assert cfg["quantization_status"] == "compressed"
-    assert cfg["quant_method"] == "compressed-tensors"
-    assert set(cfg[CONFIG_GROUPS_KEY]) == {GROUP_0, GROUP_1}
-    assert cfg[CONFIG_GROUPS_KEY][GROUP_0]["targets"] == ["Linear"]
-    # int path: no weight_block_size key emitted.
-    assert "weight_block_size" not in cfg
-
-
-def test_generate_quant_config_mx_w8_adds_moegmm_group():
-    cfg = generate_quant_config(cache_scheme={}, ignores=[], is_mx=True)
-    assert cfg["format"] == "float-quantized"
-    assert set(cfg[CONFIG_GROUPS_KEY]) == {GROUP_0, GROUP_1}
-    assert cfg[CONFIG_GROUPS_KEY][GROUP_1]["targets"] == ["MoEGMM"]
-    assert cfg[CONFIG_GROUPS_KEY][GROUP_1][WEIGHTS][NUM_BITS] == 8
-    assert cfg["weight_block_size"] == [1, 32]
-
-
-def test_generate_quant_config_moegmm_w4a8_via_bits_scheme():
-    scheme = [
-        {"targets": ["Linear"], "w_bits": 8, "a_bits": 8},
-        {"targets": ["MoEGMM"], "w_bits": 8, "a_bits": 8},
-    ]
-    cfg = generate_quant_config(
-        cache_scheme={}, ignores=[], is_mx=True, bits_scheme=scheme
+    linear = QuantLinear(args, nn.Linear(4, 4), w_bits=8, a_bits=8, name="q_proj")
+    node = DeployNode(
+        key=P_KEY_WEIGHT,
+        module=linear,
+        quant_dtype=INT,
+        source_checkpoint_name=P_KEY_WEIGHT,
     )
-    assert cfg[CONFIG_GROUPS_KEY][GROUP_1][WEIGHTS][NUM_BITS] == 8
-    assert cfg[CONFIG_GROUPS_KEY][GROUP_1][INPUT_ACTIVATIONS][NUM_BITS] == 8
-
-
-def test_generate_quant_config_merges_cache_scheme_into_top_level():
-    cache = {KV_CACHE_SCHEME: {"strategy": "channel", NUM_BITS: 8}}
-    cfg = generate_quant_config(cache_scheme=cache, ignores=[])
-    assert cfg[KV_CACHE_SCHEME] == cache[KV_CACHE_SCHEME]
-
-
-def test_generate_quant_config_has_global_compression_ratio_one():
-    cfg = generate_quant_config(cache_scheme={}, ignores=[])
-    assert cfg["global_compression_ratio"] == 1
-
-
-def test_get_quant_ignore_linear_names_finds_plain_linear():
-    block = nn.Sequential(nn.Linear(4, 4))
-    names = get_quant_ignore_linear_names(block, "prefix.")
-    assert names == ["prefix.0"]
-
-
-def test_get_quant_ignore_linear_names_no_quant_linear_all_plain():
-    block = nn.Module()
-    block.a = nn.Linear(4, 4)
-    block.b = nn.Linear(8, 8)
-    names = get_quant_ignore_linear_names(block, "")
-    assert sorted(names) == ["a", "b"]
-
-
-def test_get_quant_ignore_linear_names_skips_quant_linear_prefix():
-    class _NestedQL(QuantLinear):
-        def __init__(self):
-            from types import SimpleNamespace
-
-            from amct_pytorch.quantization.dtypes import register_dtype
-
-            register_dtype()
-            args = SimpleNamespace(w_bits=4, quant_dtype=INT, algos=[])
-            super().__init__(args, nn.Linear(4, 4), a_bits=16)
-            self.nested_fc = nn.Linear(4, 4)
-
-    block = nn.Module()
-    block.q_proj = _NestedQL()
-    names = get_quant_ignore_linear_names(block, "")
-    assert len(names) == 0
-
-
-def test_export_block_deploy_basic():
-    class FakeQuantLinear:
-        def export_deploy(self):
-            return {"qweight": "qw_val", "weight_scale": "ws_val"}
-
-    fql = FakeQuantLinear()
-    pipeline = importlib.import_module("types").SimpleNamespace(
-        args=importlib.import_module("types").SimpleNamespace(device="cpu"),
+    return SimpleNamespace(
+        args=args,
+        quant_target=[],
         build_quant_block=lambda idx: nn.Linear(4, 4),
-        load_selected_layer_ptq_params=lambda idx, block, strict: None,
+        iter_deploy_bindings=lambda idx, block: [node],
+        iter_ptq_units=lambda idx, block, for_load=False: iter(()),
+        load_selected_layer_ptq_params=lambda idx, block, strict: {},
         get_layer_weight_prefix=lambda idx: "p.",
-        iter_deploy_bindings=lambda idx, block: [(P_KEY_WEIGHT, fql)],
     )
-    deploy_tensors, tensor_routes = export_block_deploy(pipeline, 0, [])
-    assert deploy_tensors[P_KEY_WEIGHT] == "qw_val"
-    assert deploy_tensors["p.key.weight_scale"] == "ws_val"
-    assert tensor_routes["p.key.weight_scale"] == P_KEY_WEIGHT
 
 
-def test_export_block_deploy_skips_none_extra_tensor():
-    class FakeQuantLinear:
-        def export_deploy(self):
-            return {"qweight": "qw", "extra": None}
+def test_export_block_deploy_uses_node_pipeline(monkeypatch):
+    pipeline = _make_node_pipeline()
+    node = pipeline.iter_deploy_bindings(0, None)[0]
+    result = export_block_deploy(pipeline, 0)
 
-    fql = FakeQuantLinear()
-    pipeline = importlib.import_module("types").SimpleNamespace(
-        args=importlib.import_module("types").SimpleNamespace(device="cpu"),
-        build_quant_block=lambda idx: nn.Linear(4, 4),
-        load_selected_layer_ptq_params=lambda idx, block, strict: None,
-        get_layer_weight_prefix=lambda idx: "",
-        iter_deploy_bindings=lambda idx, block: [("k.weight", fql)],
+    assert set(result.tensors) == {
+        P_KEY_WEIGHT,
+        "p.key.weight_scale",
+        "p.key.weight_offset",
+    }
+    assert result.tensor_name_to_quant_type_map[P_KEY_WEIGHT] == "W8A8_DYNAMIC"
+
+    empty_pipeline = _make_node_pipeline()
+    empty_pipeline.iter_deploy_bindings = lambda idx, block: []
+    empty = export_block_deploy(empty_pipeline, 0)
+    assert empty.tensors == {}
+    assert empty.tensor_name_to_quant_type_map == {}
+
+    events = []
+    pipeline.iter_deploy_bindings = lambda idx, block: (
+        events.append("bindings") or [node]
     )
-    deploy_tensors, _ = export_block_deploy(pipeline, 0, [])
-    assert "k.extra" not in deploy_tensors
+    pipeline.load_selected_layer_ptq_params = lambda *args, **kwargs: events.append(
+        "load"
+    )
+    monkeypatch.setattr(
+        "amct_pytorch.common.models.llm.common.deployment.deploy_export.export_layer",
+        lambda nodes: events.append("export") if nodes[0] is node else None,
+    )
+    export_block_deploy(pipeline, 0)
+    assert events == ["bindings", "load", "export"]
 
 
 # ---- convert_state_dict (new in diff) ------------------------------------

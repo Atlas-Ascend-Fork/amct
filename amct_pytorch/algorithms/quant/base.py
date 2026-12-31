@@ -21,6 +21,9 @@ import torch.nn as nn
 
 
 class QuantAlgorithmBase(nn.Module, ABC):
+    # Algorithm name token, e.g. "LET" / "FLATQUANT" / "LHT" / "LAC".
+    algo_name = None
+
     def __init__(self):
         super().__init__()
         self.is_observe = False
@@ -34,6 +37,12 @@ class QuantAlgorithmBase(nn.Module, ABC):
 
     def trainable_params(self):
         return list(self.parameters())
+
+    def export_deploy_params(self):
+        """Export structure/activation parameters for blockwise deploy."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement export_deploy_params()"
+        )
 
     def export_ptq_params(self):
         return {name: param.detach().cpu() for name, param in self.named_parameters()}

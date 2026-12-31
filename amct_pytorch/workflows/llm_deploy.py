@@ -43,6 +43,7 @@ from amct_pytorch.common.models.llm.common.deployment.deploy_export import (
     export_block_deploy,
     generate_quant_config,
     generate_tensor_quant_config,
+    make_blockwise_description,
     make_description_from_plan,
     quant_payload,
 )
@@ -145,26 +146,11 @@ class LlmDeployWorkflow:
         register_dtype()
         register_algorithms()
 
-    @staticmethod
-    def _collect_replaced_original_weights(
-        layer_tensors: dict[str, object],
-        tensor_routes: dict[str, str],
-        original_weight_map: dict[str, str],
-    ):
-        replaced = set()
-        for weight_name in layer_tensors:
-            base_weight_name = tensor_routes.get(weight_name, weight_name)
-            if base_weight_name in original_weight_map:
-                replaced.add(base_weight_name)
-        return replaced
-
     def run(self):
         if not getattr(self.args, "_deploy_args_prepared", False):
             prepare_deploy_args(self.args)
-        if self.granularity == "tensor":
-            # Output safety is independent of the model adapter and must be
-            # checked before setup can create the destination directory.
-            self._validate_deploy_output()
+        # Output safety is independent of the model adapter and must run before setup creates the destination.
+        self._validate_deploy_output()
         sink_id = self.setup()
         try:
             if self.granularity == "block":
@@ -178,25 +164,21 @@ class LlmDeployWorkflow:
             logger.remove(sink_id)
 
     def setup(self):
-        if self.granularity != "tensor":
-            os.makedirs(self.output_dir, exist_ok=True)
-            ensure_log_dir(self.args)
         self._register_components()
         self.pipeline = self._build_pipeline()
         # Model adapters may normalize deploy arguments during construction
         # (for example, infer quant_dtype from the tensor selection JSON).
-        # Refresh workflow state before tensor planning and conversion.
+        # Refresh workflow state before validation and planning.
         self.quant_dtype = getattr(self.args, "quant_dtype", None) or ""
         self.is_mx = self.quant_dtype.startswith("mx")
         self.is_int = self.quant_dtype.startswith("int")
         self.is_hif = self.quant_dtype.startswith("hif")
+        # Validate source after adapter normalization and before creating output artifacts.
+        self._validate_deploy_source()
         if self.granularity == "tensor":
-            # Keep invalid sources from creating output artifacts, while still
-            # validating them after adapter-specific argument normalization.
-            self._validate_deploy_source()
             self._prepare_tensor_deploy_plan()
-            os.makedirs(self.output_dir, exist_ok=True)
-            ensure_log_dir(self.args)
+        os.makedirs(self.output_dir, exist_ok=True)
+        ensure_log_dir(self.args)
         sink_id, _ = setup_run_logging(self.args, "deploy")
         return sink_id
 
@@ -419,40 +401,50 @@ class LlmDeployWorkflow:
 
     def _run_blockwise(self):
         self._copy_support_files()
-        quant_ignore_layers = []
-        linear_bits = {}
         original_index = self._load_weight_index()
         original_weight_map = dict(original_index.get("weight_map", {}))
         updated_weight_map = {}
-        replaced_original_weights = set()
+        replaced_source_tensor_names = set()
+        tensor_name_to_quant_type_map = {}
         for layer_idx in tqdm(
             range(self.pipeline.num_layers), desc="Block Processing..."
         ):
-            layer_tensors, tensor_routes = export_block_deploy(
-                self.pipeline,
-                layer_idx,
-                quant_ignore_layers,
-                linear_bits=linear_bits,
+            layer_deploy_result = export_block_deploy(self.pipeline, layer_idx)
+
+            tensor_name_to_quant_type_map.update(
+                layer_deploy_result.tensor_name_to_quant_type_map
             )
-            if not layer_tensors:
-                continue
-            updated_weight_map.update(self._write_block_file(layer_idx, layer_tensors))
-            replaced_original_weights.update(
-                self._collect_replaced_original_weights(
-                    layer_tensors,
-                    tensor_routes,
-                    original_weight_map,
+            replaced_source_tensor_names.update(
+                layer_deploy_result.replaced_source_tensor_names
+            )
+            if layer_deploy_result.tensors:
+                updated_weight_map.update(
+                    self._write_block_file(layer_idx, layer_deploy_result.tensors)
                 )
-            )
 
         updated_weight_map.update(
             self._write_remaining_original_weights(
-                original_weight_map,
-                replaced_original_weights,
+                original_weight_map, replaced_source_tensor_names
             )
         )
+
+        unwritten_tensor_names = set(tensor_name_to_quant_type_map) - set(
+            updated_weight_map
+        )
+        if unwritten_tensor_names:
+            raise RuntimeError(
+                "description references tensors that were not written: "
+                f"{sorted(unwritten_tensor_names)[:10]}"
+            )
+
+        quant_description = make_blockwise_description(
+            set(updated_weight_map), tensor_name_to_quant_type_map
+        )
+        self._write_json_file(
+            Path(self.output_dir) / "quant_model_description.json",
+            quant_description,
+        )
         index_path = self._refresh_weight_index(original_index, updated_weight_map)
-        self._refresh_config(quant_ignore_layers, linear_bits=linear_bits)
         logger.info("Exported deploy model to {}", self.output_dir)
         logger.info("Refreshed weight index at {}", index_path)
         return {

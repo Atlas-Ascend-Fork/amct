@@ -333,12 +333,13 @@ class QuantV4Attention(nn.Module):
                 structure=self.out_transform,
                 activation=self.wo_b_afq,
             )
-            from amct_pytorch.quantization.modules.quant_base import WeightQuantizer
-
-            self.wo_a = module.wo_a
-            self.quant_args.w_size = module.wo_a.weight.data.shape
-            self.wo_a_name = "wo_a"
-            self.wo_a_weight_quantizer = WeightQuantizer(self.quant_args, w_bits=wo_a.w)
+            self.wo_a = QuantLinear(
+                quant_args,
+                module.wo_a,
+                w_bits=wo_a.w,
+                a_bits=16,
+                name="wo_a",
+            )
         else:
             self.inp_afq = nn.Identity()
             self.wq_b_afq = nn.Identity()
@@ -348,7 +349,6 @@ class QuantV4Attention(nn.Module):
             self.wkv = module.wkv
             self.wo_b = module.wo_b
             self.wo_a = module.wo_a
-            self.wo_a_weight_quantizer = None
 
         self.qk_matmul = QuantizedMatmul(
             quant_args,
@@ -364,8 +364,6 @@ class QuantV4Attention(nn.Module):
             right_dim=self.head_dim,
             transpose_right=False,
         )
-        self.q_cache_quantizer = nn.Identity()
-        self.k_cache_quantizer = nn.Identity()
 
         if self.compress_ratio:
             self.compressor = QuantV4Compressor(quant_args, module.compressor)
@@ -467,10 +465,12 @@ class QuantV4Attention(nn.Module):
         """Replicate the upstream einsum over wo_a's weight, with optional
         weight quant. ``o`` is shaped ``[b, s, g, d_in]`` where d_in = head_dim
         per group."""
-        weight = self.wo_a.weight  # [g*r, d_in]
-        if self.wo_a_weight_quantizer is not None:
-            self.wo_a_weight_quantizer.observe_input(o.flatten(0, 2), weight)
-            weight = self.wo_a_weight_quantizer(weight)
+        if isinstance(self.wo_a, QuantLinear):
+            weight = self.wo_a.linear.weight  # [g*r, d_in]
+            self.wo_a.weight_quantizer.observe_input(o.flatten(0, 2), weight)
+            weight = self.wo_a.weight_quantizer(weight)
+        else:
+            weight = self.wo_a.weight  # [g*r, d_in]
         weight = weight.view(self.n_local_groups, self.o_lora_rank, -1)  # [g, r, d_in]
         return torch.einsum("bsgd,grd->bsgr", o, weight)
 

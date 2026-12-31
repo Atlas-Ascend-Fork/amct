@@ -268,7 +268,7 @@ BF16 eval
 - PTQ 参数目录；
 - 相关序列长度、设备和输入条件。
 
-blockwise `deploy` 根据实际导出绑定读取量化模块和 PTQ 参数。AutoRound 已提供权重导出钩子，GPTQ 当前缺少该钩子；结构变换和激活裁剪是否完整体现在部署产物及下游执行中，还需逐模型检查。不能只因权重文件生成成功就认为运行时已经执行了相同算法。
+blockwise `deploy` 根据 adapter 声明的导出节点确定导出的量化模块，并读取 PTQ 参数；structure / activation 参数通过 `export_deploy_params()` 导出，structure 变换在导出时折叠进权重。AutoRound 已提供权重导出钩子，GPTQ 当前缺少该钩子。不能只因权重文件生成成功就认为运行时已经执行了相同算法。
 
 tensorwise 部署直接处理 checkpoint 权重，不会自动消费这些 PTQ 算法和参数；当前通用 Ascend tensorwise 路径还会拒绝非空 `algos` 或 PTQ 参数目录。部署能力应以对应适配器和最小加载验证为准。
 

@@ -30,7 +30,11 @@ from amct_pytorch.common.models.llm.deepseek.deepseek_v4.quant_module import (
 from amct_pytorch.common.optimization.blockwise_solver import BlockwiseSolver
 from amct_pytorch.quantization.bit_policy import BitPolicy
 from amct_pytorch.quantization.dtypes import register_dtype
-from amct_pytorch.quantization.modules.quant_base import ActivationQuantizer
+from amct_pytorch.quantization.modules.quant_base import (
+    ActivationQuantizer,
+    WeightQuantizer,
+)
+from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.quantization.modules.quant_matmul import QuantizedMatmul
 
 
@@ -203,8 +207,6 @@ def test_quant_v4_attention_attn_cache_uses_quantized_matmul_path():
 
     assert isinstance(qattn.qk_matmul, QuantizedMatmul)
     assert isinstance(qattn.pv_matmul, QuantizedMatmul)
-    assert isinstance(qattn.q_cache_quantizer, nn.Identity)
-    assert isinstance(qattn.k_cache_quantizer, nn.Identity)
 
     qattn.qk_matmul = _RecordingMatmul()
     qattn.pv_matmul = _RecordingMatmul(transpose_right=False)
@@ -337,3 +339,16 @@ def test_quant_v4_indexer_attn_linear_binds_and_runs_activation_quantizers():
             handle.remove()
 
     assert not torch.allclose(wq_outputs[0], wq_outputs[2])
+
+
+def test_quant_v4_attention_wraps_wo_a_in_quant_linear():
+    args = _quant_args(algos=["gptq"])
+    qattn = QuantV4Attention(args, _FakeV4Attention())
+
+    assert isinstance(qattn.wo_a, QuantLinear)
+    assert isinstance(qattn.wo_a.weight_quantizer, WeightQuantizer)
+    assert qattn.wo_a.deploy_a_bits() == 16
+    assert qattn.wo_a.algo_names() == ()
+    o = torch.randn(1, 2, qattn.n_local_groups, qattn.head_dim)
+    out = qattn._wo_a_apply(o)
+    assert out.shape == (1, 2, qattn.n_local_groups, qattn.o_lora_rank)

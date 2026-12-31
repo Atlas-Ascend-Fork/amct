@@ -22,7 +22,7 @@ Deploy 导出部署权重
 下游运行时加载并评测
 ```
 
-Deploy 命令使用模型 checkpoint、模型名称、源布局配置（`--source_config`）、模块选择 JSON（`--quant_layers_config`）和部署平台生成部署目录。Blockwise 工作流的 PTQ 参数及入口限制见第 2 节。模型精度在导出后使用 EvalScope `math_500` 单独评测。
+Deploy 默认使用 Blockwise 逐层导出，PTQ 参数及命令见第 2 节；Tensorwise 使用 `--granularity tensor`、源布局配置（`--source_config`）和模块选择 JSON（`--quant_layers_config`），详见第 3 节。模型精度在导出后使用 EvalScope `math_500` 单独评测。
 
 > 深入了解声明式源权重解析与通用格式转换引擎原理，可参阅 [AMCT 通用权重格式转换与 Tensorwise 部署总览](../../../../examples/weight_conversion/generic_weight_conversion_and_tensorwise_deploy.md)、[`source_config.json` 与 `ConfigSourceLayout` 编写指南](../../../../examples/weight_conversion/source_config_guide.md) 与 [格式转换路径说明](../../../../examples/weight_conversion/format_conversion_paths.md)。
 
@@ -40,7 +40,7 @@ python3 -m amct_pytorch.deploy \
   --output_dir /data/qwen3_6-a3-w8a8
 ```
 
-常用参数如下：
+Tensorwise 常用参数如下：
 
 | 参数 | 说明 |
 |---|---|
@@ -70,7 +70,21 @@ python3 -m amct_pytorch.deploy \
 
 Blockwise 按 Transformer block 逐层处理模型，适合回载 PTQ 参数后导出量化权重的场景。其工作流粒度为 `--granularity block`；这里的 block 指模型层的处理单位，与量化数据格式中的分组大小不同。
 
-> **入口限制**：当前 Deploy 命令入口仅接受 tensor 粒度，直接传入 block 会在参数检查阶段报错。以下介绍 Blockwise 工作流的配置和处理流程；命令行导出请使用第 3 节的 Tensorwise 路径。
+以下命令沿用 [Qwen3 PTQ 示例](../../AMCT_Pytorch_LLM.md#ptq)的位宽配置和算法。请将模型和 PTQ 参数路径替换为实际目录。
+
+```bash
+python -m amct_pytorch.deploy \
+  --trust_remote_code \
+  --model /path/to/model \
+  --model_name qwen3 \
+  --granularity block \
+  --quant_target mlp \
+  --quant_dtype int \
+  --bit_config amct_pytorch/configs/example_w4a8.yaml \
+  --algos lwc lac \
+  --moe_mlp_param_dir ./outputs/qwen3_ptq/ptq_params/qwen3/mlp \
+  --output_dir ./outputs/qwen3_deploy
+```
 
 ### 2.1 配置说明
 
@@ -82,18 +96,21 @@ Blockwise 按 Transformer block 逐层处理模型，适合回载 PTQ 参数后�
 | `--quant_target` | 必须指定量化目标，可选 `mlp`、`moe`、`attn-linear`、`attn-cache`；实际可用目标由模型适配范围决定。 |
 | `--quant_dtype` | 必须指定量化数据类型，例如 `int`、`mxfp`、`hifp`；导出能力需与模型和目标运行时匹配。 |
 | `--bit_config` | YAML 位宽配置，与量化评估或 PTQ 使用的配置保持一致。未配置低 bit 位宽的部分默认保持高精度。 |
+| `--algos` | 与 PTQ 使用的算法保持一致，例如 `lwc lac`。 |
 | `--moe_mlp_param_dir` | `mlp` 或 `moe` 对应的 PTQ 参数目录。 |
 | `--attn_linear_param_dir` | `attn-linear` 对应的 PTQ 参数目录。 |
 | `--attn_cache_param_dir` | `attn-cache` 对应的 PTQ 参数目录。 |
 
 Blockwise 使用量化目标和位宽配置组织导出。PTQ 参数目录应与源模型、量化目标、数据类型和位宽一致；未提供目录或缺少对应参数文件的部分使用直接量化配置。需要导出 PTQ 优化结果时，应确认参数文件完整，避免遗漏优化参数。
 
+Blockwise 不使用 `--quant_layers_config`。传入时完全忽略：不校验路径是否存在、不告警、不清空。
+
 ### 2.2 处理流程
 
 1. **准备配置**：选定模型、量化目标、数据类型和位宽；完成 PTQ 时，同时准备对应的参数目录。
 2. **逐层处理**：加载每个 block 的源权重，构建量化模块，并回载可用的 PTQ 参数。导出阶段使用已有参数，不执行 PTQ 优化。
 3. **保存权重**：各 block 的导出数据写入 `layer_*.safetensors`；没有被替换的源权重写入 `rest_*.safetensors`。
-4. **完成目录**：更新 `model.safetensors.index.json` 和 `config.json`，复制 tokenizer 等支持文件，供目标运行时加载和评测。
+4. **完成目录**：更新 `model.safetensors.index.json`，生成 `quant_model_description.json`，原样复制 `config.json`、tokenizer 等支持文件，供目标运行时加载和评测。
 
 Blockwise 处理全部模型层，输出包含量化结果和其余模型权重。`deployment_validation.json` 的自动校验属于 Tensorwise 路径；Blockwise 产物仍需检查索引、分片和配置，并在目标运行时验证加载及精度。
 
@@ -212,6 +229,22 @@ MXFP 的逻辑输入维度必须能被 32 整除。INT 的 scale 必须为有限
 
 ### 4.1 目录示例
 
+#### Blockwise
+
+```text
+<output_dir>/
+├── config.json                       # 原样复制
+├── layer_000.safetensors             # 逐层导出的权重、缓存及 structure / activation 参数
+├── layer_001.safetensors
+├── rest_00000.safetensors            # 未被替换的源权重
+├── model.safetensors.index.json
+├── quant_model_description.json
+├── tokenizer.json / tokenizer_config.json
+└── 其他支持文件
+```
+
+#### Tensorwise
+
 ```text
 <output_dir>/
 ├── config.json
@@ -223,22 +256,22 @@ MXFP 的逻辑输入维度必须能被 32 整除。INT 的 scale 必须为有限
 └── 其他支持文件
 ```
 
-Tensorwise 导出通常复用源分片文件名。多分片 checkpoint 使用具体的 `model.safetensors.index.json` 记录 tensor 到分片的映射；单文件 checkpoint 可以没有 index 文件。`layer_*.safetensors` 和 `rest_*.safetensors` 用于 blockwise 导出，tensorwise 目录通常不包含这两类文件。纯反量化为 BF16 时不生成 `quant_model_description.json`，因为该文件只描述量化 tensor 的部署类型。
+Tensorwise 导出通常复用源分片文件名。多分片 checkpoint 使用具体的 `model.safetensors.index.json` 记录 tensor 到分片的映射；单文件 checkpoint 可以没有 index 文件。纯反量化为 BF16 时不生成 `quant_model_description.json`，因为该文件只描述量化 tensor 的部署类型。
 
 ### 4.2 文件作用
 
 | 文件 | 作用 |
 |---|---|
-| `*.safetensors` | 保存实际部署 tensor。选中模块会包含量化 weight 和所需 scale；未选中模块通常保持浮点。 |
+| `*.safetensors` | 保存实际部署 tensor。tensorwise 选中模块会包含量化 weight 和所需 scale，未选中模块通常保持浮点；blockwise 还会导出 structure / activation 参数（如 `let_scale`、`left_trans`、`transform_weight`、`lac_*`）和 cache 参数（如 `q_cache.*`）。 |
 | `model.safetensors.index.json` | 记录每个 tensor 属于哪个 shard，并更新 `metadata.total_size`。 |
-| `config.json` | 保存模型结构和下游运行时需要的配置。不同 adapter 的刷新方式可能不同。 |
+| `config.json` | 保存模型结构和下游运行时需要的配置。blockwise 原样复制；tensorwise 由 adapter 刷新或保留源文件。 |
 | `quant_model_description.json` | 量化导出的 tensor 描述文件，说明每个 tensor 是 `FLOAT` 还是哪种量化类型，例如 `W8A8_DYNAMIC`、`W8A8_MXFP8`、`W8A8_HIFP8`。BF16 纯反量化不生成该文件。 |
-| `deployment_validation.json` | 保存 Deploy 侧的静态校验结果、统计信息和错误明细。 |
+| `deployment_validation.json` | tensorwise 导出生成，保存 Deploy 侧的静态校验结果、统计信息和错误明细；blockwise 不生成。 |
 | tokenizer 等支持文件 | 由源目录复制，供下游加载和推理使用。 |
 
 ### 4.3 `config.json` 的注意事项
 
-不同模型的配置刷新方式可能不同：
+Blockwise 原样复制 `config.json`，不写入 `quantization_config` 或 `cache_format`。Tensorwise 导出时，不同模型的配置刷新方式可能不同：
 
 - 部分 Qwen/GLM tensor 导出会保留源 `config.json`，量化描述主要记录在 `quant_model_description.json`。
 - DeepSeek 适配器会根据 INT 或 HiFloat8 路径更新配置。
@@ -281,8 +314,8 @@ errors                  错误明细
 
 建议按以下顺序检查：
 
-1. 确认模型名称、checkpoint 前缀、JSON 和平台相互匹配。
-2. 确认 `deployment_validation.json` 的 `status` 为 `passed`。
+1. Blockwise 检查量化目标、位宽和 PTQ 参数目录。Tensorwise 确认模型名称、checkpoint 前缀、JSON 和平台相互匹配。
+2. Tensorwise 确认 `deployment_validation.json` 的 `status` 为 `passed`。
 3. 检查 index 中的 shard 都存在，输出目录中没有未被引用的权重文件。
 4. 抽查一个量化模块的 weight、scale 和 offset（如果方案需要）。
 5. 在目标推理框架中实际加载并运行短文本生成。
@@ -316,7 +349,7 @@ errors                  错误明细
 
 | 问题 | 处理建议 |
 |---|---|
-| Deploy 命令报粒度错误 | 当前命令入口仅接受 tensor 粒度；Blockwise 配置及入口限制见第 2 节。 |
+| 缺少 `--quant_target` 或 `--quant_dtype` | 默认使用 Blockwise，需同时指定这两个参数。若要按 JSON 规则导出，请传入 `--granularity tensor`。 |
 | 缺少 `--source_config` 或源规则校验失败 | Tensorwise Deploy 必须显式传入匹配的 `--source_config` JSON；标准 BF16 复用 `common/source_standard_bf16.json`（或 `common/source_standard_bf16_packed_moe.json`），原生低精度模型使用各自目录下的 `source_config.json`，详见 [`source_config_guide.md`](../../../../examples/weight_conversion/source_config_guide.md)。 |
 | 找不到 `quant_layers_config` | 检查路径，并确认 JSON 使用结构化规则。 |
 | pattern 零命中 | 根据 `model.safetensors.index.json` 检查真实 tensor 前缀、大小写和是否误写 `.weight`。 |
@@ -335,14 +368,17 @@ errors                  错误明细
 - `deployment_validation.json=passed` 只表示 AMCT 侧文件和 tensor contract 通过。
 - Deploy 不自动执行下游 benchmark，也不自动输出性能数据；精度需要在目标运行时中使用 EvalScope `math_500` 单独评测。
 - 不同模型的模块名称、成组约束、特殊源格式和 HiFloat8 能力不同，应以对应 adapter 和配置样例为准。
-- Blockwise 工作流按 block 处理并回载 PTQ 参数；当前 Deploy 命令入口支持 Tensorwise，Blockwise 的入口限制见第 2 节。
+
 - 下游 runtime 的具体版本、算子支持和实际性能需要单独验证。
 
 关键实现位置供复核：
 
 ```text
 amct_pytorch/cli/llm/args.py                                               # 命令行参数定义与校验（含 --source_config）
-amct_pytorch/workflows/llm_deploy.py                                       # Deploy 工作流编排（四阶段流水线）
+amct_pytorch/workflows/llm_deploy.py                                       # Deploy 工作流编排（含 blockwise / tensorwise 路径）
+amct_pytorch/common/models/llm/common/deploy_contracts.py                  # DeployNode 声明与节点导出契约
+amct_pytorch/common/models/llm/common/deployment/blockwise/executor.py     # blockwise 节点执行与 description 数据生成
+amct_pytorch/common/models/llm/common/deployment/vllm_adapter.py           # vLLM-Ascend 类型命名与 blockwise payload 适配
 amct_pytorch/common/models/llm/common/deployment/config_source_layout.py   # 声明式 source_config.json 解析与规则展开
 amct_pytorch/common/models/llm/common/deployment/source_checkpoint.py      # 零权重加载源扫描、读计划构建与三层透传守卫
 amct_pytorch/common/models/llm/common/deployment/deploy_selection.py       # 量化模块选择、MTP 守门与匹配校验
@@ -353,7 +389,7 @@ amct_pytorch/common/models/llm/common/deployment/weight_dequantization.py  # 低
 amct_pytorch/common/models/llm/common/deployment/weight_direct_conversion.py # 无损快速直转（Block FP8→MXFP8、MXFP4→MXFP8 等）
 amct_pytorch/common/models/llm/common/deployment/weight_conversion.py      # 逐权重转换任务规划、两阶段透传分流与执行
 amct_pytorch/common/models/llm/common/deployment/shard_writer.py           # 统一分片流式写出与非目标张量透传
-amct_pytorch/common/models/llm/common/deployment/deploy_export.py          # tensorwise 量化辅助、配置清理与描述生成
+amct_pytorch/common/models/llm/common/deployment/deploy_export.py          # blockwise / tensorwise 导出入口与产物辅助
 amct_pytorch/common/models/llm/common/deployment/deploy_validation.py      # 导出目录和 tensor contract 闭环校验
 ```
 

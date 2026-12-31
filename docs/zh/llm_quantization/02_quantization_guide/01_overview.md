@@ -104,7 +104,6 @@ PTQ 参数生成后，还需要重新运行 `eval` 检查精度，再决定是�
 - `block`：按 Transformer block 构建量化模块并导出权重，需要匹配的量化目标、量化数据类型和模型参数。
 - `tensor`：按 checkpoint tensor 执行反量化或直转量化，具体由模型适配器和部署配置决定。
 
-> 当前仅支持 `tensor` 粒度。`block` 粒度特性已预留，正在适配。
 
 `tensor` 粒度的部署可能还需要 `quant_layers_config` 或 `deploy_platform`。部署导出属于模型和目标平台相关能力，不能仅根据命令能够启动就判断下游可用。
 
@@ -146,7 +145,7 @@ LLM 通常由 embedding、多个 Transformer block 和输出层组成。量化�
 - `eval` 支持 `block` 和 `model`；使用 `--dump` 断点续测时必须是 `block`。
 - `extract_ptq_data` 只支持 `block`，且必须指定一个 `quant_target`。
 - `ptq` 只支持 `block`，且必须使用与数据提取匹配的 `quant_target` 和 `data_dir`。
-- `deploy` 当前仅支持 `--granularity tensor`。`block` 粒度已预留，尚未支持。
+- `deploy` 默认使用 `block`，按模块直接转换权重时指定 `tensor`。
 - 具体模型适配器可能对量化目标和粒度增加额外限制，不能只根据命令行参数判断模型是否支持。
 
 ## 5. 位宽与精度
@@ -182,7 +181,7 @@ BF16 eval
 
 ### 需要生成部署模型
 
-在量化评估通过后，使用 `--granularity tensor` 执行 `deploy`。可用的部署配置取决于模型适配器、源权重格式和目标部署平台。部署结果必须进行文件完整性检查和最小加载验证。
+在量化评估通过后，使用 `deploy` 导出权重。根据模型适配器、源权重格式和目标平台选择导出方式。导出后检查文件完整性，并在目标环境中加载模型。
 
 ### 需要比较多种量化算法
 

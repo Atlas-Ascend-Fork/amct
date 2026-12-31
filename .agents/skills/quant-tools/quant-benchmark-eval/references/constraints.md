@@ -37,7 +37,7 @@
 
 `--allow_attn_quant` 是 attention 量化的**放行闸**：`--quant_target` 缺省时脚本按 `--param_dir` 推导，目录里有 `layer_*_self_attn.pt` / `layer_*_linear_attn.pt` 就推导出含 attention 的目标（即路由 (b) / (c)），没有才回落 (a)。判据命令与「有输出 / 无输出」的读法见 SKILL.md §4.2 停点 B。`--direct` 下没有目录可推导，`--quant_target` 必填：它点名 attn 目标时同样撞闸，按上表同一取舍确认后再加 `--allow_attn_quant`。
 
-**两个 attention 目标落盘文件名相同**：amct 只按层类型取 unit 名（`self_attn` / `linear_attn`），与目标是 `attn-linear` 还是 `attn-cache` 无关，所以两边都是 `layer_<idx>_self_attn.pt`。文件内容不同——cache 那侧存的是 `q_cache_quantizer` / `k_cache_quantizer` 的算法参数，linear 那侧存的是激活 / 权重量化器的算法参数——但名字分不出。目标只记在目录上：产 ptq 参数时的目录 leaf 就是 target 字面值（`<output_dir>/ptq_params/<model_name>/<quant_target>`）。脚本按 `--param_dir` 的路径分量精确认目标（`attn-cache-exp3` 这类不命中；一条路径里同时出现两个 attention leaf 算歧义），认不出时取 `attn-linear` 并打一行 `[warn]` 点名歧义。
+**两个 attention 目标落盘文件名相同**：amct 只按层类型取 unit 名（`self_attn` / `linear_attn`），与目标是 `attn-linear` 还是 `attn-cache` 无关，所以两边都是 `layer_<idx>_self_attn.pt`。文件内容不同——cache 那侧存的是 cache 量化器的算法参数，linear 那侧存的是激活 / 权重量化器的算法参数——但名字分不出。目标只记在目录上：产 ptq 参数时的目录 leaf 就是 target 字面值（`<output_dir>/ptq_params/<model_name>/<quant_target>`）。脚本按 `--param_dir` 的路径分量精确认目标（`attn-cache-exp3` 这类不命中；一条路径里同时出现两个 attention leaf 算歧义），认不出时取 `attn-linear` 并打一行 `[warn]` 点名歧义。
 
 **一次运行只评一个 attention 目标**：amct 一轮 PTQ 只训一个 target（`llm_ptq.py` 要求 `quant_target` 长度为 1），产物目录 leaf 就是 target 字面值，所以 attn-linear 与 attn-cache 的参数天生分在两个目录里；本 skill 只收一个 `--param_dir`，也就只能喂其中一个。`--quant_target` 同时含两个 attention 目标时直接报错（`ensure_single_attention_target`），按 target 各跑一次、两个分数分开报。
 

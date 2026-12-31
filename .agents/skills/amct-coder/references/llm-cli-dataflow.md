@@ -69,8 +69,8 @@ CLI parser_gen
        +-- deploy
              模型权重 + 量化配置 +（按需）PTQ 参数
                -> 重建 adapter/dtype/algorithm 状态
-               -> blockwise 或 tensorwise 导出
-               -> safetensors + index.json + config.json
+               -> blockwise: safetensors + index.json + quant_model_description.json + 原样复制的 config.json
+               -> tensorwise: safetensors + index.json + quant_model_description.json（BF16 纯反量化除外）+ 按需刷新的 config.json + deployment_validation.json
 ```
 
 四个 workflow 是独立 CLI 入口，不是强制串行流水线：BF16/直转 eval 不需要 extract 或 ptq；deploy 也不负责重新生成校准数据。
@@ -98,7 +98,7 @@ CLI parser_gen
 | unit 边界 | adapter 的 `build_quant_block`、`iter_ptq_units`、`PtqUnit` |
 | 参数求解/回载 | `amct_pytorch/common/optimization/`、`ptq_params.py`、eval/deploy 的加载逻辑 |
 | PPL 输入 | `amct_pytorch/common/datasets/preproc.py`、`amct_pytorch/common/evaluate/eval_ppl.py` |
-| 导出产物 | `llm_deploy.py` 与 `amct_pytorch/common/models/llm/common/deploy_export.py` |
+| 导出产物 | `llm_deploy.py` 与 `amct_pytorch/common/models/llm/common/deployment/deploy_export.py` |
 
 入口移动后按四个 workflow 和 producer/consumer 关系重定位。
 
@@ -121,7 +121,7 @@ CLI parser_gen
 | extract | `LlmExtractPtqDataWorkflow` + model adapter | 每层 unit 输入文件；attention 相关 kwargs 文件 | PTQ provider / adapter | hook 位置、`PtqUnit.kind`、文件命名、模型 `seq_len` 一致 |
 | ptq | `LlmPtqWorkflow` + provider | GT、solver 返回的 unit 参数 | eval、deploy 的参数回载 | unit 枚举、输入 shape、GT 状态、参数命名和回载结构一致 |
 | eval | `LlmEvalWorkflow` + Wikitext provider | PPL 和日志 | 精度判读 | BF16/quant 使用相同数据、`seq_len`、模型和评测口径 |
-| deploy | `LlmDeployWorkflow` + deploy helpers | safetensors、index、`quantization_config` | 下游推理仓 | 权重替换、索引、配置和 dtype/algo payload 成对更新 |
+| deploy | `LlmDeployWorkflow` + deploy helpers | safetensors、index、`quant_model_description.json`（blockwise `config.json` 原样复制；tensorwise 按需刷新 config 并生成 `deployment_validation.json`） | 下游推理仓 | 权重替换、索引、量化描述和 dtype/algo payload 成对更新；blockwise 不写 `quantization_config` |
 
 ### extract -> ptq 的真实细节
 
@@ -193,7 +193,7 @@ PTQ loss/输入异常？
 Deploy 产物异常？
   -> 参数是否能按同一 unit/target 回载
   -> dtype/algo payload 是否与 quant module 一致
-  -> 权重替换、index.json、config.json 是否同时刷新
+  -> 权重替换、index.json、quant_model_description.json（以及 tensorwise 的 config.json）是否同步
 ```
 
 证据必须分级：源码调用链、单测覆盖、真实离线产物、真实模型/NPU 运行不是同一结论。只有前两级时，应写“静态链路一致”或“建议验证”，不能写“PTQ 已跑通”。

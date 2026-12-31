@@ -34,6 +34,8 @@
 | `trainable_params()` | 默认返回 `list(self.parameters())`，供 PTQ 求解器收集。 |
 | `export_ptq_params()` | 按 `named_parameters()` 导出参数值，将其从计算图分离并移到 CPU。 |
 | `load_ptq_params(params)` | 按名称查找目标参数，将值转换为目标参数的 device 和 dtype 后复制。未知名称会被跳过。 |
+| `algo_name` | 算法类属性，声明该算法在部署量化类型名中的 token，例如 `LET` / `FLATQUANT` / `LHT` / `LAC`。blockwise deploy 读取该字段拼接 `quant_type`。 |
+| `export_deploy_params()` | blockwise deploy 使用的导出钩子，默认抛出 `NotImplementedError`。structure / activation 算法需返回部署参数字典（CPU 张量）。 |
 
 `register_algorithms()` 导入算法子类并注册到 `ALGO_REGISTRY`。注册时校验基类，组装时按注册项的 `targets` 区分权重、激活和结构算法。注册入口为 `amct_pytorch/algorithms/quant/__init__.py`。
 
@@ -261,7 +263,8 @@ PTQ 选择 `attn-linear`，用 `lwc lac` 优化每个 block 的 Attention unit�
 | `extract_ptq_data`、`ptq` | 使用 `--granularity block`，每次通过 `--quant_target` 指定一个目标，通过 `--data_dir` 指定校准数据目录。提取命令保存校准数据，PTQ 命令保存 unit 参数。 |
 | `eval --granularity block` | `--eval_mode bf16` 使用浮点 block 计算 PPL，要求 Linear 和 `attn-cache` 的位宽配置无低于 16 bit 的项。`--eval_mode quant` 构建量化 block，可按目标回载 PTQ 参数后计算 PPL。 |
 | `eval --granularity model` | 调用适配器的 `float_model()` 运行全模型浮点评估。 |
-| `deploy --granularity tensor` | 粒度固定为 `tensor`。读取模型 checkpoint 和结构化 `--quant_layers_config`，按模块转换选中的权重。输出 safetensors 分片、权重索引、量化描述和校验报告。 |
+| `deploy --granularity block` | 默认部署路径。按 block 逐层导出，需指定 `--quant_target` 和 `--quant_dtype`，可通过 `*_param_dir` 加载 PTQ 参数。输出 layer / rest 分片、`quant_model_description.json`、权重索引，并原样复制 `config.json`。 |
+| `deploy --granularity tensor` | 读取模型 checkpoint 和结构化 `--quant_layers_config`，按模块转换选中的权重。输出 safetensors 分片、权重索引、量化描述和校验报告。 |
 
 在 `deploy --granularity tensor` 场景中，`--quant_layers_config` 的 JSON 规则指定待转换的模块，同一次导出的所有规则须使用同一组 `(quant_dtype, w_bits, a_bits)`。`prepare_deploy_args()` 会拒绝非空的 `--algos` 和 PTQ 参数目录。`amct_pytorch/workflows/llm_deploy.py` 调度通用的 dtype 权重导出或模型适配器提供的分片转换，并校验产物。
 

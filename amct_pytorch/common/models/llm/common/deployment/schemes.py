@@ -19,6 +19,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from .vllm_adapter import VLLMQuantTypeSpec, build_quant_type
+
 
 @dataclass(frozen=True)
 class QuantSpec:
@@ -68,17 +70,46 @@ _MXFP_W4A4 = QuantSpec("mxfp", 4, 4)
 _HIFP_W8A8 = QuantSpec("hifp", 8, 8)
 _HIFP_W4A4 = QuantSpec("hifp", 4, 4)
 
+
+def _build_scheme_quant_type(spec: VLLMQuantTypeSpec, expected: str) -> str:
+    """Resolve a vLLM-Ascend type name while guarding the published contract."""
+    quant_type = build_quant_type(spec)
+    if quant_type != expected:
+        raise RuntimeError(
+            f"Unexpected deployment quant type for {spec}: "
+            f"expected {expected!r}, got {quant_type!r}"
+        )
+    return quant_type
+
+
+_INT_W8A8_TYPE = _build_scheme_quant_type(
+    VLLMQuantTypeSpec("int", 8, 8), "W8A8_DYNAMIC"
+)
+_MXFP_W8A8_TYPE = _build_scheme_quant_type(
+    VLLMQuantTypeSpec("mxfp", 8, 8), "W8A8_MXFP8"
+)
+_MXFP_W4A8_TYPE = _build_scheme_quant_type(VLLMQuantTypeSpec("mxfp", 4, 8), "W4A8_MXFP")
+_MXFP_W4A4_TYPE = _build_scheme_quant_type(
+    VLLMQuantTypeSpec("mxfp", 4, 4), "W4A4_MXFP4"
+)
+_HIFP_W8A8_TYPE = _build_scheme_quant_type(
+    VLLMQuantTypeSpec("hifp", 8, 8), "W8A8_HIFP8"
+)
+_HIFP_W4A4_TYPE = _build_scheme_quant_type(
+    VLLMQuantTypeSpec("hifp", 4, 4), "W4A4_HIFP4"
+)
+
 QUANT_SCHEMES = {
     _INT_W8A8: QuantScheme(
         spec=_INT_W8A8,
-        model_quant_type="W8A8_DYNAMIC",
+        model_quant_type=_INT_W8A8_TYPE,
         group_size=0,
         tensor_suffixes=(".weight", ".weight_scale", ".weight_offset"),
         weight_dtype="I8",
         scale_dtype="BF16",
         global_fields=(
             ("version", "1.0.0"),
-            ("model_quant_type", "W8A8_DYNAMIC"),
+            ("model_quant_type", _INT_W8A8_TYPE),
             ("metadata", {}),
             ("group_size", 0),
             ("is_rot_used", False),
@@ -86,14 +117,14 @@ QUANT_SCHEMES = {
     ),
     _MXFP_W8A8: QuantScheme(
         spec=_MXFP_W8A8,
-        model_quant_type="W8A8_MXFP8",
+        model_quant_type=_MXFP_W8A8_TYPE,
         group_size=32,
         tensor_suffixes=(".weight", ".weight_scale"),
         weight_dtype="F8_E4M3",
         scale_dtype="U8",
         global_fields=(
             ("version", "1.0.0"),
-            ("model_quant_type", "W8A8_MXFP8"),
+            ("model_quant_type", _MXFP_W8A8_TYPE),
             ("metadata", {}),
             ("group_size", 32),
             ("optional", {}),
@@ -101,14 +132,14 @@ QUANT_SCHEMES = {
     ),
     _MXFP_W4A8: QuantScheme(
         spec=_MXFP_W4A8,
-        model_quant_type="W4A8_MXFP",
+        model_quant_type=_MXFP_W4A8_TYPE,
         group_size=32,
         tensor_suffixes=(".weight", ".weight_scale"),
         weight_dtype="U8",
         scale_dtype="U8",
         global_fields=(
             ("version", "1.0.0"),
-            ("model_quant_type", "W4A8_MXFP"),
+            ("model_quant_type", _MXFP_W4A8_TYPE),
             ("metadata", {}),
             ("group_size", 32),
             ("optional", {}),
@@ -116,14 +147,14 @@ QUANT_SCHEMES = {
     ),
     _MXFP_W4A4: QuantScheme(
         spec=_MXFP_W4A4,
-        model_quant_type="W4A4_MXFP4",
+        model_quant_type=_MXFP_W4A4_TYPE,
         group_size=32,
         tensor_suffixes=(".weight", ".weight_scale"),
         weight_dtype="U8",
         scale_dtype="U8",
         global_fields=(
             ("version", "1.0.0"),
-            ("model_quant_type", "W4A4_MXFP4"),
+            ("model_quant_type", _MXFP_W4A4_TYPE),
             ("metadata", {}),
             ("group_size", 32),
             ("optional", {}),
@@ -131,14 +162,14 @@ QUANT_SCHEMES = {
     ),
     _HIFP_W8A8: QuantScheme(
         spec=_HIFP_W8A8,
-        model_quant_type="W8A8_HIFP8",
+        model_quant_type=_HIFP_W8A8_TYPE,
         group_size=0,
         tensor_suffixes=(".weight", ".weight_scale"),
         weight_dtype="U8",
         scale_dtype="F32",
         global_fields=(
             ("version", "1.0.0"),
-            ("model_quant_type", "W8A8_HIFP8"),
+            ("model_quant_type", _HIFP_W8A8_TYPE),
             ("metadata", {}),
             ("group_size", 0),
             ("optional", {}),
@@ -146,7 +177,7 @@ QUANT_SCHEMES = {
     ),
     _HIFP_W4A4: QuantScheme(
         spec=_HIFP_W4A4,
-        model_quant_type="W4A4_HIFP4",
+        model_quant_type=_HIFP_W4A4_TYPE,
         group_size=64,
         # AMCT HiF4 blockwise layout: packed uint8 weight + 4-byte group scale.
         tensor_suffixes=(".weight", ".scale"),
@@ -154,7 +185,7 @@ QUANT_SCHEMES = {
         scale_dtype="U8",
         global_fields=(
             ("version", "1.0.0"),
-            ("model_quant_type", "W4A4_HIFP4"),
+            ("model_quant_type", _HIFP_W4A4_TYPE),
             ("metadata", {}),
             ("group_size", 64),
             ("optional", {}),

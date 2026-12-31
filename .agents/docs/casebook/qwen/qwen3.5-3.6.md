@@ -33,7 +33,7 @@
 - PTQ 训练：`--algos learnable_had`，epochs=15、base_lr=1e-3、k_size=128（缺省）、校准 128 样本 seq_len 4096；`attn-linear` 32/32、`mlp` 32/32 参数落盘，导出正交误差 max 1.07e-06。
 - 全量测评（127 NPU，EvalScope，seed=42，解码 temperature=1.0/top_k=20/top_p=0.95）：MATH500（500 条）attn/mlp/attn-mlp = 0.900/0.930/0.856；MMLU-Pro（12032 题）= 0.7551/0.7823/0.7483；LiveCodeBench（1055 题）= 0.4398/0.5583/0.4275；WikiText2 PPL = 7.878/8.283/8.217。
 - 与同口径 RTN 直转对照：LHT 挽回 MATH500 +3.6/+1.0/+6.6pt、LCB +3.8/+5.8/+11.8pt、PPL −15.3%/−2.7%/−14.0%。
-- 部署：导出参数（`transform_weight` 平铺键格式）经 vllm-ascend 侧自定义加载器加载（含正交守卫）复现上述精度（非本仓 deploy 路径，仓内 `deploy_export` 尚未贯通 structure 变换——flatquant/let 同病，属框架级待补项）；AMCT 侧回载路径 PPL 复测一致。
+- 部署：导出参数（平铺键格式）经 vllm-ascend 侧自定义加载器加载（含正交守卫）复现上述精度（非本仓 deploy 路径）；AMCT 侧回载路径 PPL 复测一致。
 
 ## 关键陷阱（L3 模型/家族专属；通用见 L1/L2）
 

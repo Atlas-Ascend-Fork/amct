@@ -32,6 +32,8 @@ class LET(QuantAlgorithmBase):
     For the full OmniQuant method, use together with LWC: ``--algos let lwc``.
     """
 
+    algo_name = "LET"
+
     def __init__(self, args, ctx):
         super().__init__()
         self.args = args
@@ -75,3 +77,9 @@ class LET(QuantAlgorithmBase):
         scale = torch.exp(self.log_scale)
         scale = scale.clamp(min=1e-4, max=1e4)
         return scale.to(device=device, dtype=dtype)
+
+    def export_deploy_params(self):
+        if self.is_observe:
+            raise RuntimeError("LET is still observing")
+        scale = self._get_scale(dtype=torch.float32, device="cpu")
+        return {"let_scale": scale.detach().flatten().clone()}

@@ -75,8 +75,8 @@
 
 ### `granularity` 不受支持
 
-- 现象：`ValueError: Deployment requires --granularity tensor`（deploy）；或 eval 报 granularity 仅支持 block/model。
-- 原因：各命令的粒度支持范围不同（deploy 仅 tensor、extract/ptq 仅 block、eval 为 block/model）。
+- 现象：执行 `deploy` 或 `eval` 时提示粒度不受支持。
+- 原因：`deploy` 支持 block 和 tensor，`extract_ptq_data` 和 `ptq` 只支持 block，`eval` 支持 block 和 model。
 - 解决：对照[CLI 参考](../06_reference/02_cli.md)第 4 节的约束矩阵。
 
 ### `quant_target` 不合法
@@ -141,7 +141,7 @@
 
 ### 缺少 block 或 unit 参数
 
-- 现象：`eval --eval_mode quant` 或 blockwise 程序化部署时提示某层缺参数。
+- 现象：`eval --eval_mode quant` 或 Blockwise 部署时提示某层缺参数。
 - 原因：`ptq` 的 block 区间没覆盖全部层（`--end_block_idx` 是**排他上界**，24 层模型全量应传 24；超出层数会自动钳制并告警）。
 - 解决：确认区间语义后补跑缺失区间；断点续跑会跳过已有参数的 unit（日志 `Skip PTQ unit ... params already exist`）。
 
@@ -196,7 +196,7 @@
 ### 缺少 PTQ 参数
 
 - 现象：误以为 `deploy` 需要 PTQ 参数。
-- 说明：tensorwise `deploy` 从原始 BF16 权重直转，**不消费** PTQ 参数——传 `--algos` 或参数目录会报 `Tensor deployment does not consume --xxx`。PTQ 参数由 `eval --eval_mode quant` 或 blockwise 程序化部署使用。
+- 说明：tensorwise `deploy` 从原始 BF16 权重直转，**不消费** PTQ 参数——传 `--algos` 或参数目录会报 `Tensor deployment does not consume --xxx`。PTQ 参数由 `eval --eval_mode quant` 或 Blockwise 部署使用。
 
 ### 缺少 `--source_config` 或源规则校验失败
 

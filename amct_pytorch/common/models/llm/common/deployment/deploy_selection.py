@@ -237,16 +237,8 @@ def is_legacy_mxfp4_hif4_deploy(args, selection=None) -> bool:
     return False
 
 
-def _prepare_tensor_deploy_args(args):
-    """Load the structured tensor JSON contract for migrated models."""
-    selection_path = getattr(args, "quant_layers_config", None)
-    if selection_path:
-        args.deploy_selection = load_deploy_selection(selection_path)
-    selection = getattr(args, "deploy_selection", None)
-    if not isinstance(selection, DeploySelection):
-        raise ValueError(  # noqa: TRY004
-            "Configured tensor deployment requires --quant_layers_config"
-        )
+def _validate_tensor_selection(args, selection):
+    """Validate tensor CLI arguments against the loaded selection."""
     if selection.dequantize_to_bf16:
         if getattr(args, "source_config", None) is not None:
             # CLI parsing may precede model registration. The workflow also
@@ -285,6 +277,8 @@ def _prepare_tensor_deploy_args(args):
         logger.warning(
             "Tensor JSON selection replaces quant_target; quant_target is not used"
         )
+    platform = resolve_deploy_platform(getattr(args, "deploy_platform", None))
+    validate_platform_quant_scheme(selection, platform)
 
 
 _TENSOR_UNSUPPORTED_ARGS = (
@@ -293,6 +287,48 @@ _TENSOR_UNSUPPORTED_ARGS = (
     "attn_cache_param_dir",
     "moe_mlp_param_dir",
 )
+
+
+def _prepare_tensor_deploy_args(args):
+    """Validate and load the structured tensor JSON contract."""
+    selection_path = getattr(args, "quant_layers_config", None)
+    if selection_path is not None and not Path(selection_path).is_file():
+        raise ValueError(
+            f"quant_layers_config must be an existing file: {selection_path}"
+        )
+    if not selection_path:
+        raise ValueError("Deployment requires --quant_layers_config")
+
+    source_path = getattr(args, "source_config", None)
+    if not source_path:
+        if not is_legacy_mxfp4_hif4_deploy(args):
+            raise ValueError("Tensor deployment requires --source_config")
+    elif not Path(source_path).is_file():
+        raise ValueError(f"--source_config must be an existing file: {source_path}")
+
+    if selection_path:
+        args.deploy_selection = load_deploy_selection(selection_path)
+    selection = getattr(args, "deploy_selection", None)
+    if not isinstance(selection, DeploySelection):
+        raise ValueError(  # noqa: TRY004
+            "Configured tensor deployment requires --quant_layers_config"
+        )
+    _validate_tensor_selection(args, selection)
+    for key in _TENSOR_UNSUPPORTED_ARGS:
+        if getattr(args, key, None):
+            raise ValueError(f"Tensor deployment does not consume --{key}")
+
+
+def _prepare_block_deploy_args(args):
+    """Validate block deploy arguments and materialize their bit policy."""
+    if not getattr(args, "quant_target", None):
+        raise ValueError("Block deployment requires --quant_target")
+    if not getattr(args, "quant_dtype", None):
+        raise ValueError("Block deployment requires --quant_dtype")
+    if getattr(args, "bit_config", None):
+        args.bit_policy = BitPolicy.from_yaml(args.bit_config)
+    else:
+        args.bit_policy = BitPolicy()
 
 
 def validate_deploy_output_dir(
@@ -308,27 +344,14 @@ def validate_deploy_output_dir(
 
 
 def validate_deploy_cli_args(args):
-    """Validate deploy-only CLI shape before loading a model or checkpoint."""
-    selection_path = getattr(args, "quant_layers_config", None)
-    source_path = getattr(args, "source_config", None)
+    """Validate deploy CLI shape shared by block and tensor granularity."""
     granularity = getattr(args, "granularity", None)
-    if source_path is not None and granularity != "tensor":
+    if getattr(args, "source_config", None) is not None and granularity != "tensor":
         raise ValueError("--source_config requires --granularity tensor")
-    if selection_path is not None and not Path(selection_path).is_file():
+    if granularity not in ("block", "tensor"):
         raise ValueError(
-            f"quant_layers_config must be an existing file: {selection_path}"
+            f"Deployment requires --granularity block or tensor, got {granularity!r}"
         )
-
-    if granularity != "tensor":
-        raise ValueError("Deployment requires --granularity tensor")
-    if not selection_path:
-        raise ValueError("Deployment requires --quant_layers_config")
-    if not source_path:
-        if not is_legacy_mxfp4_hif4_deploy(args):
-            raise ValueError("Tensor deployment requires --source_config")
-        return
-    if not Path(source_path).is_file():
-        raise ValueError(f"--source_config must be an existing file: {source_path}")
 
 
 def _quant_pattern(rule):
@@ -701,32 +724,9 @@ def prepare_deploy_args(args) -> None:
     supported quantization contract, and checks the requested platform. Weight
     and model-structure checks happen later in the deploy workflow.
     """
-    if getattr(args, "granularity", None) == "block":
-        if getattr(args, "source_config", None) is not None:
-            raise ValueError("--source_config requires --granularity tensor")
-        if getattr(args, "bit_config", None):
-            args.bit_policy = BitPolicy.from_yaml(args.bit_config)
-        else:
-            args.bit_policy = BitPolicy()
-        args._deploy_args_prepared = True
-        return
-
     validate_deploy_cli_args(args)
-    if getattr(args, "granularity", None) == "tensor":
-        _prepare_tensor_deploy_args(args)
-    elif getattr(args, "bit_config", None):
-        args.bit_policy = BitPolicy.from_yaml(args.bit_config)
+    if getattr(args, "granularity", None) == "block":
+        _prepare_block_deploy_args(args)
     else:
-        args.bit_policy = BitPolicy()
-
-    if getattr(args, "granularity", None) == "tensor":
-        selection = getattr(args, "deploy_selection", None)
-        if not isinstance(selection, DeploySelection):
-            raise ValueError("Tensor deployment requires --quant_layers_config")
-        if not selection.dequantize_to_bf16:
-            platform = resolve_deploy_platform(getattr(args, "deploy_platform", None))
-            validate_platform_quant_scheme(selection, platform)
-        for key in _TENSOR_UNSUPPORTED_ARGS:
-            if getattr(args, key, None):
-                raise ValueError(f"Tensor deployment does not consume --{key}")
+        _prepare_tensor_deploy_args(args)
     args._deploy_args_prepared = True

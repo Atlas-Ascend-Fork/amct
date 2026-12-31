@@ -215,7 +215,7 @@ python <skill>/scripts/compare_results.py \
 | `RuntimeError: no ptq params were loaded from --param_dir ...`（报文内嵌 `loaded=0`，**此时不打 `[ptq]` 行**） | ptq 参数一个都没加载上 | 核对 `--param_dir` / 文件名 / `--algos` 后重跑 | 约束 4 |
 | `[warn] N quant unit(s) found no ptq params ... mixed PTQ/direct` | 已装配的层里有量化单元没吃到参数，被评对象是混合体 | 数字照样出、不必重跑；要评纯 PTQ 就核对 `--param_dir` 覆盖的 unit 后重跑 | 约束 4 |
 | 报错要求加 `--allow_attn_quant` | `--param_dir` 里有 attn 参数，推导出的目标撞了放行闸 | 回 §4.2 停点 B 与用户确认代价后再加 | 约束 1、§4.2 |
-| 内嵌 `KeyError: Submodule 'q_cache_quantizer' ...` 的 `name submodules this quant block does not have`（内嵌 `input_transform` 的那条是 `--algos` 不对，见上） | attention 目标认错：目录里是 `attn-cache` 产的参数、按 `attn-linear` 装配（显式传 `--quant_target` 时没有 `[warn]` 兜底） | 按参数实际来源传 `--quant_target`（`attn-cache` / `attn-linear`），判据见 §4.2 停点 B | 约束 1、§4.2 |
+| 内嵌 `KeyError: Submodule '...' ...` 的 `name submodules this quant block does not have`（如 attn-cache 参数在按 attn-linear 装配时缺对应 cache 子模块；内嵌 `input_transform` 的那条是 `--algos` 不对，见上） | attention 目标认错：目录里是 `attn-cache` 产的参数、按 `attn-linear` 装配（显式传 `--quant_target` 时没有 `[warn]` 兜底） | 按参数实际来源传 `--quant_target`（`attn-cache` / `attn-linear`），判据见 §4.2 停点 B | 约束 1、§4.2 |
 | 短输入冒烟能过、长 prompt OOM | MoE 专家张量 + embedding 都压在 npu:0 | 用 `max_memory` 把部分层挪离 npu:0，或缩短 `--seq_len` | env-and-portability.md §2 |
 | exit 137 / 143 + dmesg 有 cgroup OOM | page cache 吃掉容器内存配额 | 缩 `--limit` 重跑（lm-eval 入口还可缩 `--batch_size`）；要清 page cache 先问用户（需 root、影响整机所有租户） | env-and-portability.md §2 |
 | `requires you to execute the modeling file` | 模型目录带自定义建模代码，未开 `--trust_remote_code` | 先向用户说明这会执行该目录下的 Python，确认后再加 | 约束 5 |

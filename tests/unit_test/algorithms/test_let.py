@@ -138,6 +138,33 @@ def test_export_load_round_trip():
     assert torch.equal(other.log_scale.data, algo.log_scale.data)
 
 
+def test_export_deploy_params_returns_flat_scale():
+    algo = _make(dim_size=4)
+    with torch.no_grad():
+        algo.log_scale.copy_(torch.tensor([[0.1, 0.2, 0.3, 0.4]]))
+
+    params = algo.export_deploy_params()
+    expected = (
+        torch.exp(algo.log_scale)
+        .clamp(min=1e-4, max=1e4)
+        .to(dtype=torch.float32)
+        .flatten()
+    )
+
+    assert set(params) == {"let_scale"}
+    assert params["let_scale"].shape == (4,)
+    assert params["let_scale"].dtype == torch.float32
+    assert params["let_scale"].device.type == "cpu"
+    torch.testing.assert_close(params["let_scale"], expected)
+
+
+def test_export_deploy_params_rejects_observe_mode():
+    algo = _make(dim_size=4)
+    algo.is_observe = True
+    with pytest.raises(RuntimeError, match="observing"):
+        algo.export_deploy_params()
+
+
 def test_load_ptq_params_is_no_op_when_log_scale_missing():
     algo = _make(dim_size=4)
     original = algo.log_scale.data.clone()

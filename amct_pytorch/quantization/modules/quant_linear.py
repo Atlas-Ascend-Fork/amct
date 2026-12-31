@@ -70,7 +70,7 @@ class QuantLinear(nn.Module):
         self.cached_eval_weight = None
         self._cached_transform_key = None
         self._cached_transform_ref = None
-        # Non-owning algorithm modules for forward; a plain dict keeps them out of state_dict.
+        # Non-owning algorithm modules for forward/export; a plain dict keeps them out of state_dict.
         self.algo_refs = {
             "structure": structure if structure is not None else _Identity(),
             "activation": activation if activation is not None else nn.Identity(),
@@ -124,9 +124,28 @@ class QuantLinear(nn.Module):
         output = F.linear(hidden_states, weight, bias)
         return output
 
-    def export_deploy(self, structure_transform=None):
-        weight = self.linear.weight
-        if structure_transform is not None:
-            weight = structure_transform(weight, inv_t=True, name=self.name)
+    def export_deploy(self):
+        structure = self.algo_refs["structure"]
+        weight = structure(self.linear.weight, inv_t=True, name=self.name)
         payload = self.weight_quantizer.export_deploy(weight)
+        if not isinstance(structure, nn.Identity):
+            payload.update(structure.export_deploy_params())
+        activation = self.algo_refs["activation"]
+        if not isinstance(activation, nn.Identity):
+            payload.update(activation.export_deploy_params())
         return payload
+
+    def deploy_a_bits(self):
+        return int(self.a_bits)
+
+    def algo_names(self):
+        names = []
+        structure = self.algo_refs["structure"]
+        if self.w_bits != 16 and not isinstance(structure, nn.Identity):
+            name = getattr(structure, "algo_name", None)
+            if name:
+                names.append(name)
+        activation = self.algo_refs["activation"]
+        if not isinstance(activation, nn.Identity):
+            names.extend(activation.algo_names)
+        return tuple(names)

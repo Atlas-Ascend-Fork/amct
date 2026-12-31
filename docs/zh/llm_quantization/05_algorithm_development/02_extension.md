@@ -37,6 +37,7 @@
 - **采集校准统计。** 需要激活统计时，参考 `auto_clip.py` 中 LAC 的 `calib_forward()` 和状态存取。校准时更新内部统计并原样返回输入对象。权重算法若需要额外的 Linear 输入，参考 `gptq.py` 的 `observe_input(inp, weight)`，在 hook 内按 `is_observe` 控制采集，并核对 `QuantLinear` 的调用条件。
 - **自定义权重量化。** 需要在 dtype 数值表示上实现新的权重量化策略时，参考 `auto_round.py` 的 `quantize(weight, quant_obj)`。该 hook 接收普通算法处理后的权重和 dtype 对象。明确支持的 dtype、位宽和 shape，每个 `WeightQuantizer` 最多启用一个此类 hook。
 - **配对结构变换。** 参考 `let.py` 中的变换及 `inv_t=True` 权重分支。接入 Linear 时，核对变换轴及激活和权重是否使用同一变换实例；wrapper 构造 `QuantLinear` 时通过 `structure=` / `activation=` 传入结构变换和激活量化器，由 `QuantLinear.forward()` 在输入侧执行变换、在权重侧折叠。每个变换位置最多组装一个结构算法。结构算法在自身 `forward()` 根据 `is_observe` 分发，观察时可采集统计并直通。调用位置见 [量化组件 §4.1 QuantGatedMLP 的权重和激活路径](01_overview.md#quantgatedmlp-的权重和激活路径)。
+- **blockwise 部署导出。** 参与 `deploy --granularity block` 的 structure / activation 算法必须实现 `export_deploy_params()`，返回部署参数字典；基类默认实现抛出 `NotImplementedError`。算法类同时用 `algo_name` 声明部署类型名中的 token（如 `LET`、`FLATQUANT`、`LHT`、`LAC`），blockwise 导出会读取该字段。
 
 上述算法文件在 `amct_pytorch/algorithms/quant/` 下。算法分类与状态分发可对照 [量化组件 §2.2 已注册的算法](01_overview.md#22-已注册的算法) 和 [§4.1 Quantizer 状态控制](01_overview.md#quantizer-状态控制)。
 

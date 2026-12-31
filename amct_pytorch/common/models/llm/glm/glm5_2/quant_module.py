@@ -28,6 +28,7 @@ from amct_pytorch.quantization.modules.quant_base import (
     build_algorithms_by_target,
 )
 from amct_pytorch.quantization.modules.quant_linear import QuantLinear
+from amct_pytorch.quantization.modules.quant_matmul import QuantizedMatmul
 
 _W = "w"
 _A = "a"
@@ -111,8 +112,9 @@ class QuantGlmMoeDsaAttention(nn.Module):
         query_states = torch.cat([q_nope, q_pe], dim=-1)
         key_states = torch.cat([k_nope, k_pe], dim=-1)
 
-        query_states = self.q_cache_quantizer(query_states)
-        key_states = self.k_cache_quantizer(key_states)
+        if self.enable_attn_cache:
+            query_states = self.qk_matmul.l_node(query_states)
+            key_states = self.qk_matmul.r_node(key_states)
 
         # ===== DSA Indexer (IndexShare: shared layers reuse, full layers compute) =====
         if self.indexer is not None:
@@ -163,16 +165,13 @@ class QuantGlmMoeDsaAttention(nn.Module):
         return attn_output, None, topk_indices
 
     def _build_algorithms(self, args, bits):
-        """Build attn-linear transforms/activation quantizers and attn-cache quantizers."""
-        self.q_cache_quantizer = (
-            ActivationQuantizer(args, bits=args.bit_policy.cache_bits("q"))
-            if self.enable_attn_cache
-            else nn.Identity()
-        )
-        self.k_cache_quantizer = (
-            ActivationQuantizer(args, bits=args.bit_policy.cache_bits("k"))
-            if self.enable_attn_cache
-            else nn.Identity()
+        """Build attn-linear transforms/activation quantizers and the qk cache matmul."""
+        self.qk_matmul = QuantizedMatmul(
+            args,
+            l_bits=args.bit_policy.cache_bits("q"),
+            r_bits=args.bit_policy.cache_bits("k"),
+            left_dim=None,
+            right_dim=None,
         )
         if not self.enable_attn_linear:
             self.inp_afq = nn.Identity()
@@ -371,16 +370,13 @@ class QuantGlmIndexer(nn.Module):
         self.k_norm = indexer.k_norm
         self.weights_proj = indexer.weights_proj
 
-        # Cache quantizers for attn-cache: quantize Q/K after RoPE before scoring.
-        self.q_cache_quantizer = (
-            ActivationQuantizer(args, bits=args.bit_policy.cache_bits("q"))
-            if self.enable_attn_cache
-            else nn.Identity()
-        )
-        self.k_cache_quantizer = (
-            ActivationQuantizer(args, bits=args.bit_policy.cache_bits("k"))
-            if self.enable_attn_cache
-            else nn.Identity()
+        # Cache matmul for attn-cache: quantize Q/K after RoPE before scoring.
+        self.qk_matmul = QuantizedMatmul(
+            args,
+            l_bits=args.bit_policy.cache_bits("q"),
+            r_bits=args.bit_policy.cache_bits("k"),
+            left_dim=None,
+            right_dim=None,
         )
 
     def forward(
@@ -410,8 +406,9 @@ class QuantGlmIndexer(nn.Module):
         q = torch.cat([q_rot, q_pass], dim=-1)
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
-        q = self.q_cache_quantizer(q)  # [INSERT] cache quant on Q after RoPE
-        k = self.k_cache_quantizer(k)  # [INSERT] cache quant on K after RoPE
+        if self.enable_attn_cache:
+            q = self.qk_matmul.l_node(q)
+            k = self.qk_matmul.r_node(k)
 
         scores = (
             torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))

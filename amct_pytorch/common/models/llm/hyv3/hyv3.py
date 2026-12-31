@@ -31,7 +31,6 @@ from amct_pytorch.common.models.llm.common.deployment.schemes import (
     PLATFORM_QUANT_DTYPES,
 )
 from amct_pytorch.common.models.llm.common.quant_apply import apply_quant_to_attn
-from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.quantization.bit_policy import ensure_bit_policy
 from amct_pytorch.common.models.llm.hyv3.quant_module import (
     QuantHYV3Attn,
@@ -236,22 +235,17 @@ class HyV3(BaseModel):
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         yield from super().iter_ptq_units(layer_idx, block, for_load=for_load)
 
-    def iter_deploy_bindings(self, layer_idx, block):
-        weight_prefix = self.get_layer_weight_prefix(layer_idx)
-        for name, module in block.named_modules():
-            if not isinstance(module, QuantLinear):
-                continue
-            if name.startswith("mlp.experts.expert_modules."):
-                parts = name.split(".")
-                if len(parts) != 5:
-                    raise ValueError(f"Unexpected HyV3 MoE expert module name: {name}")
-                _, _, _, expert_idx, proj_name = parts
-                yield (
-                    f"{weight_prefix}mlp.experts.{expert_idx}.{proj_name}.weight",
-                    module,
-                )
-                continue
-            yield f"{weight_prefix}{name}.weight", module
+    def deploy_name(self, layer_idx, module_path):
+        if module_path.startswith(("mlp.shared_experts.", "mlp.shared_mlp.")):
+            projection = module_path.rsplit(".", 1)[-1]
+            shared_mlp_key = (
+                f"{self.get_layer_weight_prefix(layer_idx)}"
+                f"mlp.shared_mlp.{projection}.weight"
+            )
+            weight_map = self._weight_map_cached()
+            if shared_mlp_key in weight_map:
+                return f"mlp.shared_mlp.{projection}"
+        return super().deploy_name(layer_idx, module_path)
 
     def get_scale_name(self, weight_name):
         scale_prefix = "_scale"

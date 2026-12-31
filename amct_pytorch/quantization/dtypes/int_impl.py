@@ -52,6 +52,14 @@ def scale_fp32_to_u64(weight_scale):
     return scale_uint64
 
 
+def scale_u64_to_fp32(weight_scale: torch.Tensor) -> torch.Tensor:
+    """Convert packed UINT64 scale for W4A8 MoEGMM back to FP32."""
+    if weight_scale.dtype != getattr(torch, "uint64", None):
+        return weight_scale
+    low_words = weight_scale.contiguous().cpu().view(torch.int32)[..., ::2]
+    return low_words.contiguous().view(torch.float32)
+
+
 def pack_4bit(x: torch.Tensor):
     """
     Pack int4 weight for W4A8 MoEGMM. Each two int4 numbers are packed into one byte.

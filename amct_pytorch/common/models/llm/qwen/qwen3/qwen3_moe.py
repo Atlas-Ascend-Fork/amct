@@ -32,7 +32,6 @@ from amct_pytorch.common.models.llm.qwen.qwen3.quant_module import (
     QuantQwen3Attn,
     QuantQwen3MLP,
 )
-from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.common.models import MODEL_REGISTRY
 
 
@@ -116,25 +115,6 @@ class Qwen3Moe(BaseModel):
 
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         yield from super().iter_ptq_units(layer_idx, block, for_load=for_load)
-
-    def iter_deploy_bindings(self, layer_idx, block):
-        weight_prefix = self.get_layer_weight_prefix(layer_idx)
-        for name, module in block.named_modules():
-            if not isinstance(module, QuantLinear):
-                continue
-
-            if name.startswith("mlp.experts.expert_modules."):
-                parts = name.split(".")
-                if len(parts) != 5:
-                    raise ValueError(f"Unexpected Qwen3 MoE expert module name: {name}")
-                _, _, _, expert_idx, proj_name = parts
-                yield (
-                    f"{weight_prefix}mlp.experts.{expert_idx}.{proj_name}.weight",
-                    module,
-                )
-                continue
-
-            yield f"{weight_prefix}{name}.weight", module
 
     def load_unit_inputs(self, data_dir, unit: PtqUnit):
         return super().load_unit_inputs(data_dir, unit)

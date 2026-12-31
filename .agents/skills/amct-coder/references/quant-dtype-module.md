@@ -45,7 +45,7 @@ PRODUCE（本子能力的产出物）：`DTYPE_REGISTRY` 条目、quantizer 实�
 - CLI `--quant_dtype` 当前 choices 为 `int`、`mxfp`、`hifp`。（核对：`rg -n -A4 "quant_dtype" amct_pytorch/cli/llm/args.py`，`-A4` 才能覆盖到 `choices` 行）
 - 算法侧存在 hifp 分支：AutoRound 以 `quant_dtype == "hifp"` 进入 HiF4 分支（仅 4 bit，group size 整除约束），GPTQ 以 `wts_type == 'hifloat4'` 判断；这些是精确名称匹配，不是 `startswith` 前缀类。int 类精确匹配点当前只接受 `"int"`（AutoRound `_get_group_size`、GPTQ `__init__`）。（核对：`rg -n '"hifp"|hifloat4|quant_dtype' amct_pytorch/algorithms/quant/auto_round.py amct_pytorch/algorithms/quant/gptq.py`）
 - deploy 同时存在 `startswith("mx"/"int"/"hif")` 分类和 tensorwise `quant_dtype in ["int", "mxfp"]` 精确分支；新名字必须逐处判断，不能只更新 CLI。（核对：`rg -n 'startswith\(|quant_dtype in' amct_pytorch/workflows/llm_deploy.py`）
-- `generate_quant_config()` 当前以 `is_mx` 二分 float/int 格式；新类别不能默认套入任一侧。（核对：`rg -n -A3 "def generate_quant_config" amct_pytorch/common/models/llm/common/deploy_export.py`）
+- `generate_quant_config()` 当前以 `is_mx` 二分 float/int 格式；新类别不能默认套入任一侧。（核对：`rg -n -A3 "def generate_quant_config" amct_pytorch/common/models/llm/common/deployment/deploy_export.py`）
 
 ## 前置检查
 
@@ -146,7 +146,7 @@ PRODUCE（本子能力的产出物）：`DTYPE_REGISTRY` 条目、quantizer 实�
 | registry | `register_dtype()` 后可取、新名字不冲突、重复调用幂等 |
 | quant module | activation/weight 正确实例化、enable/disable、algorithm hook、export_deploy |
 | bit/CLI | 支持组合可解析，不支持组合显式拒绝，CLI choice 有最小 parser 测试 |
-| deploy | safetensors 字段、tensor route、index、config 和反量化 layout 一致 |
+| deploy | safetensors 字段、tensor 命名、量化描述、index、config 和反量化 layout 一致 |
 
 优先验证 dtype 数值约定；quant module 变化再验证模块消费行为；CLI、deploy、algorithm 或 adapter 只在对应约定确实变化时追加其测试。
 
@@ -167,5 +167,5 @@ PRODUCE（本子能力的产出物）：`DTYPE_REGISTRY` 条目、quantizer 实�
 - 测试定位与命令见 [validation.md](validation.md#场景测试索引)。
 - dtype/quant module：覆盖上面的数值与模块测试矩阵。
 - CLI：验证配置解析、支持值和 role 位宽生效。
-- deploy：分别验证 payload、binding 和 workflow 产物消费。
+- deploy：分别验证 payload、deploy 导出节点和 workflow 产物消费。
 - 真实 eval/deploy 或 NPU 数值未执行时，分别说明缺模型/数据/硬件环境。

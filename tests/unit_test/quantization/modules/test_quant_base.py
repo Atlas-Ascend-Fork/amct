@@ -103,6 +103,20 @@ class _PassthroughAlgorithm(QuantAlgorithmBase):
         return x
 
 
+class _DeployAlgo(QuantAlgorithmBase):
+    def __init__(self, args):
+        super().__init__()
+
+    def forward(self, x):
+        return x
+
+    def export_deploy_params(self):
+        algo_name = getattr(self, "algo_name", None)
+        return (
+            {f"{algo_name}_param": torch.ones(1)} if algo_name else {"p": torch.ones(1)}
+        )
+
+
 # ---- get_algo_names_by_target / build_algorithms_by_target ---------------
 
 
@@ -688,3 +702,58 @@ def test_build_algorithms_by_target_raises_on_mismatched_target(monkeypatch):
     args = SimpleNamespace()
     with pytest.raises(ValueError, match="cannot be used for target"):
         quant_base_mod.build_algorithms_by_target(args, "mlp")
+
+
+def test_16bit_quantizers_do_not_build_algorithms():
+    args = _args(algos=["lwc", "lac"], w_bits=16)
+
+    weight_quantizer = WeightQuantizer(args)
+    activation_quantizer = ActivationQuantizer(args, bits=16)
+
+    assert len(weight_quantizer.algorithms) == 0
+    assert len(activation_quantizer.algorithms) == 0
+    assert activation_quantizer.algo_names == ()
+
+
+@pytest.mark.parametrize(
+    "algo_names,expected",
+    [
+        ((None,), ()),
+        (("Z", "A", "A"), ("A", "Z")),
+    ],
+)
+def test_activation_algo_names(algo_names, expected):
+    registry_names = [f"_ut_act_name_{idx}" for idx in range(len(algo_names))]
+    for name, algo_name in zip(registry_names, algo_names):
+        attrs = {"algo_name": algo_name} if algo_name else {}
+        ALGO_REGISTRY.register(name=name, targets=("activation",))(
+            type("_Algo", (_DeployAlgo,), attrs)
+        )
+    try:
+        quantizer = ActivationQuantizer(_args(algos=registry_names), bits=8)
+        assert quantizer.algo_names == expected
+        params = quantizer.export_deploy_params()
+        expected_params = {f"{algo_name}_param" for algo_name in expected} or {"p"}
+        assert set(params) == expected_params
+    finally:
+        for name in registry_names:
+            ALGO_REGISTRY._items.pop(name, None)
+
+
+def test_activation_export_deploy_params_requires_override():
+    name = "_ut_act_no_export"
+
+    @ALGO_REGISTRY.register(name=name, targets=("activation",))
+    class _NoExportAlgo(QuantAlgorithmBase):
+        def __init__(self, args):
+            super().__init__()
+
+        def forward(self, x):
+            return x
+
+    try:
+        quantizer = ActivationQuantizer(_args(algos=[name]), bits=8)
+        with pytest.raises(NotImplementedError, match="export_deploy_params"):
+            quantizer.export_deploy_params()
+    finally:
+        ALGO_REGISTRY._items.pop(name, None)

@@ -35,7 +35,6 @@ except ImportError:
 
 from amct_pytorch.common.models.llm.common.base import BaseModel, PtqUnit
 from amct_pytorch.common.models.llm.common.ptq_units import iter_indexed_units
-from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 from amct_pytorch.common.models import MODEL_REGISTRY
 from amct_pytorch.common.models.llm.longcat.longcat_lite.quant_module import (
     QuantLongcatMLA,
@@ -147,25 +146,6 @@ class LongcatLite(BaseModel):
 
     def get_layer_weight_prefix(self, layer_idx: int) -> str:
         return f"model.layers.{layer_idx}."
-
-    def iter_deploy_bindings(self, layer_idx, block):
-        weight_prefix = self.get_layer_weight_prefix(layer_idx)
-        for name, module in block.named_modules():
-            if not isinstance(module, QuantLinear):
-                continue
-
-            if name.startswith("mlp.experts.expert_modules."):
-                parts = name.split(".")
-                if len(parts) != 5:
-                    raise ValueError(f"Unexpected LongCat expert module name: {name}")
-                _, _, _, expert_idx, proj_name = parts
-                yield (
-                    f"{weight_prefix}mlp.experts.{expert_idx}.{proj_name}.weight",
-                    module,
-                )
-                continue
-
-            yield f"{weight_prefix}{name}.weight", module
 
     def iter_ptq_units(self, layer_idx, block, *, for_load=False):
         if "attn-linear" in self.quant_target or "attn-cache" in self.quant_target:

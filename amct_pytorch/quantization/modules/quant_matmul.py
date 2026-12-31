@@ -63,8 +63,40 @@ class QuantizedMatmul(nn.Module):
         output = torch.matmul(left, right)
         return output
 
+    def export_deploy(self, side):
+        if not self.enable_attn_cache:
+            return {}
+        transform, activation = self._side_modules(side)
+        payload = {}
+        if transform is not None:
+            payload.update(transform.export_deploy_params())
+        payload.update(activation.export_deploy_params())
+        return payload
+
+    def deploy_a_bits(self, side):
+        _, activation = self._side_modules(side)
+        return int(activation.bits)
+
+    def algo_names(self, side):
+        transform, activation = self._side_modules(side)
+        names = []
+        if transform is not None:
+            name = getattr(transform, "algo_name", None)
+            if name:
+                names.append(name)
+        names.extend(activation.algo_names)
+        return tuple(names)
+
+    def _side_modules(self, side):
+        if side == "left":
+            return self.left_transform, self.l_node
+        return self.right_transform, self.r_node
+
     def _init_structure_transforms(self, left_dim, right_dim):
         if not self.enable_attn_cache:
+            return
+        if int(self.l_bits) >= 16 and int(self.r_bits) >= 16:
+            # A fully 16-bit cache is not quantized; skip structure transforms and algorithms.
             return
         if "learnable_had" in get_algo_names_by_target(self.quant_args, "structure"):
             raise NotImplementedError(
@@ -73,7 +105,7 @@ class QuantizedMatmul(nn.Module):
                 "cancel (Q_l @ Q_r^T != I), which would silently corrupt attention "
                 "scores. Use attn-linear instead."
             )
-        if left_dim is not None:
+        if left_dim is not None and int(self.l_bits) < 16:
             ctx = AlgoBuildContext(
                 matrix_size=self.quant_args.k_size,
                 dim_size=left_dim,
@@ -81,7 +113,7 @@ class QuantizedMatmul(nn.Module):
             self.left_transform = build_algorithms_by_target(
                 self.quant_args, "structure", ctx
             )
-        if right_dim is not None:
+        if right_dim is not None and int(self.r_bits) < 16:
             ctx = AlgoBuildContext(
                 matrix_size=self.quant_args.k_size,
                 dim_size=right_dim,

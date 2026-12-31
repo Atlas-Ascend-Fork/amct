@@ -18,6 +18,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from amct_pytorch.algorithms.quant.auto_clip import LAC, LWC
@@ -171,6 +172,49 @@ def test_lac_export_load_round_trip_includes_buffers():
     assert other.clip_factor_max.item() == 3.0
     assert other.maxval.item() == 10.0
     assert other.minval.item() == -9.0
+
+
+def test_lac_export_deploy_params_modes():
+    lac = LAC(_lac_args(is_per_tensor=True))
+    with torch.no_grad():
+        lac.clip_factor_min.fill_(2.0)
+        lac.clip_factor_max.fill_(3.0)
+        lac.maxval.fill_(10.0)
+        lac.minval.fill_(-9.0)
+
+    params = lac.export_deploy_params()
+    expected = {
+        "lac_clip_factor_min": 2.0,
+        "lac_clip_factor_max": 3.0,
+        "lac_maxval": 10.0,
+        "lac_minval": -9.0,
+        "lac_is_per_tensor": 1,
+    }
+    assert set(params) == set(expected)
+    assert {name: tensor.item() for name, tensor in params.items()} == expected
+    for name, tensor in params.items():
+        if name == "lac_is_per_tensor":
+            assert (tensor.shape, tensor.dtype) == ((), torch.int8)
+        else:
+            assert (tensor.shape, tensor.dtype, tensor.device.type) == (
+                (1,),
+                torch.float32,
+                "cpu",
+            )
+
+    per_token = LAC(_lac_args(is_per_tensor=False)).export_deploy_params()
+    assert per_token["lac_is_per_tensor"].item() == 0
+
+
+@pytest.mark.parametrize(
+    "observe,match",
+    [(False, "not calibrated"), (True, "observing")],
+)
+def test_lac_export_deploy_params_rejects_invalid_state(observe, match):
+    lac = LAC(_lac_args(is_per_tensor=True))
+    lac.is_observe = observe
+    with pytest.raises(RuntimeError, match=match):
+        lac.export_deploy_params()
 
 
 def test_lac_trainable_params_returns_both_clip_factors():

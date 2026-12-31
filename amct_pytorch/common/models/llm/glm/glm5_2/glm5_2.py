@@ -37,6 +37,7 @@ from amct_pytorch.common.models.llm.common.deployment.schemes import (
 from amct_pytorch.common.models.llm.common.quant_apply import (
     QuantGatedMLP,
     apply_quant_to_attn,
+    build_no_algo_args,
 )
 from amct_pytorch.common.models.llm.glm.glm5_2.quant_module import (
     QuantGlmMoeDsaAttention,
@@ -47,7 +48,6 @@ from amct_pytorch.common.models.llm.qwen.moe_common import (
     pack_gated_expert_weights,
 )
 from amct_pytorch.quantization.bit_policy import ensure_bit_policy
-from amct_pytorch.quantization.modules.quant_linear import QuantLinear
 
 
 @MODEL_REGISTRY.register(
@@ -277,8 +277,11 @@ class GLM5_2(BaseModel):
             if hasattr(mlp, "experts") and is_packed_experts(mlp.experts):
                 mlp.experts = QuantGatedExperts(self.args, mlp.experts)
                 if hasattr(mlp, "shared_experts"):
+                    # Shared experts are not PTQ units; wrap them without algos like DSV3.2 / HyV3.
                     mlp.shared_experts = QuantGatedMLP(
-                        self.args, mlp.shared_experts, group="moe.shared"
+                        build_no_algo_args(self.args),
+                        mlp.shared_experts,
+                        group="moe.shared",
                     )
             else:
                 decoder_layer.mlp = QuantGatedMLP(self.args, mlp, group="mlp")
@@ -343,27 +346,6 @@ class GLM5_2(BaseModel):
                 {"targets": ["MoEGMM"], "w_bits": routed.w, "a_bits": routed.a},
             )
         return groups
-
-    def iter_deploy_bindings(self, layer_idx, block):
-        weight_prefix = self.get_layer_weight_prefix(layer_idx)
-        for name, module in block.named_modules():
-            if not isinstance(module, QuantLinear):
-                continue
-
-            # MoE experts: translate packed module path to unpacked checkpoint path
-            #   packed path:  mlp.experts.expert_modules.{idx}.gate_proj
-            #   unpacked:     mlp.experts.{idx}.gate_proj.weight
-            if name.startswith("mlp.experts.expert_modules."):
-                parts = name.split(".")
-                if len(parts) == 5:
-                    _, _, _, expert_idx, proj_name = parts
-                    yield (
-                        f"{weight_prefix}mlp.experts.{expert_idx}.{proj_name}.weight",
-                        module,
-                    )
-                    continue
-
-            yield f"{weight_prefix}{name}.weight", module
 
     def _build_block_for_forward(self, layer_idx, use_quant_block=False):
         block = super()._build_block_for_forward(

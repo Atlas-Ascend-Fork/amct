@@ -627,7 +627,7 @@ def test_moe_wraps_shared_experts_and_leaves_router_float(generic_adapter, monke
     assert built.mlp.shared_experts.gate_proj.w_bits == 8
     assert isinstance(built.mlp.gate, nn.Linear)
     assert not isinstance(built.mlp.gate, QuantLinear)
-    bindings = [name for name, _ in generic_adapter.iter_deploy_bindings(0, built)]
+    bindings = [node.key for node in generic_adapter.iter_deploy_bindings(0, built)]
     assert 'model.layers.0.mlp.gate.weight' not in bindings
     assert 'model.layers.0.mlp.shared_experts.gate_proj.weight' in bindings
 

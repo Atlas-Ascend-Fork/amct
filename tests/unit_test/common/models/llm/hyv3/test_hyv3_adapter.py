@@ -35,6 +35,7 @@ def _stub(quant_target=("moe",), **attrs):
     obj = HyV3.__new__(HyV3)
     obj.args = SimpleNamespace(quant_target=list(quant_target), granularity="block")
     obj.quant_target = list(quant_target)
+    obj.quant_dtype = "int"
     for k, v in attrs.items():
         setattr(obj, k, v)
     return obj
@@ -257,8 +258,8 @@ class TestHyV3Adapter:
 
         bindings = list(obj.iter_deploy_bindings(0, block))
         assert len(bindings) == 1
-        assert bindings[0][0] == "model.layers.0.proj.weight"
-        assert bindings[0][1] is ql
+        assert bindings[0].key == "model.layers.0.proj.weight"
+        assert bindings[0].module is ql
 
     @staticmethod
     def test_iter_deploy_bindings_remaps_packed_experts():
@@ -282,13 +283,13 @@ class TestHyV3Adapter:
         block = nn.Module()
         block.mlp = mlp
 
-        bindings = sorted(obj.iter_deploy_bindings(0, block), key=lambda b: b[0])
+        bindings = sorted(obj.iter_deploy_bindings(0, block), key=lambda b: b.key)
         expected_prefixes = [
             "model.layers.0.mlp.experts.0.down_proj.weight",
             "model.layers.0.mlp.experts.0.gate_proj.weight",
             "model.layers.0.mlp.experts.0.up_proj.weight",
         ]
-        actual_prefixes = [b[0] for b in bindings]
+        actual_prefixes = [b.key for b in bindings]
         assert actual_prefixes == expected_prefixes
 
 

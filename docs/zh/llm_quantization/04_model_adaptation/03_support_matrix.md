@@ -95,7 +95,7 @@
 | 校准数据提取 | Attention 和 MLP 均完成 32 层 |
 | PTQ | Attention 和 MLP 均完成 32 层参数优化 |
 | 量化评估 | 已验证 |
-| 部署导出 | 未验证；当前 CLI 要求 `--granularity tensor`，本例 block 配置未生成部署产物 |
+| 部署导出 | 未验证；Deploy CLI 支持 `block` 和 `tensor` 两种粒度；本例仅列出模型适配范围，具体参数见部署指南 |
 
 因此，`qwen3_5` 当前可标记为已实现；上述 Qwen3.5-9B 的 BF16、校准提取、PTQ 和量化评估结果只作为能力记录，不改变状态定义。不同环境下的实测 PPL 可能存在微小差异。
 

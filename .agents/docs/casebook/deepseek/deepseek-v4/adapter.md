@@ -6,7 +6,7 @@
 ## 为什么值得记录
 
 - 这一例和系列默认路径(v3.2 DSA)相比，特别之处是:
-  - **MLA 是单 head 共享 KV** + **`o_groups` 维度的分组低秩 wo** —— `wo_a` 通过 `weight.view(g, r, d_in)` 走 `bsgd,grd->bsgr` 的 grouped einsum,不能像普通 Linear 那样直接 wrap
+  - **MLA 是单 head 共享 KV** + **`o_groups` 维度的分组低秩 wo** —— 分组低秩输出投影按分组形状走 grouped einsum，不能直接套普通 Linear 的常规前向路径
   - **Compressor + Indexer 双子模块** —— Indexer 内部还嵌一个独立的 Compressor(rotate=True),需要做两层 wrap 嵌套
   - **Hyper-Connections (HC)**:hidden state 全程是 4D `[b, s, hc_mult, d]`,Block 之间通过 hc_pre/hc_post 混合；最后的 head 也是 HC-aware
   - **forward 签名是 `(x, start_pos, input_ids)`** —— 跟标准 HF decoder 完全不一样，没有 attention_mask / position_ids / position_embeddings;`input_ids` 在 hash-routed MoE 层(前 `n_hash_layers` 层)需要参与路由
@@ -39,16 +39,16 @@
   - `modeling/configuration_deepseek_v4.py`:`DeepseekV4Config(PretrainedConfig)`,双向命名翻译 + 嵌套 `rope_scaling` / `quantization_config` 拆包
   - `modeling/modeling_deepseek_v4.py`:`Transformer(nn.Module)` → `DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel)`,**其他类(Block/Attention/Compressor/Indexer/MoE/Expert/Gate/RMSNorm/ParallelHead) 完全保持上游风格**,做浮点对照基准
   - `quant_module.py`:`QuantV4Attention / QuantV4Compressor / QuantV4Indexer / QuantV4Expert`,prefill-only,wrapper 内不持有 cache buffer
-  - `deepseekv4.py`:adapter 主体 — `empty_weights_model` / 嵌入与头部加载(含顶层 `hc_head_*` 参数)/ `do_embedding_forward / do_block_forward / do_head_forward` 按 v4 4D HC + start_pos=0 + per-sample input_ids 重写 / `apply_quant_attn / apply_quant_moe_mlp / iter_ptq_units / iter_deploy_bindings` v4 命名 override
+  - `deepseekv4.py`:adapter 主体 — `empty_weights_model` / 嵌入与头部加载(含顶层 `hc_head_*` 参数)/ `do_embedding_forward / do_block_forward / do_head_forward` 按 v4 4D HC + start_pos=0 + per-sample input_ids 重写 / attention、MLP 与 PTQ unit 的 v4 命名 override；部署导出节点使用通用扫描，仅保留 checkpoint 名称映射
   - **sharded 多卡加载（eval 用，真权重大模型）**：`block()` override 双路分流——`sharded_block=True` 走 `_block_sharded`（`_build_block_device_map` + `_dispatch_block` + `_NoMoveAlignDevicesHook`，把单层参数/各 expert 钉在多张 NPU 上、加载即就位，绕开 BaseModel `block()` 的 ~35GB CPU staging；per-tensor 只对浮点 `.to(bf16)`）；`sharded_block=False`（PTQ）仍走 `super().block()` 的 CPU staging。**两路不可统一**：PTQ 要 CPU staging 逐 expert 上卡（per-MLP 学习），而 sharded 的 `AlignDevicesHook` 把 expert 钉死在固定卡，会和 PTQ 的 `.to(device)`/`.cpu()` 循环打架。
   - `__init__.py`:`AutoConfig.register("deepseek_v4", ...)` + `AutoModelForCausalLM.register(DeepseekV4Config, DeepseekV4ForCausalLM, exist_ok=True)`
 
-- **wo_a 单点例外**:wo_a 用 `weight.view(g, r, d_in)` 做 grouped einsum,不能套 `QuantLinear.forward` 的 `F.linear` 调用方式。`QuantV4Attention` 里把 wo_a 保留为原 `nn.Linear`,旁路挂一个 `WeightQuantizer`,在 `_wo_a_apply` 里手动跑 `observe_input + weight_quantizer + 重塑 + einsum`。其他 4 个 MLA Linear 都正常 `QuantLinear`。
+- **wo_a 单点例外**: 分组低秩输出投影仍由模型侧按分组形状做 grouped einsum，不能直接走普通 Linear 的常规前向路径；当前用通用量化 Linear 包装承载权重量化器（激活位宽 16，不挂 structure / activation 变换），由模型侧在 grouped einsum 前手动完成权重量化与形状重排。其他 4 个 MLA Linear 正常使用通用量化 Linear 包装。
 
 - **哪一步最容易出问题**:
   1. `register_buffer(torch.zeros / torch.full(-inf, ...))` 不带 `include_buffers=True` 的话，会真分配 CPU buffer,大模型直接 OOM(v4 的 max_seq_len=1048576,kv_cache 单层就能上百 MB,61 层全建会炸)
   2. 上游 `precompute_freqs_cis` 是 `@lru_cache`,在 meta 上下文里被调用一次后，后面真实跑也会拿到缓存的 meta 张量；按层 build_block 时要按需重算
-  3. wo_a 的 grouped einsum 跟 `QuantLinear.forward` 不兼容，直接 wrap 会语义错
+  3. 分组低秩输出投影的 grouped einsum 与普通量化 Linear 的常规前向路径不兼容，直接按常规前向调用会语义错；必须沿用模型侧的分组重排与 einsum
   4. `block.attn / block.ffn` 名跟框架默认的 `self_attn / mlp` 不同，如果只调框架的 `apply_quant_to_attn / iter_ptq_units` 不会做任何事，但也不报错 —— 容易漏
 
 - **已知风险(等权重到位后修)**:
@@ -59,7 +59,7 @@
 - **最终是否完成**:
   - BF16 baseline:**已出** — DeepSeek-V4-Pro ppl **1.9946**（同一 modeling/Config 也覆盖 V4-Flash，DP-Flash ppl **4.1517**；两变体结构同源、仅 config.json 不同，共用本 adapter）
   - 关闭量化后保持浮点等价:**未做** — 权重未下载
-  - 最小 PTQ unit 闭环:**部分** — 在小 config(`n_layers=2, dim=128, n_routed_experts=4`)上跑通空载 smoke:Block 构建(meta + CPU 都过)→ apply_quant_attn / apply_quant_moe_mlp → 25 个 QuantLinear + 19 个 ActivationQuantizer → `iter_ptq_units(attn-linear)` 1 个 unit、`iter_ptq_units(moe)` 4 个 unit → `iter_deploy_bindings` 16 个 binding → `expert.export_ptq_params()` 返回 3 keys。**真权重 + GT 路径未跑过**
+  - 最小 PTQ unit 闭环:**部分** — 在小 config(`n_layers=2, dim=128, n_routed_experts=4`)上跑通空载 smoke:Block 构建(meta + CPU 都过)→ apply_quant_attn / apply_quant_moe_mlp → 25 个 QuantLinear + 19 个 ActivationQuantizer → `iter_ptq_units(attn-linear)` 1 个 unit、`iter_ptq_units(moe)` 4 个 unit → 部署导出节点 16 个 → `expert.export_ptq_params()` 返回 3 keys。**真权重 + GT 路径未跑过**
 
 ## 量化结论
 

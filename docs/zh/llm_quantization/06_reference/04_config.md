@@ -8,7 +8,7 @@
 
 | 配置 | 格式 | 使用命令 | 作用 |
 |---|---|---|---|
-| bit_config | YAML | `eval` / `ptq` | 按角色描述量化位宽（`--bit_config`），决定哪些层量化、量化到几位；`extract_ptq_data` 不消费位宽，`deploy` 由部署 JSON 决定 |
+| bit_config | YAML | `eval` / `ptq` / `deploy`（blockwise，默认） | 按角色描述量化位宽（`--bit_config`），决定哪些层量化、量化到几位；`extract_ptq_data` 不消费位宽，tensorwise `deploy` 由部署 JSON（`quant_layers_config`）决定 |
 | source_config | JSON | `deploy`（tensorwise） | 源权重物理布局与数值格式声明（`--source_config`），描述物理键、源格式、辅助 scale 与 3-D 专家切片规则，**tensorwise deploy 必填** |
 | quant_layers_config | JSON | `deploy`（tensorwise） | 部署层选择与量化规则（`--quant_layers_config`），决定哪些逻辑模块转成什么目标格式（或纯 BF16 反量化） |
 | 部署平台选择 | CLI 参数 | `deploy` | `--deploy_platform`（A3 / ascend950），限定部署产物支持的量化数据类型 |
@@ -79,7 +79,7 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 
 - 线性分组内任何节点出现 `w_bits` / `a_bits` 之一时**必须两者都有**（含嵌套节点），否则加载时报 `Incomplete bit entry`。
 - 所有标量值必须为 int 且 ∈ (4, 8, 16)。
-- `eval` / `ptq` 在 CLI 上设置位宽的**唯一途径**是 `--bit_config`；没有独立的 `--w_bits` / `--a_bits` 命令行参数。`extract_ptq_data` 不消费位宽；`deploy` 的位宽由部署 JSON 决定。
+- `eval` / `ptq` / `deploy --granularity block` 在 CLI 上设置位宽的**唯一途径**是 `--bit_config`；没有独立的 `--w_bits` / `--a_bits` 命令行参数。`extract_ptq_data` 不消费位宽；`deploy --granularity tensor` 的位宽由部署 JSON（`quant_layers_config`）决定。
 - bit_config 与 `--quant_dtype` 是正交维度：dtype 决定量化实现类（int / mxfp / hifp / fp），位宽决定该实现内部的 bits。
 
 ## 3. 部署配置
@@ -160,12 +160,12 @@ moe.routed.down_proj → moe.routed → moe → 顶层
 
 ### blockwise 与 tensorwise 的配置差异
 
-| 维度 | tensorwise（CLI deploy） | blockwise（仅 Python workflow 类可达） |
+| 维度 | Tensorwise（`--granularity tensor`） | Blockwise（`--granularity block`，默认） |
 |---|---|---|
 | 源权重解析 | `--source_config` + `ConfigSourceLayout`（支持 BF16、3-D 打包 MoE 及官方低精度源格式） | 标准 BF16 block 加载 |
 | 层选择 | `quant_layers_config` JSON | `quant_target` + `bit_config` |
 | 权重来源 | 原始或官方低精度 checkpoint 经通用格式转换直转（不依赖 PTQ 参数） | 量化模块 + PTQ 参数导出 |
-| 量化格式 | `int`（W8A8_DYNAMIC）/ `mxfp`（W8A8_MXFP8 / W4A8_MXFP / W4A4_MXFP4）/ `hifp`（W8A8_HIFP8）/ 纯 BF16 反量化 | 由 `quant_dtype` + bit_config 决定的伪量化模块导出 |
+| 量化格式 | `int`（W8A8_DYNAMIC）/ `mxfp`（W8A8_MXFP8 / W4A8_MXFP / W4A4_MXFP4）/ `hifp`（W8A8_HIFP8）/ 纯 BF16 反量化 | 由 `quant_dtype` + bit_config 决定的量化模块导出 |
 | 附加参数 | 拒绝 `--algos` / PTQ 参数目录 | 可使用 PTQ 参数目录（缺失时回退直接量化） |
 
 ## 4. 配置检查

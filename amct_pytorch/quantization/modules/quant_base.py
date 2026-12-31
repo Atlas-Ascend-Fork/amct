@@ -113,6 +113,21 @@ class ActivationQuantizer(torch.nn.Module):
     def load_deploy(self, scale, zero):
         pass
 
+    @property
+    def algo_names(self) -> tuple[str, ...]:
+        """Return every deploy algorithm name declared by activation algorithms."""
+        return tuple(
+            sorted(
+                {algo.algo_name for algo in self.algorithms.values() if algo.algo_name}
+            )
+        )
+
+    def export_deploy_params(self):
+        params = {}
+        for algo in self.algorithms.values():
+            params.update(algo.export_deploy_params())
+        return params
+
     def trainable_params(self):
         params = []
         for algo in self.algorithms.values():
@@ -121,6 +136,9 @@ class ActivationQuantizer(torch.nn.Module):
         return params
 
     def _init_algo(self):
+        if int(self.bits) >= 16:
+            # 16-bit activations stay unquantized; build no activation algorithms.
+            return
         self.algorithms = build_algorithms_by_target(self.args, "activation")
 
 
@@ -161,8 +179,7 @@ class WeightQuantizer(torch.nn.Module):
     def export_deploy(self, x):
         x, quantize_algo = self.algo_forward(x)
         if self.bits == 16:
-            if quantize_algo is not None:
-                x = quantize_algo.quantize(x, self.quant_obj)
+            # Pure passthrough: 16-bit weights have no exported scale/bias.
             return {"qweight": x.detach().cpu()}
         if quantize_algo is not None:
             export_fn = getattr(quantize_algo, "export_deploy", None)
@@ -170,13 +187,15 @@ class WeightQuantizer(torch.nn.Module):
                 raise NotImplementedError(
                     "export_deploy() does not support custom weight quantize() hooks yet."
                 )
-            return export_fn(x, self.quant_obj)
-        export_fn = getattr(self.quant_obj, "export_deploy", None)
-        if not callable(export_fn):
-            raise NotImplementedError(
-                f"Quant dtype '{self.args.quant_dtype}' does not implement export_deploy()."
-            )
-        return export_fn(x)
+            payload = export_fn(x, self.quant_obj)
+        else:
+            export_fn = getattr(self.quant_obj, "export_deploy", None)
+            if not callable(export_fn):
+                raise NotImplementedError(
+                    f"Quant dtype '{self.args.quant_dtype}' does not implement export_deploy()."
+                )
+            payload = export_fn(x)
+        return payload
 
     def fake_quant(self, x):
         if self.is_observe:
@@ -203,4 +222,7 @@ class WeightQuantizer(torch.nn.Module):
         return params
 
     def _init_algo(self):
+        if int(self.bits) >= 16:
+            # 16-bit weights have no weight algorithm; pass the weight through unchanged.
+            return
         self.algorithms = build_algorithms_by_target(self.args, "weight", self.bits)
